@@ -45,6 +45,7 @@ fn print_usage() {
     eprintln!("           [--allow-fs-read <path>] [--allow-fs-write <path>]");
     eprintln!("           [--allow-env <key>] [--allow-env-pass <key>]");
     eprintln!("           [--allow-net <host>] [--allow-net-serve <port>] [--allow-exec <bin>]");
+    eprintln!("           [--allow-proc-read] [--allow-proc-kill]");
     eprintln!("           <script.ward> [-- <args>...]");
 }
 
@@ -57,6 +58,8 @@ struct Grants {
     env_pass: HashSet<String>,
     net_get: HashSet<String>,
     net_serve: HashSet<String>,
+    proc_read: bool,
+    proc_kill: bool,
     exec: HashSet<String>,
 }
 
@@ -80,6 +83,8 @@ impl Grants {
             Cap::EnvPass(k) => self.env_pass.contains(k),
             Cap::NetGet(h) => self.net_get.contains(&h.to_ascii_lowercase()),
             Cap::NetServe(p) => self.net_serve.contains(p),
+            Cap::ProcRead => self.proc_read,
+            Cap::ProcKill => self.proc_kill,
             Cap::Exec(b) => self.exec.contains(b),
         })
     }
@@ -264,6 +269,8 @@ fn parse_run_flags(args: &[String]) -> Result<RunFlags, String> {
                     .net_serve
                     .insert(take_value(args, &mut i, "--allow-net-serve")?);
             }
+            "--allow-proc-read" => grants.proc_read = true,
+            "--allow-proc-kill" => grants.proc_kill = true,
             "--allow-exec" => {
                 grants
                     .exec

@@ -781,3 +781,49 @@ fn http_serve_caps_and_dry_run() {
     assert!(String::from_utf8_lossy(&dry.stdout).contains("[dry-run] http.serve"));
     let _ = fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn proc_list_kill_caps_and_dry_run() {
+    let dir = temp_dir("proc_ops");
+    let bad = write_script(&dir, "bad.ward", "print(proc.list().len())\n");
+    let res = run_ward(&["check", bad.to_str().unwrap()], Some(&dir));
+    assert!(!res.status.success());
+    assert!(String::from_utf8_lossy(&res.stderr).contains("proc.read"));
+
+    let list_s = write_script(
+        &dir,
+        "list.ward",
+        "allow proc.read(\"*\")\nlet ps = proc.list()\nprint(ps.len() > 0, ps[0].pid >= 0, ps[0].name.len() > 0)\n",
+    );
+    let res2 = run_ward(
+        &["run", "--allow-proc-read", list_s.to_str().unwrap()],
+        Some(&dir),
+    );
+    assert!(
+        res2.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&res2.stderr)
+    );
+    assert_eq!(
+        String::from_utf8_lossy(&res2.stdout).trim(),
+        "true true true"
+    );
+
+    let kill_s = write_script(
+        &dir,
+        "kill.ward",
+        "allow proc.kill(\"*\")\nprint(proc.kill(999999))\n",
+    );
+    let dry = run_ward(&["run", "--dry-run", kill_s.to_str().unwrap()], Some(&dir));
+    assert!(dry.status.success());
+    assert!(String::from_utf8_lossy(&dry.stdout).contains("[dry-run] proc.kill(999999)"));
+
+    let bad_pid = write_script(&dir, "bp.ward", "allow proc.kill(\"*\")\nproc.kill(0)\n");
+    let res3 = run_ward(
+        &["run", "--allow-proc-kill", bad_pid.to_str().unwrap()],
+        Some(&dir),
+    );
+    assert!(!res3.status.success());
+    assert!(String::from_utf8_lossy(&res3.stderr).contains("[bounds]"));
+    let _ = fs::remove_dir_all(&dir);
+}

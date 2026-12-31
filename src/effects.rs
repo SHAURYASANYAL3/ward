@@ -35,6 +35,8 @@ pub struct Effects {
     env_pass: HashSet<String>,
     net_get: HashSet<String>,
     net_serve: HashSet<u16>,
+    proc_read: bool,
+    proc_kill: bool,
     exec_bins: HashSet<String>,
     exec_timeout: Duration,
     pub dry_run: bool,
@@ -52,6 +54,8 @@ impl Effects {
         let mut env_pass = HashSet::new();
         let mut net_get = HashSet::new();
         let mut net_serve = HashSet::new();
+        let mut proc_read = false;
+        let mut proc_kill = false;
         let mut exec_bins = HashSet::new();
 
         for d in decls {
@@ -73,6 +77,8 @@ impl Effects {
                     })?;
                     net_serve.insert(port);
                 }
+                Cap::ProcRead => proc_read = true,
+                Cap::ProcKill => proc_kill = true,
                 Cap::Exec(b) => {
                     exec_bins.insert(b.clone());
                 }
@@ -86,6 +92,8 @@ impl Effects {
             env_pass,
             net_get,
             net_serve,
+            proc_read,
+            proc_kill,
             exec_bins,
             exec_timeout: Duration::from_millis(exec_timeout_ms),
             dry_run,
@@ -529,6 +537,94 @@ impl Effects {
             }
         }
         Ok(())
+    }
+
+    pub fn proc_list(&self) -> Result<Vec<(i64, String)>, WardError> {
+        if !self.proc_read {
+            return Err(WardError::runtime("cap", "proc.list denied"));
+        }
+        if self.dry_run {
+            println!("[dry-run] proc.list()");
+            return Ok(Vec::new());
+        }
+        #[cfg(windows)]
+        let mut cmd = {
+            let mut c = Command::new("tasklist");
+            c.args(["/FO", "CSV", "/NH"]);
+            c
+        };
+        #[cfg(not(windows))]
+        let mut cmd = {
+            let mut c = Command::new("ps");
+            c.args(["-e", "-o", "pid=,comm="]);
+            c
+        };
+        let out = cmd
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .output()
+            .map_err(|e| WardError::runtime("exec", format!("proc.list failed: {}", e)))?;
+        let text = String::from_utf8_lossy(&out.stdout);
+        let mut procs = Vec::new();
+        for line in text.lines() {
+            let t = line.trim();
+            if t.is_empty() {
+                continue;
+            }
+            #[cfg(windows)]
+            {
+                let mut fields = t.split(',');
+                let name = fields.next().unwrap_or("").trim_matches('"').to_string();
+                let pid = fields
+                    .next()
+                    .unwrap_or("")
+                    .trim_matches('"')
+                    .parse::<i64>()
+                    .ok();
+                if let Some(pid) = pid {
+                    procs.push((pid, name));
+                }
+            }
+            #[cfg(not(windows))]
+            {
+                let mut parts = t.split_whitespace();
+                let pid = parts.next().and_then(|s| s.parse::<i64>().ok());
+                let name = parts.collect::<Vec<_>>().join(" ");
+                if let Some(pid) = pid {
+                    procs.push((pid, name));
+                }
+            }
+        }
+        Ok(procs)
+    }
+
+    pub fn proc_kill(&self, pid: i64) -> Result<bool, WardError> {
+        if !self.proc_kill {
+            return Err(WardError::runtime("cap", "proc.kill denied"));
+        }
+        if pid <= 0 {
+            return Err(WardError::runtime(
+                "bounds",
+                format!("proc.kill pid must be > 0, got {}", pid),
+            ));
+        }
+        if self.dry_run {
+            println!("[dry-run] proc.kill({})", pid);
+            return Ok(true);
+        }
+        #[cfg(windows)]
+        let status = Command::new("taskkill")
+            .args(["/T", "/F", "/PID", &pid.to_string()])
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status();
+        #[cfg(not(windows))]
+        let status = Command::new("kill")
+            .args(["-TERM", &pid.to_string()])
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status();
+        Ok(status.map(|s| s.success()).unwrap_or(false))
     }
 
     pub fn exec(&self, bin: &str, args: &[String]) -> Result<ExecOutput, WardError> {

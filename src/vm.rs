@@ -124,6 +124,8 @@ enum Builtin {
     TimeNow,
     TimeSleep,
     CryptoSha256,
+    ProcList,
+    ProcKill,
     ParMap,
     ParMapLimit,
     ParMapTimeout,
@@ -668,6 +670,8 @@ impl<'c> FnBuilder<'c> {
                     "time.now" => Some(Builtin::TimeNow),
                     "time.sleep" => Some(Builtin::TimeSleep),
                     "crypto.sha256" => Some(Builtin::CryptoSha256),
+                    "proc.list" => Some(Builtin::ProcList),
+                    "proc.kill" => Some(Builtin::ProcKill),
                     "par.map" => Some(Builtin::ParMap),
                     "par.map_limit" => Some(Builtin::ParMapLimit),
                     "par.map_timeout" => Some(Builtin::ParMapTimeout),
@@ -1815,6 +1819,20 @@ fn call_builtin(b: Builtin, args: Vec<Value>, effects: &Effects) -> Result<Value
             Ok(Value::Null)
         }
         Builtin::CryptoSha256 => Ok(Value::Str(crypto::sha256_hex(expect_str(&args[0])?))),
+        Builtin::ProcList => {
+            let procs = effects.proc_list()?;
+            let items = procs
+                .into_iter()
+                .map(|(pid, name)| {
+                    let mut m = BTreeMap::new();
+                    m.insert("pid".to_string(), Value::Int(pid));
+                    m.insert("name".to_string(), Value::Str(name));
+                    Value::Map(m)
+                })
+                .collect();
+            Ok(Value::List(items))
+        }
+        Builtin::ProcKill => Ok(Value::Bool(effects.proc_kill(expect_int(&args[0])?)?)),
         Builtin::ExecTimeout => {
             let bin = expect_str(&args[0])?;
             let raw_args = match &args[1] {

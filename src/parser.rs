@@ -126,6 +126,8 @@ impl Parser {
                 ("env", "pass") => Cap::EnvPass(arg),
                 ("net", "get") => Cap::NetGet(arg),
                 ("net", "serve") => Cap::NetServe(arg),
+                ("proc", "read") => Cap::ProcRead,
+                ("proc", "kill") => Cap::ProcKill,
                 _ => {
                     return Err(WardError::new(
                         first_span,
@@ -474,7 +476,14 @@ impl Parser {
                     if let Expr::Var(ref module, mod_span) = expr {
                         if matches!(
                             module.as_str(),
-                            "fs" | "env" | "json" | "http" | "path" | "time" | "crypto" | "par"
+                            "fs" | "env"
+                                | "json"
+                                | "http"
+                                | "path"
+                                | "time"
+                                | "crypto"
+                                | "par"
+                                | "proc"
                         ) {
                             expr = Expr::Call {
                                 callee: format!("{}.{}", module, name),

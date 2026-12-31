@@ -8,6 +8,8 @@ pub fn check(program: &Program) -> Result<(), WardError> {
     let mut has_env_read = false;
     let mut has_net_get = false;
     let mut has_net_serve = false;
+    let mut has_proc_read = false;
+    let mut has_proc_kill = false;
     let mut allowed_exec: Vec<&str> = Vec::new();
 
     for decl in &program.caps {
@@ -18,6 +20,8 @@ pub fn check(program: &Program) -> Result<(), WardError> {
             Cap::EnvPass(_) => {}
             Cap::NetGet(_) => has_net_get = true,
             Cap::NetServe(_) => has_net_serve = true,
+            Cap::ProcRead => has_proc_read = true,
+            Cap::ProcKill => has_proc_kill = true,
             Cap::Exec(bin) => allowed_exec.push(bin.as_str()),
         }
     }
@@ -44,6 +48,8 @@ pub fn check(program: &Program) -> Result<(), WardError> {
         has_env_read,
         has_net_get,
         has_net_serve,
+        has_proc_read,
+        has_proc_kill,
         allowed_exec,
         user_fns,
         in_fn: false,
@@ -62,6 +68,8 @@ struct CheckCtx<'a> {
     has_env_read: bool,
     has_net_get: bool,
     has_net_serve: bool,
+    has_proc_read: bool,
+    has_proc_kill: bool,
     allowed_exec: Vec<&'a str>,
     user_fns: HashMap<&'a str, usize>,
     in_fn: bool,
@@ -76,6 +84,8 @@ impl<'a> CheckCtx<'a> {
             has_env_read: self.has_env_read,
             has_net_get: self.has_net_get,
             has_net_serve: self.has_net_serve,
+            has_proc_read: self.has_proc_read,
+            has_proc_kill: self.has_proc_kill,
             allowed_exec: self.allowed_exec.clone(),
             user_fns: self.user_fns.clone(),
             in_fn,
@@ -358,6 +368,28 @@ impl<'a> CheckCtx<'a> {
                                 *span,
                                 "cap",
                                 "'http.serve' requires allow net.serve(\"<port>\") and allow fs.read(\"<dir>\")",
+                            ));
+                        }
+                        Ok(())
+                    }
+                    "proc.list" => {
+                        self.require_arity(callee, args.len(), 0, *span)?;
+                        if !self.has_proc_read {
+                            return Err(WardError::new(
+                                *span,
+                                "cap",
+                                "'proc.list' requires allow proc.read(\"*\")",
+                            ));
+                        }
+                        Ok(())
+                    }
+                    "proc.kill" => {
+                        self.require_arity(callee, args.len(), 1, *span)?;
+                        if !self.has_proc_kill {
+                            return Err(WardError::new(
+                                *span,
+                                "cap",
+                                "'proc.kill' requires allow proc.kill(\"*\")",
                             ));
                         }
                         Ok(())

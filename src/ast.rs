@@ -66,6 +66,8 @@ pub enum Cap {
     EnvPass(String),
     NetGet(String),
     NetServe(String),
+    ProcRead,
+    ProcKill,
     Exec(String),
 }
 
@@ -78,6 +80,8 @@ impl fmt::Display for Cap {
             Cap::EnvPass(k) => write!(f, "env.pass(\"{}\")", k),
             Cap::NetGet(h) => write!(f, "net.get(\"{}\")", h),
             Cap::NetServe(p) => write!(f, "net.serve(\"{}\")", p),
+            Cap::ProcRead => write!(f, "proc.read(\"*\")"),
+            Cap::ProcKill => write!(f, "proc.kill(\"*\")"),
             Cap::Exec(b) => write!(f, "exec(\"{}\")", b),
         }
     }
