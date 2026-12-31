@@ -11,6 +11,7 @@ use std::time::{Duration, Instant};
 use crate::ast::{Cap, CapDecl, WardError};
 
 const MAX_HTTP_BYTES: u64 = 4 * 1024 * 1024;
+const MAX_EXEC_OUTPUT_BYTES: u64 = 4 * 1024 * 1024;
 const HTTP_TIMEOUT_SECS: u64 = 15;
 
 pub struct FileStat {
@@ -339,6 +340,7 @@ impl Effects {
             });
         }
 
+        let literal_ip = host.parse::<std::net::IpAddr>().ok();
         let addrs = (host, port).to_socket_addrs().map_err(|e| {
             WardError::runtime("net", format!("DNS lookup failed for '{}': {}", host, e))
         })?;
@@ -346,6 +348,17 @@ impl Effects {
         let mut last_err = None;
         let mut stream = None;
         for addr in addrs {
+            let ip = addr.ip();
+            // Block private/loopback/link-local SSRF targets unless that exact literal IP was explicitly allowed.
+            if is_disallowed_ssrf_ip(ip) && literal_ip != Some(ip) {
+                return Err(WardError::runtime(
+                    "cap",
+                    format!(
+                        "net.get blocked restricted resolved IP '{}' for host '{}'",
+                        ip, host
+                    ),
+                ));
+            }
             match TcpStream::connect_timeout(&addr, timeout) {
                 Ok(s) => {
                     stream = Some(s);
@@ -452,18 +465,32 @@ impl Effects {
             .spawn()
             .map_err(|e| WardError::runtime("exec", format!("exec('{}') failed: {}", bin, e)))?;
 
-        // Drain stdout/stderr on threads so large outputs cannot deadlock before timeout check.
+        // Drain stdout/stderr on threads with hard byte caps so children cannot OOM or deadlock pipes.
         let mut out_pipe = child.stdout.take().unwrap();
         let mut err_pipe = child.stderr.take().unwrap();
         let out_h = thread::spawn(move || {
             let mut b = Vec::new();
-            let _ = out_pipe.read_to_end(&mut b);
-            b
+            let _ = out_pipe
+                .by_ref()
+                .take(MAX_EXEC_OUTPUT_BYTES + 1)
+                .read_to_end(&mut b);
+            let truncated = (b.len() as u64) > MAX_EXEC_OUTPUT_BYTES;
+            if truncated {
+                b.truncate(MAX_EXEC_OUTPUT_BYTES as usize);
+            }
+            (b, truncated)
         });
         let err_h = thread::spawn(move || {
             let mut b = Vec::new();
-            let _ = err_pipe.read_to_end(&mut b);
-            b
+            let _ = err_pipe
+                .by_ref()
+                .take(MAX_EXEC_OUTPUT_BYTES + 1)
+                .read_to_end(&mut b);
+            let truncated = (b.len() as u64) > MAX_EXEC_OUTPUT_BYTES;
+            if truncated {
+                b.truncate(MAX_EXEC_OUTPUT_BYTES as usize);
+            }
+            (b, truncated)
         });
 
         let start = Instant::now();
@@ -495,8 +522,17 @@ impl Effects {
             }
         };
 
-        let stdout = out_h.join().unwrap_or_default();
-        let stderr = err_h.join().unwrap_or_default();
+        let (stdout, out_trunc) = out_h.join().unwrap_or_default();
+        let (stderr, err_trunc) = err_h.join().unwrap_or_default();
+        if out_trunc || err_trunc {
+            return Err(WardError::runtime(
+                "limit",
+                format!(
+                    "exec('{}') output exceeded limit ({} bytes)",
+                    bin, MAX_EXEC_OUTPUT_BYTES
+                ),
+            ));
+        }
         let code = status.code().unwrap_or(-1) as i64;
         Ok(ExecOutput {
             ok: status.success(),
@@ -540,6 +576,26 @@ fn minimal_os_env_keys() -> &'static [&'static str] {
     &["PATH", "HOME", "TMPDIR", "LANG", "LC_ALL"]
 }
 
+fn is_disallowed_ssrf_ip(ip: std::net::IpAddr) -> bool {
+    match ip {
+        std::net::IpAddr::V4(v4) => {
+            v4.is_loopback()
+                || v4.is_private()
+                || v4.is_link_local()
+                || v4.is_unspecified()
+                || v4.is_multicast()
+                || v4.is_broadcast()
+        }
+        std::net::IpAddr::V6(v6) => {
+            v6.is_loopback()
+                || v6.is_unspecified()
+                || v6.is_multicast()
+                || v6.is_unique_local()
+                || v6.is_unicast_link_local()
+        }
+    }
+}
+
 fn walk_glob(
     root: &Path,
     dir: &Path,
@@ -553,7 +609,15 @@ fn walk_glob(
         let entry =
             entry.map_err(|e| WardError::runtime("io", format!("fs.glob entry failed: {}", e)))?;
         let p = entry.path();
-        if p.is_dir() {
+        // Never follow symlinks during recursive globbing to prevent boundary escape.
+        let meta = match fs::symlink_metadata(&p) {
+            Ok(m) => m,
+            Err(_) => continue,
+        };
+        if meta.file_type().is_symlink() {
+            continue;
+        }
+        if meta.is_dir() {
             walk_glob(root, &p, pattern, out)?;
         } else {
             let rel = p

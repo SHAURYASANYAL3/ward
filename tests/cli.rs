@@ -557,7 +557,7 @@ fn sha256_time_which_eval_and_version() {
 
     let ver = run_ward(&["version"], None);
     assert!(ver.status.success());
-    assert!(String::from_utf8_lossy(&ver.stdout).contains("ward 0.5.0"));
+    assert!(String::from_utf8_lossy(&ver.stdout).contains("ward 0.6.0"));
 }
 
 #[test]
@@ -658,5 +658,56 @@ fn par_exec_concurrent_and_exec_timeout() {
     let res2 = run_ward(&["run", "--allow-all", s2.to_str().unwrap()], Some(&dir));
     assert!(!res2.status.success());
     assert!(String::from_utf8_lossy(&res2.stderr).contains("timed out"));
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn ssrf_blocks_hostname_resolving_to_loopback() {
+    let dir = temp_dir("ssrf");
+    // "localhost" is a hostname (not literal IP 127.0.0.1), so SSRF guard must block it.
+    let s = write_script(
+        &dir,
+        "ssrf.ward",
+        "allow net.get(\"localhost\")\ntry {\n  http.get(\"http://localhost:80/\")\n} catch e {\n  print(\"SWALLOWED\")\n}\n",
+    );
+    let res = run_ward(&["run", "--allow-all", s.to_str().unwrap()], Some(&dir));
+    assert!(!res.status.success());
+    assert!(!String::from_utf8_lossy(&res.stdout).contains("SWALLOWED"));
+    let err = String::from_utf8_lossy(&res.stderr);
+    assert!(
+        err.contains("blocked restricted resolved IP"),
+        "expected SSRF block error, got: {}",
+        err
+    );
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[cfg(unix)]
+#[test]
+fn fs_glob_skips_symlink_escape() {
+    use std::os::unix::fs::symlink;
+    let dir = temp_dir("glob_sym");
+    let safe = dir.join("safe");
+    let outside = dir.join("outside");
+    fs::create_dir_all(&safe).unwrap();
+    fs::create_dir_all(&outside).unwrap();
+    fs::write(safe.join("ok.rs"), "ok").unwrap();
+    fs::write(outside.join("secret.rs"), "secret").unwrap();
+    symlink(&outside, safe.join("escape_link")).unwrap();
+
+    let s = write_script(
+        &dir,
+        "gs.ward",
+        "allow fs.read(\"./safe\")\nprint(fs.glob(\"./safe\", \"*.rs\").join(\",\"))\n",
+    );
+    let res = run_ward(&["run", "--allow-all", s.to_str().unwrap()], Some(&dir));
+    assert!(
+        res.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&res.stderr)
+    );
+    let out = String::from_utf8_lossy(&res.stdout);
+    assert!(out.contains("ok.rs"));
+    assert!(!out.contains("secret.rs"), "symlink escape leaked: {}", out);
     let _ = fs::remove_dir_all(&dir);
 }
