@@ -144,18 +144,67 @@ fn run_program(
     }
 }
 
+fn repl_err(color: bool, msg: &dyn std::fmt::Display) {
+    if color {
+        eprintln!("\x1b[1;31merror:\x1b[0m {}", msg);
+    } else {
+        eprintln!("error: {}", msg);
+    }
+}
+
+fn use_color() -> bool {
+    env::var_os("NO_COLOR").is_none()
+}
+
+fn short_cwd() -> String {
+    env::current_dir()
+        .ok()
+        .and_then(|p| p.file_name().map(|n| n.to_string_lossy().into_owned()))
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| {
+            env::current_dir()
+                .map(|p| p.display().to_string())
+                .unwrap_or_else(|_| "?".to_string())
+        })
+}
+
+fn print_repl_banner(color: bool) {
+    let ver = env!("CARGO_PKG_VERSION");
+    let cwd = env::current_dir()
+        .map(|p| p.display().to_string())
+        .unwrap_or_else(|_| "?".to_string());
+    if color {
+        println!("\x1b[38;5;75m╭────────────────────────────────────────────────────────╮\x1b[0m");
+        println!(
+            "\x1b[38;5;75m│\x1b[0m  \x1b[1;37mWARD\x1b[0m \x1b[38;5;39mv{ver}\x1b[0m  \x1b[2mWrite. Automate. Restrict. Deploy.\x1b[0m     \x1b[38;5;75m│\x1b[0m"
+        );
+        println!(
+            "\x1b[38;5;75m│\x1b[0m  \x1b[2mmode:\x1b[0m \x1b[32mdeny-by-default\x1b[0m  \x1b[2mcmds:\x1b[0m help pwd cd clear exit   \x1b[38;5;75m│\x1b[0m"
+        );
+        println!("\x1b[38;5;75m╰────────────────────────────────────────────────────────╯\x1b[0m");
+        println!("  \x1b[2mcwd:\x1b[0m {cwd}\n");
+    } else {
+        println!("WARD v{ver} - Write. Automate. Restrict. Deploy.");
+        println!("mode: deny-by-default | cmds: help pwd cd clear exit");
+        println!("cwd: {cwd}\n");
+    }
+}
+
 fn run_repl() -> Result<i32, String> {
-    println!(
-        "ward {} REPL — type 'help', 'pwd', 'cd <dir>', or 'exit'",
-        env!("CARGO_PKG_VERSION")
-    );
+    let color = use_color();
+    print_repl_banner(color);
     let stdin = io::stdin();
     let mut stdout = io::stdout();
     let mut line = String::new();
     let grants = Grants::default();
 
     loop {
-        print!("ward> ");
+        let dir = short_cwd();
+        if color {
+            print!("\x1b[1;38;5;75mward\x1b[0m \x1b[2m[{dir}]\x1b[0m\x1b[38;5;39m❯\x1b[0m ");
+        } else {
+            print!("ward [{dir}]> ");
+        }
         let _ = stdout.flush();
         line.clear();
         if stdin
@@ -173,20 +222,37 @@ fn run_repl() -> Result<i32, String> {
         if trimmed == "exit" || trimmed == "quit" {
             break;
         }
+        if trimmed == "clear" || trimmed == "cls" {
+            if color {
+                print!("\x1b[2J\x1b[H");
+                let _ = stdout.flush();
+            }
+            continue;
+        }
+        if trimmed == "version" {
+            println!("ward {}", env!("CARGO_PKG_VERSION"));
+            continue;
+        }
         if trimmed == "help" {
-            println!("Builtins: pwd, cd <dir>, exit, help — or enter any Ward statement.");
+            println!("  help        show this help");
+            println!("  pwd         print current directory");
+            println!("  cd <dir>    change directory");
+            println!("  clear/cls   clear screen");
+            println!("  version     print Ward version");
+            println!("  exit/quit   leave the REPL");
+            println!("  <expr>      run any pure Ward statement (e.g. print(1 + 2))");
             continue;
         }
         if trimmed == "pwd" {
             match env::current_dir() {
                 Ok(d) => println!("{}", d.display()),
-                Err(e) => eprintln!("error: {}", e),
+                Err(e) => repl_err(color, &e),
             }
             continue;
         }
         if let Some(rest) = trimmed.strip_prefix("cd ") {
             if let Err(e) = env::set_current_dir(rest.trim()) {
-                eprintln!("error: {}", e);
+                repl_err(color, &e);
             }
             continue;
         }
@@ -202,10 +268,10 @@ fn run_repl() -> Result<i32, String> {
                     false,
                     t0,
                 ) {
-                    eprintln!("error: {}", e);
+                    repl_err(color, &e);
                 }
             }
-            Err(e) => eprintln!("error: {}", e),
+            Err(e) => repl_err(color, &e),
         }
     }
     Ok(0)
