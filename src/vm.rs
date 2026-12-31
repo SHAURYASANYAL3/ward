@@ -206,6 +206,7 @@ enum Op {
 struct CompiledFn {
     code: Vec<Op>,
     num_locals: usize,
+    arity: usize,
 }
 
 struct Compiler {
@@ -741,7 +742,14 @@ fn compile_program(program: &Program) -> Result<Compiler, WardError> {
                         "cannot redeclare built-in immutable global 'args'",
                     ));
                 }
-                if !global_indices.contains_key(name) {
+                if let Some(&(_, prev_mut)) = global_indices.get(name) {
+                    if !prev_mut {
+                        return Err(WardError::runtime(
+                            "check",
+                            format!("cannot redeclare immutable top-level variable '{}'", name),
+                        ));
+                    }
+                } else {
                     global_indices.insert(name.clone(), (num_globals, *mutable));
                     num_globals += 1;
                 }
@@ -770,11 +778,13 @@ fn compile_program(program: &Program) -> Result<Compiler, WardError> {
         CompiledFn {
             code: b.code,
             num_locals: b.max_locals,
+            arity: 0,
         }
     };
     compiler.fns.push(main_fn);
 
     for (params, body) in fn_defs {
+        let arity = params.len();
         let mut b = FnBuilder::new(&compiler, false);
         for p in params {
             b.alloc_local(Some(p), true);
@@ -787,6 +797,7 @@ fn compile_program(program: &Program) -> Result<Compiler, WardError> {
         compiler.fns.push(CompiledFn {
             code: b.code,
             num_locals: b.max_locals,
+            arity,
         });
     }
 
@@ -881,6 +892,15 @@ fn par_run_map(
             format!("unknown function '{}' for par call", fn_name),
         )
     })?;
+    if compiled.fns[fidx].arity != 1 {
+        return Err(WardError::runtime(
+            "par",
+            format!(
+                "par function '{}' must take exactly 1 argument, got {}",
+                fn_name, compiled.fns[fidx].arity
+            ),
+        ));
+    }
     let total = items.len();
     let workers = max_workers.min(total).max(1);
     let next_idx = AtomicUsize::new(0);

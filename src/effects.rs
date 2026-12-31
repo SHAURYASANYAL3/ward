@@ -194,6 +194,15 @@ impl Effects {
             println!("[dry-run] fs.copy(\"{}\", \"{}\")", src_raw, dst_raw);
             return Ok(());
         }
+        if !src.exists() {
+            return Err(WardError::runtime(
+                "io",
+                format!(
+                    "fs.copy('{}', '{}') failed: source does not exist",
+                    src_raw, dst_raw
+                ),
+            ));
+        }
         if let Some(parent) = dst.parent() {
             if !parent.as_os_str().is_empty() {
                 fs::create_dir_all(parent).map_err(|e| {
@@ -334,10 +343,16 @@ impl Effects {
             return Err(WardError::runtime("net", format!("invalid URL '{}'", url)));
         };
 
-        let (host_port, path) = match rest.find('/') {
+        let (host_port, path) = match rest.find(['/', '?', '#']) {
             Some(idx) => (&rest[..idx], &rest[idx..]),
             None => (rest, "/"),
         };
+        if host_port.contains('@') {
+            return Err(WardError::runtime(
+                "net",
+                "URL userinfo (user:pass@host) is not allowed",
+            ));
+        }
         let (host, port) = if let Some(after_bracket) = host_port.strip_prefix('[') {
             let (h, tail) = after_bracket.split_once(']').ok_or_else(|| {
                 WardError::runtime("net", format!("invalid IPv6 host '{}'", host_port))
@@ -423,8 +438,10 @@ impl Effects {
         let _ = stream.set_write_timeout(Some(timeout));
 
         let req = format!(
-            "GET {} HTTP/1.1\r\nHost: {}\r\nConnection: close\r\nUser-Agent: ward/0.3\r\n\r\n",
-            path, host_port
+            "GET {} HTTP/1.1\r\nHost: {}\r\nConnection: close\r\nUser-Agent: ward/{}\r\n\r\n",
+            path,
+            host_port,
+            env!("CARGO_PKG_VERSION")
         );
         stream
             .write_all(req.as_bytes())
@@ -432,9 +449,18 @@ impl Effects {
 
         let mut buf = Vec::new();
         stream
-            .take(MAX_HTTP_BYTES)
+            .take(MAX_HTTP_BYTES + 1)
             .read_to_end(&mut buf)
             .map_err(|e| WardError::runtime("net", format!("response read failed: {}", e)))?;
+        if (buf.len() as u64) > MAX_HTTP_BYTES {
+            return Err(WardError::runtime(
+                "limit",
+                format!(
+                    "http.get response exceeded limit ({} bytes)",
+                    MAX_HTTP_BYTES
+                ),
+            ));
+        }
 
         let raw = String::from_utf8_lossy(&buf);
         let (head, body) = raw.split_once("\r\n\r\n").unwrap_or((raw.as_ref(), ""));
@@ -839,7 +865,8 @@ fn is_disallowed_ssrf_ip(ip: std::net::IpAddr) -> bool {
             let o = v4.octets();
             let is_cgnat = o[0] == 100 && (64..=127).contains(&o[1]);
             let is_benchmark = o[0] == 198 && (o[1] == 18 || o[1] == 19);
-            let is_reserved = o[0] >= 240 || o[0] == 0;
+            let is_reserved =
+                o[0] >= 240 || o[0] == 0 || (o[0] == 192 && o[1] == 0 && (o[2] == 0 || o[2] == 2));
             v4.is_loopback()
                 || v4.is_private()
                 || v4.is_link_local()

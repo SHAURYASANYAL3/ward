@@ -958,3 +958,79 @@ fn repl_shell_commands_work() {
     assert!(dir.join("demo").is_dir());
     let _ = fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn review_fixes_regression() {
+    let dir = temp_dir("review_fixes");
+
+    // 1. proc.read("git") must be rejected (only "*" is valid).
+    let pr = write_script(&dir, "pr.ward", "allow proc.read(\"git\")\nprint(1)\n");
+    let r1 = run_ward(&["check", pr.to_str().unwrap()], Some(&dir));
+    assert!(!r1.status.success());
+    assert!(String::from_utf8_lossy(&r1.stderr).contains("only supports \"*\""));
+
+    // 2. Redeclaring immutable top-level variable must fail.
+    let redec = write_script(&dir, "rd.ward", "let x = 1\nlet x = 2\n");
+    let r2 = run_ward(&["run", redec.to_str().unwrap()], Some(&dir));
+    assert!(!r2.status.success());
+    assert!(String::from_utf8_lossy(&r2.stderr).contains("cannot redeclare immutable"));
+
+    // 3. par.map rejects functions whose arity != 1.
+    let pa = write_script(
+        &dir,
+        "pa.ward",
+        "fn add(a, b) { return a + b }\npar.map([1, 2], \"add\")\n",
+    );
+    let r3 = run_ward(&["run", pa.to_str().unwrap()], Some(&dir));
+    assert!(!r3.status.success());
+    assert!(String::from_utf8_lossy(&r3.stderr).contains("exactly 1 argument"));
+
+    // 4. http.get rejects userinfo (user:pass@host).
+    let ui = write_script(
+        &dir,
+        "ui.ward",
+        "allow net.get(\"example.com\")\nhttp.get(\"http://user:pass@example.com/\")\n",
+    );
+    let r4 = run_ward(&["run", "--allow-all", ui.to_str().unwrap()], Some(&dir));
+    assert!(!r4.status.success());
+    assert!(String::from_utf8_lossy(&r4.stderr).contains("userinfo"));
+
+    // 5. fs.copy does not create destination parent dirs when src does not exist.
+    let cp = write_script(
+        &dir,
+        "cp.ward",
+        "allow fs.read(\"./src\")\nallow fs.write(\"./dst\")\nfs.copy(\"./src/missing.txt\", \"./dst/sub/out.txt\")\n",
+    );
+    let r5 = run_ward(&["run", "--allow-all", cp.to_str().unwrap()], Some(&dir));
+    assert!(!r5.status.success());
+    assert!(!dir.join("dst").join("sub").exists());
+
+    // 6. env.pass actually forwards the allowed var and does not leak others.
+    let cmd_str = if cfg!(windows) {
+        "allow exec(\"cmd\")\nallow env.pass(\"WARD_PASS_TEST\")\nlet r = exec(\"cmd\", [\"/C\", \"echo %WARD_PASS_TEST%:%WARD_SECRET_TEST%\"])\nprint(r.stdout.trim())\n"
+    } else {
+        "allow exec(\"sh\")\nallow env.pass(\"WARD_PASS_TEST\")\nlet r = exec(\"sh\", [\"-c\", \"echo $WARD_PASS_TEST:$WARD_SECRET_TEST\"])\nprint(r.stdout.trim())\n"
+    };
+    let ep = write_script(&dir, "ep.ward", cmd_str);
+    let out = Command::new(ward_bin())
+        .args(["run", "--allow-all", ep.to_str().unwrap()])
+        .current_dir(&dir)
+        .env("WARD_PASS_TEST", "ALLOWED")
+        .env("WARD_SECRET_TEST", "LEAKED_VALUE")
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(stdout.contains("ALLOWED"), "stdout: {}", stdout);
+    assert!(
+        !stdout.contains("LEAKED_VALUE"),
+        "secret leaked: {}",
+        stdout
+    );
+
+    let _ = fs::remove_dir_all(&dir);
+}

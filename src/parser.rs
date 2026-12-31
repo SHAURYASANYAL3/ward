@@ -126,8 +126,26 @@ impl Parser {
                 ("env", "pass") => Cap::EnvPass(arg),
                 ("net", "get") => Cap::NetGet(arg),
                 ("net", "serve") => Cap::NetServe(arg),
-                ("proc", "read") => Cap::ProcRead,
-                ("proc", "kill") => Cap::ProcKill,
+                ("proc", "read") => {
+                    if arg != "*" {
+                        return Err(WardError::new(
+                            arg_span,
+                            "parse",
+                            "proc.read only supports \"*\" (per-process scoping is not yet implemented)",
+                        ));
+                    }
+                    Cap::ProcRead
+                }
+                ("proc", "kill") => {
+                    if arg != "*" {
+                        return Err(WardError::new(
+                            arg_span,
+                            "parse",
+                            "proc.kill only supports \"*\" (per-process scoping is not yet implemented)",
+                        ));
+                    }
+                    Cap::ProcKill
+                }
                 _ => {
                     return Err(WardError::new(
                         first_span,

@@ -179,13 +179,13 @@ fn print_repl_banner(color: bool) {
             "\x1b[38;5;75m│\x1b[0m  \x1b[1;37mWARD\x1b[0m \x1b[38;5;39mv{ver}\x1b[0m  \x1b[2mWrite. Automate. Restrict. Deploy.\x1b[0m     \x1b[38;5;75m│\x1b[0m"
         );
         println!(
-            "\x1b[38;5;75m│\x1b[0m  \x1b[2mmode:\x1b[0m \x1b[32mdeny-by-default\x1b[0m  \x1b[2mcmds:\x1b[0m help pwd cd clear exit   \x1b[38;5;75m│\x1b[0m"
+            "\x1b[38;5;75m│\x1b[0m  \x1b[2mscripts:\x1b[0m \x1b[32mdeny-by-default\x1b[0m \x1b[2m| shell: interactive | help exit\x1b[0m \x1b[38;5;75m│\x1b[0m"
         );
         println!("\x1b[38;5;75m╰────────────────────────────────────────────────────────╯\x1b[0m");
         println!("  \x1b[2mcwd:\x1b[0m {cwd}\n");
     } else {
         println!("WARD v{ver} - Write. Automate. Restrict. Deploy.");
-        println!("mode: deny-by-default | cmds: help pwd cd clear exit");
+        println!("scripts: deny-by-default | shell: interactive | cmds: help pwd cd clear exit");
         println!("cwd: {cwd}\n");
     }
 }
