@@ -1,0 +1,14 @@
+// Sample Ward script: list files in ./src and print a summary.
+allow fs.read("./src")
+allow env.read("WARD_MODE")
+
+let mode = env.get("WARD_MODE") ?? "dev"
+print("mode:", mode)
+
+let files = fs.list("./src")
+let rs_count = 0
+for f in files {
+  if f.ends_with(".rs") {
+    print("found:", f)
+  }
+}

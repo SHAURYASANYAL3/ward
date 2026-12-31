@@ -1,0 +1,9 @@
+allow fs.read("./src")
+
+fn hash_file(p) {
+  return path.basename(p) + ":" + crypto.sha256(fs.read(p)).slice(0, 8)
+}
+
+let files = fs.glob("./src", "*.rs")
+let hashes = par.map(files, "hash_file")
+print("hashed=" + json.stringify(hashes.len()))

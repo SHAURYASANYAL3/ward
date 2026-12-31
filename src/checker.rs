@@ -1,0 +1,427 @@
+use std::collections::HashMap;
+
+use crate::ast::{Cap, Expr, Program, Span, Stmt, WardError};
+
+pub fn check(program: &Program) -> Result<(), WardError> {
+    let mut has_fs_read = false;
+    let mut has_fs_write = false;
+    let mut has_env_read = false;
+    let mut has_net_get = false;
+    let mut allowed_exec: Vec<&str> = Vec::new();
+
+    for decl in &program.caps {
+        match &decl.cap {
+            Cap::FsRead(_) => has_fs_read = true,
+            Cap::FsWrite(_) => has_fs_write = true,
+            Cap::EnvRead(_) => has_env_read = true,
+            Cap::EnvPass(_) => {}
+            Cap::NetGet(_) => has_net_get = true,
+            Cap::Exec(bin) => allowed_exec.push(bin.as_str()),
+        }
+    }
+
+    let mut user_fns: HashMap<&str, usize> = HashMap::new();
+    for stmt in &program.stmts {
+        if let Stmt::Fn {
+            name, params, span, ..
+        } = stmt
+        {
+            if user_fns.insert(name.as_str(), params.len()).is_some() {
+                return Err(WardError::new(
+                    *span,
+                    "check",
+                    format!("duplicate function definition '{}'", name),
+                ));
+            }
+        }
+    }
+
+    let ctx = CheckCtx {
+        has_fs_read,
+        has_fs_write,
+        has_env_read,
+        has_net_get,
+        allowed_exec,
+        user_fns,
+        in_fn: false,
+        in_loop: false,
+    };
+
+    for stmt in &program.stmts {
+        ctx.check_stmt(stmt)?;
+    }
+    Ok(())
+}
+
+struct CheckCtx<'a> {
+    has_fs_read: bool,
+    has_fs_write: bool,
+    has_env_read: bool,
+    has_net_get: bool,
+    allowed_exec: Vec<&'a str>,
+    user_fns: HashMap<&'a str, usize>,
+    in_fn: bool,
+    in_loop: bool,
+}
+
+impl<'a> CheckCtx<'a> {
+    fn child(&self, in_fn: bool, in_loop: bool) -> CheckCtx<'a> {
+        CheckCtx {
+            has_fs_read: self.has_fs_read,
+            has_fs_write: self.has_fs_write,
+            has_env_read: self.has_env_read,
+            has_net_get: self.has_net_get,
+            allowed_exec: self.allowed_exec.clone(),
+            user_fns: self.user_fns.clone(),
+            in_fn,
+            in_loop,
+        }
+    }
+
+    fn check_stmt(&self, stmt: &Stmt) -> Result<(), WardError> {
+        match stmt {
+            Stmt::Let { expr, .. } | Stmt::Assign { expr, .. } => self.check_expr(expr),
+            Stmt::If {
+                cond,
+                then_body,
+                else_body,
+            } => {
+                self.check_expr(cond)?;
+                for s in then_body {
+                    self.check_stmt(s)?;
+                }
+                if let Some(eb) = else_body {
+                    for s in eb {
+                        self.check_stmt(s)?;
+                    }
+                }
+                Ok(())
+            }
+            Stmt::For { iter, body, .. } => {
+                self.check_expr(iter)?;
+                let inner = self.child(self.in_fn, true);
+                for s in body {
+                    inner.check_stmt(s)?;
+                }
+                Ok(())
+            }
+            Stmt::While { cond, body } => {
+                self.check_expr(cond)?;
+                let inner = self.child(self.in_fn, true);
+                for s in body {
+                    inner.check_stmt(s)?;
+                }
+                Ok(())
+            }
+            Stmt::Break(span) => {
+                if !self.in_loop {
+                    return Err(WardError::new(
+                        *span,
+                        "check",
+                        "'break' can only be used inside a loop",
+                    ));
+                }
+                Ok(())
+            }
+            Stmt::Continue(span) => {
+                if !self.in_loop {
+                    return Err(WardError::new(
+                        *span,
+                        "check",
+                        "'continue' can only be used inside a loop",
+                    ));
+                }
+                Ok(())
+            }
+            Stmt::Try {
+                try_body,
+                catch_body,
+                ..
+            } => {
+                for s in try_body {
+                    self.check_stmt(s)?;
+                }
+                for s in catch_body {
+                    self.check_stmt(s)?;
+                }
+                Ok(())
+            }
+            Stmt::Fn { body, .. } => {
+                let inner = self.child(true, false);
+                for s in body {
+                    inner.check_stmt(s)?;
+                }
+                Ok(())
+            }
+            Stmt::Return { expr, span } => {
+                if !self.in_fn {
+                    return Err(WardError::new(
+                        *span,
+                        "check",
+                        "'return' can only be used inside a function",
+                    ));
+                }
+                if let Some(e) = expr {
+                    self.check_expr(e)?;
+                }
+                Ok(())
+            }
+            Stmt::Expr(e) => self.check_expr(e),
+        }
+    }
+
+    fn require_arity(
+        &self,
+        name: &str,
+        got: usize,
+        want: usize,
+        span: Span,
+    ) -> Result<(), WardError> {
+        if got != want {
+            return Err(WardError::new(
+                span,
+                "check",
+                format!("'{}' expects {} argument(s), got {}", name, want, got),
+            ));
+        }
+        Ok(())
+    }
+
+    fn check_expr(&self, expr: &Expr) -> Result<(), WardError> {
+        match expr {
+            Expr::List(items, _) => {
+                for item in items {
+                    self.check_expr(item)?;
+                }
+                Ok(())
+            }
+            Expr::Unary { expr, .. } => self.check_expr(expr),
+            Expr::Binary { left, right, .. } => {
+                self.check_expr(left)?;
+                self.check_expr(right)
+            }
+            Expr::Field { target, .. } => self.check_expr(target),
+            Expr::Index { target, index, .. } => {
+                self.check_expr(target)?;
+                self.check_expr(index)
+            }
+            Expr::MethodCall {
+                target,
+                name,
+                args,
+                span,
+            } => {
+                self.check_expr(target)?;
+                for a in args {
+                    self.check_expr(a)?;
+                }
+                match name.as_str() {
+                    "ends_with" | "starts_with" | "contains" | "split" | "join" | "push"
+                    | "has" => {
+                        self.require_arity(name, args.len(), 1, *span)?;
+                    }
+                    "replace" | "slice" => {
+                        self.require_arity(name, args.len(), 2, *span)?;
+                    }
+                    "len" | "trim" | "lower" | "upper" | "lines" | "sort" | "reverse"
+                    | "unique" | "keys" | "values" => {
+                        self.require_arity(name, args.len(), 0, *span)?;
+                    }
+                    _ => {
+                        return Err(WardError::new(
+                            *span,
+                            "check",
+                            format!("unknown method '{}'", name),
+                        ));
+                    }
+                }
+                Ok(())
+            }
+            Expr::Call { callee, args, span } => {
+                for a in args {
+                    self.check_expr(a)?;
+                }
+                match callee.as_str() {
+                    "print" => Ok(()),
+                    "range" => {
+                        if args.len() != 1 && args.len() != 2 {
+                            return Err(WardError::new(
+                                *span,
+                                "check",
+                                format!("'range' expects 1 or 2 argument(s), got {}", args.len()),
+                            ));
+                        }
+                        Ok(())
+                    }
+                    "cwd" | "time.now" => self.require_arity(callee, args.len(), 0, *span),
+                    "len" | "exit" | "json.parse" | "json.stringify" | "which" | "path.dirname"
+                    | "path.basename" | "path.ext" | "path.abs" | "time.sleep"
+                    | "crypto.sha256" => self.require_arity(callee, args.len(), 1, *span),
+                    "path.join" => self.require_arity(callee, args.len(), 2, *span),
+                    "fs.read" | "fs.list" | "fs.exists" | "fs.stat" => {
+                        self.require_arity(callee, args.len(), 1, *span)?;
+                        if !self.has_fs_read {
+                            return Err(WardError::new(
+                                *span,
+                                "cap",
+                                format!("'{}' requires an allow fs.read(...) declaration", callee),
+                            ));
+                        }
+                        Ok(())
+                    }
+                    "fs.glob" => {
+                        self.require_arity(callee, args.len(), 2, *span)?;
+                        if !self.has_fs_read {
+                            return Err(WardError::new(
+                                *span,
+                                "cap",
+                                "'fs.glob' requires an allow fs.read(...) declaration",
+                            ));
+                        }
+                        Ok(())
+                    }
+                    "fs.write" | "fs.append" => {
+                        self.require_arity(callee, args.len(), 2, *span)?;
+                        if !self.has_fs_write {
+                            return Err(WardError::new(
+                                *span,
+                                "cap",
+                                format!("'{}' requires an allow fs.write(...) declaration", callee),
+                            ));
+                        }
+                        Ok(())
+                    }
+                    "fs.mkdir" | "fs.delete" => {
+                        self.require_arity(callee, args.len(), 1, *span)?;
+                        if !self.has_fs_write {
+                            return Err(WardError::new(
+                                *span,
+                                "cap",
+                                format!("'{}' requires an allow fs.write(...) declaration", callee),
+                            ));
+                        }
+                        Ok(())
+                    }
+                    "fs.copy" => {
+                        self.require_arity(callee, args.len(), 2, *span)?;
+                        if !self.has_fs_read || !self.has_fs_write {
+                            return Err(WardError::new(
+                                *span,
+                                "cap",
+                                "'fs.copy' requires allow fs.read(...) and allow fs.write(...)",
+                            ));
+                        }
+                        Ok(())
+                    }
+                    "fs.move" => {
+                        self.require_arity(callee, args.len(), 2, *span)?;
+                        if !self.has_fs_write {
+                            return Err(WardError::new(
+                                *span,
+                                "cap",
+                                "'fs.move' requires an allow fs.write(...) declaration",
+                            ));
+                        }
+                        Ok(())
+                    }
+                    "env.get" => {
+                        self.require_arity(callee, args.len(), 1, *span)?;
+                        if !self.has_env_read {
+                            return Err(WardError::new(
+                                *span,
+                                "cap",
+                                "'env.get' requires an allow env.read(...) declaration",
+                            ));
+                        }
+                        Ok(())
+                    }
+                    "http.get" => {
+                        self.require_arity(callee, args.len(), 1, *span)?;
+                        if !self.has_net_get {
+                            return Err(WardError::new(
+                                *span,
+                                "cap",
+                                "'http.get' requires an allow net.get(...) declaration",
+                            ));
+                        }
+                        Ok(())
+                    }
+                    "par.map" | "par.filter" => self.require_arity(callee, args.len(), 2, *span),
+                    "par.map_limit" | "par.map_timeout" => {
+                        self.require_arity(callee, args.len(), 3, *span)
+                    }
+                    "par.exec" => {
+                        self.require_arity(callee, args.len(), 1, *span)?;
+                        if self.allowed_exec.is_empty() {
+                            return Err(WardError::new(
+                                *span,
+                                "cap",
+                                "'par.exec' requires at least one allow exec(\"...\") declaration",
+                            ));
+                        }
+                        Ok(())
+                    }
+                    "exec_timeout" => {
+                        self.require_arity(callee, args.len(), 3, *span)?;
+                        if self.allowed_exec.is_empty() {
+                            return Err(WardError::new(
+                                *span,
+                                "cap",
+                                "'exec_timeout' requires an allow exec(\"...\") declaration",
+                            ));
+                        }
+                        if let Some(Expr::Str(bin, bin_span)) = args.first() {
+                            if !self.allowed_exec.contains(&bin.as_str()) {
+                                return Err(WardError::new(
+                                    *bin_span,
+                                    "cap",
+                                    format!(
+                                        "'exec_timeout(\"{}\")' is not declared in allow headers",
+                                        bin
+                                    ),
+                                ));
+                            }
+                        }
+                        Ok(())
+                    }
+                    "exec" => {
+                        self.require_arity(callee, args.len(), 2, *span)?;
+                        if self.allowed_exec.is_empty() {
+                            return Err(WardError::new(
+                                *span,
+                                "cap",
+                                "'exec' requires an allow exec(\"...\") declaration",
+                            ));
+                        }
+                        if let Some(Expr::Str(bin, bin_span)) = args.first() {
+                            if !self.allowed_exec.contains(&bin.as_str()) {
+                                return Err(WardError::new(
+                                    *bin_span,
+                                    "cap",
+                                    format!("'exec(\"{}\")' is not declared in allow headers", bin),
+                                ));
+                            }
+                        }
+                        Ok(())
+                    }
+                    other => {
+                        if let Some(&want) = self.user_fns.get(other) {
+                            self.require_arity(other, args.len(), want, *span)
+                        } else {
+                            Err(WardError::new(
+                                *span,
+                                "check",
+                                format!("unknown function '{}'", other),
+                            ))
+                        }
+                    }
+                }
+            }
+            Expr::Int(_, _)
+            | Expr::Bool(_, _)
+            | Expr::Str(_, _)
+            | Expr::Null(_)
+            | Expr::Var(_, _) => Ok(()),
+        }
+    }
+}

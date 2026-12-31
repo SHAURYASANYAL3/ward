@@ -1,0 +1,14 @@
+[package]
+name = "ward"
+version = "0.5.0"
+edition = "2021"
+description = "Capability-locked, dry-run-first automation scripting language"
+
+[dependencies]
+
+[profile.release]
+opt-level = 3
+lto = true
+codegen-units = 1
+strip = true
+panic = "abort"

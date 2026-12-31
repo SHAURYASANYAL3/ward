@@ -1,0 +1,15 @@
+allow fs.read("./src")
+allow fs.write("./backup")
+
+fs.mkdir("./backup")
+let files = fs.glob("./src", "*.rs")
+let mut count = 0
+for f in files {
+  let name = path.basename(f)
+  let dst = path.join("./backup", name)
+  fs.copy(f, dst)
+  let h = crypto.sha256(fs.read(f))
+  fs.append("./backup/manifest.txt", name + " " + h + "\n")
+  count = count + 1
+}
+print("backed_up=" + json.stringify(count))

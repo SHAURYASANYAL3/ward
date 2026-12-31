@@ -1,0 +1,11 @@
+allow fs.read("./cfg")
+
+let mut mode = "default"
+try {
+  let raw = fs.read("./cfg/missing.json")
+  let cfg = json.parse(raw)
+  mode = cfg.mode
+} catch e {
+  mode = "fallback"
+}
+print("mode=" + mode)

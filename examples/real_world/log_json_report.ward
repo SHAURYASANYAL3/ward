@@ -1,0 +1,14 @@
+allow fs.read("./input")
+allow fs.write("./out")
+
+let lines = fs.read("./input/service.log").lines()
+let mut errors = 0
+let mut warns = 0
+for l in lines {
+  if l.contains("ERROR") { errors = errors + 1 }
+  if l.contains("WARN") { warns = warns + 1 }
+}
+let summary = "{\"errors\":" + json.stringify(errors) + ",\"warns\":" + json.stringify(warns) + ",\"total\":" + json.stringify(lines.len()) + "}"
+let parsed = json.parse(summary)
+fs.write("./out/report.json", json.stringify(parsed))
+print(parsed.errors, parsed.warns, parsed.total)

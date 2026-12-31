@@ -1,0 +1,385 @@
+mod ast;
+mod checker;
+mod crypto;
+mod effects;
+mod json;
+mod lexer;
+mod parser;
+mod vm;
+
+use std::collections::HashSet;
+use std::env;
+use std::fs;
+use std::io::{self, BufRead, Write};
+use std::path::{Path, PathBuf};
+use std::process;
+use std::time::Instant;
+
+use ast::{Cap, CapDecl, Program, WardError};
+
+const DEFAULT_EXEC_TIMEOUT_MS: u64 = 30_000;
+
+fn parse_and_check_src(src: &str) -> Result<Program, WardError> {
+    let tokens = lexer::tokenize(src)?;
+    let program = parser::parse(tokens)?;
+    checker::check(&program)?;
+    Ok(program)
+}
+
+fn load_and_check(path: &str) -> Result<Program, WardError> {
+    let src = fs::read_to_string(path)
+        .map_err(|e| WardError::runtime("io", format!("cannot read '{}': {}", path, e)))?;
+    parse_and_check_src(&src)
+}
+
+fn print_usage() {
+    eprintln!("ward {}", env!("CARGO_PKG_VERSION"));
+    eprintln!("usage:");
+    eprintln!("  ward                          (start interactive REPL)");
+    eprintln!("  ward repl                     (start interactive REPL)");
+    eprintln!("  ward version | help");
+    eprintln!("  ward caps <script.ward>");
+    eprintln!("  ward check <script.ward>");
+    eprintln!("  ward eval [--allow-all] [--dry-run] [--time] <code> [-- <args>...]");
+    eprintln!("  ward run [--dry-run] [--allow-all] [--time] [--exec-timeout-ms <ms>]");
+    eprintln!("           [--allow-fs-read <path>] [--allow-fs-write <path>]");
+    eprintln!("           [--allow-env <key>] [--allow-env-pass <key>]");
+    eprintln!("           [--allow-net <host>] [--allow-exec <bin>]");
+    eprintln!("           <script.ward> [-- <args>...]");
+}
+
+#[derive(Default)]
+struct Grants {
+    allow_all: bool,
+    fs_read: Vec<PathBuf>,
+    fs_write: Vec<PathBuf>,
+    env_read: HashSet<String>,
+    env_pass: HashSet<String>,
+    net_get: HashSet<String>,
+    exec: HashSet<String>,
+}
+
+impl Grants {
+    fn is_granted(&self, cap: &Cap) -> Result<bool, String> {
+        if self.allow_all {
+            return Ok(true);
+        }
+        Ok(match cap {
+            Cap::FsRead(p) => {
+                let want =
+                    effects::normalize_for_policy(Path::new(p)).map_err(|e| e.to_string())?;
+                self.fs_read.iter().any(|g| want.starts_with(g))
+            }
+            Cap::FsWrite(p) => {
+                let want =
+                    effects::normalize_for_policy(Path::new(p)).map_err(|e| e.to_string())?;
+                self.fs_write.iter().any(|g| want.starts_with(g))
+            }
+            Cap::EnvRead(k) => self.env_read.contains(k),
+            Cap::EnvPass(k) => self.env_pass.contains(k),
+            Cap::NetGet(h) => self.net_get.contains(&h.to_ascii_lowercase()),
+            Cap::Exec(b) => self.exec.contains(b),
+        })
+    }
+}
+
+fn check_grants(decls: &[CapDecl], grants: &Grants) -> Result<(), String> {
+    let mut missing = Vec::new();
+    for d in decls {
+        if !grants.is_granted(&d.cap)? {
+            missing.push(d.cap.to_string());
+        }
+    }
+    if !missing.is_empty() {
+        eprintln!("script requests ungranted capabilities:");
+        for m in &missing {
+            eprintln!("  {}", m);
+        }
+        return Err("re-run with matching --allow-* flags, --allow-all, or --dry-run".into());
+    }
+    Ok(())
+}
+
+fn take_value(args: &[String], idx: &mut usize, flag: &str) -> Result<String, String> {
+    *idx += 1;
+    args.get(*idx)
+        .cloned()
+        .ok_or_else(|| format!("flag '{}' requires a value", flag))
+}
+
+fn run_program(
+    program: &Program,
+    dry_run: bool,
+    grants: &Grants,
+    exec_timeout_ms: u64,
+    script_args: &[String],
+    show_time: bool,
+    t0: Instant,
+) -> Result<i32, String> {
+    if !dry_run {
+        check_grants(&program.caps, grants)?;
+    }
+    let eff = effects::Effects::from_decls(&program.caps, dry_run, exec_timeout_ms)
+        .map_err(|e| e.to_string())?;
+    let result = vm::eval_program(program, &eff, script_args);
+    if show_time {
+        eprintln!("[ward-time] {:.3} ms", t0.elapsed().as_secs_f64() * 1000.0);
+    }
+    match result {
+        Ok(()) => Ok(0),
+        Err(e) => {
+            if let Some(code) = e.exit_code {
+                Ok(code)
+            } else {
+                Err(e.to_string())
+            }
+        }
+    }
+}
+
+fn run_repl() -> Result<i32, String> {
+    println!(
+        "ward {} REPL — type 'help', 'pwd', 'cd <dir>', or 'exit'",
+        env!("CARGO_PKG_VERSION")
+    );
+    let stdin = io::stdin();
+    let mut stdout = io::stdout();
+    let mut line = String::new();
+    let grants = Grants::default();
+
+    loop {
+        print!("ward> ");
+        let _ = stdout.flush();
+        line.clear();
+        if stdin
+            .lock()
+            .read_line(&mut line)
+            .map_err(|e| e.to_string())?
+            == 0
+        {
+            break;
+        }
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        if trimmed == "exit" || trimmed == "quit" {
+            break;
+        }
+        if trimmed == "help" {
+            println!("Builtins: pwd, cd <dir>, exit, help — or enter any Ward statement.");
+            continue;
+        }
+        if trimmed == "pwd" {
+            match env::current_dir() {
+                Ok(d) => println!("{}", d.display()),
+                Err(e) => eprintln!("error: {}", e),
+            }
+            continue;
+        }
+        if let Some(rest) = trimmed.strip_prefix("cd ") {
+            if let Err(e) = env::set_current_dir(rest.trim()) {
+                eprintln!("error: {}", e);
+            }
+            continue;
+        }
+        let t0 = Instant::now();
+        match parse_and_check_src(trimmed) {
+            Ok(prog) => {
+                if let Err(e) = run_program(
+                    &prog,
+                    false,
+                    &grants,
+                    DEFAULT_EXEC_TIMEOUT_MS,
+                    &[],
+                    false,
+                    t0,
+                ) {
+                    eprintln!("error: {}", e);
+                }
+            }
+            Err(e) => eprintln!("error: {}", e),
+        }
+    }
+    Ok(0)
+}
+
+type RunFlags = (bool, bool, u64, Grants, Option<String>, Vec<String>);
+
+fn parse_run_flags(args: &[String]) -> Result<RunFlags, String> {
+    let mut dry_run = false;
+    let mut show_time = false;
+    let mut exec_timeout_ms = DEFAULT_EXEC_TIMEOUT_MS;
+    let mut grants = Grants::default();
+    let mut target: Option<String> = None;
+    let mut script_args: Vec<String> = Vec::new();
+
+    let mut i = 1;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--" => {
+                script_args = args[i + 1..].to_vec();
+                break;
+            }
+            "--dry-run" => dry_run = true,
+            "--allow-all" => grants.allow_all = true,
+            "--time" => show_time = true,
+            "--exec-timeout-ms" => {
+                let v = take_value(args, &mut i, "--exec-timeout-ms")?;
+                exec_timeout_ms = v
+                    .parse::<u64>()
+                    .map_err(|_| format!("invalid --exec-timeout-ms '{}'", v))?;
+            }
+            "--allow-fs-read" => {
+                let p = take_value(args, &mut i, "--allow-fs-read")?;
+                grants
+                    .fs_read
+                    .push(effects::normalize_for_policy(Path::new(&p)).map_err(|e| e.to_string())?);
+            }
+            "--allow-fs-write" => {
+                let p = take_value(args, &mut i, "--allow-fs-write")?;
+                grants
+                    .fs_write
+                    .push(effects::normalize_for_policy(Path::new(&p)).map_err(|e| e.to_string())?);
+            }
+            "--allow-env" => {
+                grants
+                    .env_read
+                    .insert(take_value(args, &mut i, "--allow-env")?);
+            }
+            "--allow-env-pass" => {
+                grants
+                    .env_pass
+                    .insert(take_value(args, &mut i, "--allow-env-pass")?);
+            }
+            "--allow-net" => {
+                grants
+                    .net_get
+                    .insert(take_value(args, &mut i, "--allow-net")?.to_ascii_lowercase());
+            }
+            "--allow-exec" => {
+                grants
+                    .exec
+                    .insert(take_value(args, &mut i, "--allow-exec")?);
+            }
+            other if other.starts_with('-') => {
+                return Err(format!("unknown flag '{}'", other));
+            }
+            other => {
+                if target.is_some() {
+                    return Err("command accepts only 1 script/code argument".into());
+                }
+                target = Some(other.to_string());
+            }
+        }
+        i += 1;
+    }
+
+    Ok((
+        dry_run,
+        show_time,
+        exec_timeout_ms,
+        grants,
+        target,
+        script_args,
+    ))
+}
+
+fn run_cli() -> Result<i32, String> {
+    let args: Vec<String> = env::args().skip(1).collect();
+    if args.is_empty() {
+        return run_repl();
+    }
+
+    match args[0].as_str() {
+        "repl" => run_repl(),
+        "version" | "--version" | "-V" => {
+            println!("ward {}", env!("CARGO_PKG_VERSION"));
+            Ok(0)
+        }
+        "help" | "--help" | "-h" => {
+            print_usage();
+            Ok(0)
+        }
+        "caps" => {
+            if args.len() != 2 {
+                print_usage();
+                return Err("caps expects 1 file argument".into());
+            }
+            let program = load_and_check(&args[1]).map_err(|e| e.to_string())?;
+            if program.caps.is_empty() {
+                println!("(none)");
+            } else {
+                for decl in &program.caps {
+                    println!("{}", decl.cap);
+                }
+            }
+            Ok(0)
+        }
+        "check" => {
+            if args.len() != 2 {
+                print_usage();
+                return Err("check expects 1 file argument".into());
+            }
+            load_and_check(&args[1]).map_err(|e| e.to_string())?;
+            println!("ok");
+            Ok(0)
+        }
+        "eval" => {
+            let (dry_run, show_time, exec_timeout_ms, grants, target, script_args) =
+                parse_run_flags(&args)?;
+            let code = target.ok_or_else(|| {
+                print_usage();
+                "missing code string for eval".to_string()
+            })?;
+            let t0 = Instant::now();
+            let program = parse_and_check_src(&code).map_err(|e| e.to_string())?;
+            run_program(
+                &program,
+                dry_run,
+                &grants,
+                exec_timeout_ms,
+                &script_args,
+                show_time,
+                t0,
+            )
+        }
+        "run" => {
+            let (dry_run, show_time, exec_timeout_ms, grants, target, script_args) =
+                parse_run_flags(&args)?;
+            let path = target.ok_or_else(|| {
+                print_usage();
+                "missing script file".to_string()
+            })?;
+            let t0 = Instant::now();
+            let program = load_and_check(&path).map_err(|e| e.to_string())?;
+            run_program(
+                &program,
+                dry_run,
+                &grants,
+                exec_timeout_ms,
+                &script_args,
+                show_time,
+                t0,
+            )
+        }
+        other => {
+            print_usage();
+            Err(format!("unknown command '{}'", other))
+        }
+    }
+}
+
+fn main() {
+    match run_cli() {
+        Ok(code) => {
+            if code != 0 {
+                process::exit(code);
+            }
+        }
+        Err(msg) => {
+            eprintln!("error: {}", msg);
+            process::exit(1);
+        }
+    }
+}
