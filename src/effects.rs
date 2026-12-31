@@ -617,8 +617,6 @@ pub fn which_bin(bin: &str) -> Option<String> {
         .split(';')
         .map(|s| s.to_string())
         .collect();
-    #[cfg(not(windows))]
-    let exts: Vec<String> = vec![String::new()];
 
     for dir in env::split_paths(&path_var) {
         let candidate = dir.join(bin);
