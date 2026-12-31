@@ -376,10 +376,10 @@ ward/
 <summary><h2>AI Agent Reference (Compact Spec — Ward 0.6.0)</h2></summary>
 
 - **Hard rules:** newline-delimited (no `;`); `"""..."""` multi-line raw strings supported; `i64` only (no floats); no implicit coercion (`+` is int+int or str+str); no string interpolation; all `allow ...` headers must precede all statements; `let` is immutable unless `let mut`; `par.*` takes string function name `"fn_name"` (no closures); `//` line comments only.
-- **Capabilities:** `allow fs.read("<p>")`, `allow fs.write("<p>")`, `allow env.read("<KEY>")`, `allow env.pass("<KEY>")`, `allow net.get("<host>")`, `allow net.serve("<port>")`, `allow exec("<bin>")`.
+- **Capabilities:** `allow fs.read("<p>")`, `allow fs.write("<p>")`, `allow env.read("<KEY>")`, `allow env.pass("<KEY>")`, `allow net.get("<host>")`, `allow net.serve("<port>")`, `allow proc.read("*")`, `allow proc.kill("*")`, `allow exec("<bin>")`.
 - **Types:** `int`, `bool`, `string`, `list`, `map`, `result` (`{ ok, code, stdout, stderr }`), `null`. Prebound global: `args` (immutable `list<string>`).
 - **Pure builtins:** `print(...)`, `len(x)`, `exit(code)`, `range(n|[a,b])`, `cwd()`, `which(bin)`, `json.parse(s)`, `json.stringify(v)`, `crypto.sha256(s)`, `time.now()`, `time.sleep(ms)`, `path.join(a,b)`, `path.dirname(p)`, `path.basename(p)`, `path.ext(p)`, `path.abs(p)`.
-- **Gated builtins:** `fs.read`, `fs.write`, `fs.append`, `fs.list`, `fs.exists`, `fs.stat`, `fs.glob`, `fs.mkdir`, `fs.copy`, `fs.move`, `fs.delete`, `env.get`, `http.get`, `http.serve(dir, port)` *(loopback `127.0.0.1` only, traversal/symlink-safe)*, `exec(bin, [args])`, `exec_timeout(bin, [args], ms)`.
+- **Gated builtins:** `fs.read`, `fs.write`, `fs.append`, `fs.list`, `fs.exists`, `fs.stat`, `fs.glob`, `fs.mkdir`, `fs.copy`, `fs.move`, `fs.delete`, `env.get`, `http.get`, `http.serve(dir, port)` *(loopback `127.0.0.1` only, traversal/symlink-safe)*, `proc.list()` -> `[{pid, name}]`, `proc.kill(pid)` -> `bool`, `exec(bin, [args])`, `exec_timeout(bin, [args], ms)`.
 - **CLI stdin eval:** `ward eval -` reads code from stdin (avoids PowerShell quote stripping).
 - **Concurrency:** `par.map(list, fn)`, `par.map_limit(list, fn, n)`, `par.map_timeout(list, fn, ms)`, `par.filter(list, fn)`, `par.exec([[bin, arg...], ...])`.
 - **Methods:** `string`: `len`, `trim`, `lower`, `upper`, `lines`, `split`, `replace`, `starts_with`, `ends_with`, `contains`, `reverse`, `slice`. `list`: `len`, `join`, `sort`, `reverse`, `unique`, `push` *(returns new list)*, `slice`. `map`: `len`, `keys`, `values`, `has`.

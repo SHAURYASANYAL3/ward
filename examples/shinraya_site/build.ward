@@ -1,0 +1,92 @@
+// Full 6-page static recreation of Shinraya Tech Labs built 100% with Ward 0.6.0.
+// Zero npm, zero frameworks, zero external build tools.
+allow fs.write("./site")
+
+let css = ":root{--bg:#06090f;--panel:#0b111c;--line:#1c2940;--text:#e6edf7;--muted:#8b9bb4;--accent:#38bdf8;--accent2:#60a5fa;--warn:#f59e0b}*{box-sizing:border-box}html,body{margin:0;padding:0;background:var(--bg);color:var(--text);font-family:system-ui,-apple-system,Segoe UI,Roboto,sans-serif;line-height:1.6}a{color:var(--accent);text-decoration:none}a:hover{text-decoration:underline}.mono{font-family:ui-monospace,SFMono-Regular,Consolas,monospace;font-size:.78rem;letter-spacing:.06em;text-transform:uppercase}.topbar{display:flex;align-items:center;justify-content:space-between;padding:1rem 2rem;background:rgba(11,17,28,.92);border-bottom:1px solid var(--line);position:sticky;top:0;z-index:10;backdrop-filter:blur(8px)}.brand{display:flex;align-items:center;gap:.65rem;color:var(--text);font-weight:700;letter-spacing:.08em}.brand-dot{width:12px;height:12px;border:2px solid var(--accent);display:inline-block;transform:rotate(45deg)}.nav{display:flex;gap:1.25rem;flex-wrap:wrap}.nav a{color:var(--muted);font-size:.9rem;font-weight:500}.nav a:hover,.nav a.active{color:var(--text);text-decoration:none}.wrap{max-width:1120px;margin:0 auto;padding:3rem 1.5rem}.hero{display:grid;grid-template-columns:1.25fr .95fr;gap:2.5rem;align-items:center;padding:2.5rem 0}.eyebrow{color:var(--accent);margin-bottom:.75rem;display:inline-block;border:1px solid var(--line);padding:.25rem .65rem;border-radius:4px;background:var(--panel)}h1{font-size:clamp(2.2rem,4.5vw,3.5rem);line-height:1.08;margin:.25rem 0 1rem;letter-spacing:-.02em}h2{font-size:clamp(1.5rem,3vw,2.2rem);line-height:1.2;margin:.4rem 0 1rem}h3{margin:.35rem 0 .5rem;font-size:1.15rem}.lead{color:var(--muted);font-size:1.05rem;max-width:60ch}.btns{display:flex;gap:.85rem;flex-wrap:wrap;margin-top:1.5rem}.btn{display:inline-block;padding:.65rem 1.15rem;border:1px solid var(--line);border-radius:6px;background:var(--panel);color:var(--text);font-weight:600;font-size:.9rem}.btn.primary{background:var(--accent);color:#06111f;border-color:var(--accent)}.btn:hover{opacity:.9;text-decoration:none}.card{background:var(--panel);border:1px solid var(--line);border-radius:8px;padding:1.35rem;position:relative}.card::before,.card::after{content:'';position:absolute;width:10px;height:10px;border-color:var(--accent)}.card::before{top:-1px;left:-1px;border-top:2px solid var(--accent);border-left:2px solid var(--accent)}.card::after{bottom:-1px;right:-1px;border-bottom:2px solid var(--accent);border-right:2px solid var(--accent)}.grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(280px,1fr));gap:1.25rem;margin-top:1.5rem}.tag{display:inline-block;font-size:.72rem;padding:.18rem .5rem;border:1px solid var(--line);border-radius:4px;color:var(--accent2);margin-bottom:.6rem;font-family:ui-monospace,monospace;text-transform:uppercase}.tag.warn{color:var(--warn);border-color:#5b4212}.meta{color:var(--muted);font-size:.82rem;font-family:ui-monospace,monospace;margin-top:.75rem}.ticker{overflow:hidden;border-top:1px solid var(--line);border-bottom:1px solid var(--line);background:#090e18;padding:.65rem 0;white-space:nowrap}.ticker-inner{display:inline-block;animation:scroll 28s linear infinite;color:var(--muted)}.ticker-inner span{margin:0 1.5rem}@keyframes scroll{from{transform:translateX(0)}to{transform:translateX(-50%)}}.bloch-wrap{text-align:center}canvas#bloch{width:100%;max-width:340px;height:280px;cursor:grab;display:block;margin:0 auto}.bloch-ctrls{display:flex;justify-content:center;gap:.45rem;flex-wrap:wrap;margin-top:.6rem}.bloch-ctrls button{background:#090e18;border:1px solid var(--line);color:var(--text);padding:.3rem .65rem;border-radius:4px;cursor:pointer;font-family:ui-monospace,monospace;font-size:.8rem}.bloch-ctrls button:hover{border-color:var(--accent)}.readout{color:var(--accent);font-family:ui-monospace,monospace;font-size:.82rem;margin-top:.5rem}.section{padding:2.5rem 0;border-top:1px solid var(--line)}.stmt{font-size:clamp(1.25rem,2.4vw,1.7rem);color:var(--text);max-width:34ch}.footer{border-top:1px solid var(--line);padding:2rem 1.5rem;margin-top:2rem;color:var(--muted);font-size:.88rem}.footer-in{max-width:1120px;margin:0 auto;display:flex;justify-content:space-between;flex-wrap:wrap;gap:1rem}@media(max-width:860px){.hero{grid-template-columns:1fr}}"
+
+let js = "const c=document.getElementById('bloch');if(c){const ctx=c.getContext('2d');let th=0.33*Math.PI,ph=0.25*Math.PI,spin=true,drag=false,lx=0,ly=0;const out=document.getElementById('bloch-readout');function draw(){const w=c.width,h=c.height,cx=w/2,cy=h/2,r=95;ctx.clearRect(0,0,w,h);ctx.strokeStyle='#1e3352';ctx.lineWidth=1.4;ctx.beginPath();ctx.arc(cx,cy,r,0,Math.PI*2);ctx.stroke();ctx.beginPath();ctx.ellipse(cx,cy,r,r*0.32,0,0,Math.PI*2);ctx.stroke();ctx.beginPath();ctx.moveTo(cx,cy-r-14);ctx.lineTo(cx,cy+r+14);ctx.stroke();ctx.fillStyle='#8b9bb4';ctx.font='12px monospace';ctx.fillText('|0>',cx-10,cy-r-18);ctx.fillText('|1>',cx-10,cy+r+28);const x=Math.sin(th)*Math.cos(ph),y=Math.sin(th)*Math.sin(ph),z=Math.cos(th);const px=cx+x*r*0.92-y*r*0.32,py=cy-z*r*0.92+y*r*0.18;ctx.strokeStyle='#38bdf8';ctx.lineWidth=2.6;ctx.beginPath();ctx.moveTo(cx,cy);ctx.lineTo(px,py);ctx.stroke();ctx.fillStyle='#38bdf8';ctx.beginPath();ctx.arc(px,py,5,0,Math.PI*2);ctx.fill();const p0=Math.round(Math.pow(Math.cos(th/2),2)*1000)/10,p1=Math.round((100-p0)*10)/10;if(out){out.textContent='theta='+(th/Math.PI).toFixed(2)+'pi  phi='+(ph/Math.PI).toFixed(2)+'pi  P(|0>)='+p0.toFixed(1)+'%  P(|1>)='+p1.toFixed(1)+'%';}}function loop(){if(spin&&!drag){ph+=0.012;}draw();requestAnimationFrame(loop);}c.addEventListener('pointerdown',e=>{drag=true;lx=e.clientX;ly=e.clientY;});window.addEventListener('pointerup',()=>{drag=false;});window.addEventListener('pointermove',e=>{if(!drag)return;ph+=(e.clientX-lx)*0.01;th=Math.max(0.02,Math.min(Math.PI-0.02,th+(e.clientY-ly)*0.01));lx=e.clientX;ly=e.clientY;});window.setState=function(t,p){th=t;ph=p;};window.toggleSpin=function(btn){spin=!spin;btn.textContent='SPIN: '+(spin?'ON':'OFF');};loop();}"
+
+fn nav_html(active) {
+  let links = [
+    ["index.html", "Home"],
+    ["research.html", "Research"],
+    ["engineering.html", "Engineering"],
+    ["publications.html", "Publications"],
+    ["about.html", "About"],
+    ["contribute.html", "Contribute"],
+  ]
+  let mut out = "<header class=\"topbar\"><a class=\"brand\" href=\"index.html\"><span class=\"brand-dot\"></span>SHINRAYA TECH LABS</a><nav class=\"nav\">"
+  for item in links {
+    let cls = ""
+    let mut final_cls = ""
+    if item[0] == active {
+      final_cls = " class=\"active\""
+    }
+    out = out + "<a href=\"" + item[0] + "\"" + final_cls + ">" + item[1] + "</a>"
+  }
+  return out + "</nav></header>"
+}
+
+fn page_shell(title, active, body) {
+  let head = "<!doctype html><html lang=\"en\"><head><meta charset=\"utf-8\"><meta name=\"viewport\" content=\"width=device-width,initial-scale=1\"><title>" + title + " — Shinraya Tech Labs</title><link rel=\"stylesheet\" href=\"style.css\"></head><body>"
+  let foot = "<footer class=\"footer\"><div class=\"footer-in\"><div><strong>SHINRAYA TECH LABS</strong><br>Independent inquiry. Open engineering.</div><div>Privacy: Zero cookies &middot; Zero trackers &middot; Pure static client &middot; Built 100% with Ward 0.6.0</div><div><a href=\"https://discord.gg/UT9uaeY46e\">Discord</a> &middot; <a href=\"https://github.com/Shinraya-Tech-Labs\">GitHub</a></div></div></footer><script src=\"bloch.js\"></script></body></html>"
+  return head + nav_html(active) + body + foot
+}
+
+let ticker_items = "<span>REPRODUCIBLE RESEARCH PROTOCOLS</span><span>NEGATIVE OUTCOME REPORTING</span><span>GEOMETRIC LEARNING &amp; TOPOLOGY</span><span>QUANTUM ADVANTAGE SIMULATION</span><span>ROBUST REASONING UNDER CORRUPT VERIFIERS</span><span>BIOPHYSICAL NEURAL DYNAMICS</span><span>OPEN RUNTIME INSTRUMENTATION</span>"
+let ticker = "<div class=\"ticker mono\"><div class=\"ticker-inner\">" + ticker_items + ticker_items + "</div></div>"
+
+let research_cards = [
+  ["Reasoning &amp; RL", "Robust Reasoning RL", "Isolating reward hacking when verifiers are corrupted or noisy using uncertainty-aware reward shaping against GSM8K baselines.", "Hypothesis: Uncertainty-penalized GRPO | Frozen seeds", ""],
+  ["Quantum v0.1.0", "Quantum Advantage Simulator", "Testing neural quantum states, VQE, and QAOA against exact classical references without presuming asymptotic advantage.", "Torus Knot Lattice [3D] | Exact Reference", ""],
+  ["Negative Result Retained", "ATLAS Manifold Engine", "Evaluating persistent topology for multi-hop retrieval on HotpotQA. Graph manifolds failed to beat direct cosine similarity.", "HotpotQA Audit | Hypothesis: Refuted", "warn"],
+  ["Biophysical Modeling", "NeuroSim Dynamics Platform", "Multi-compartment Hodgkin-Huxley dynamics connected directly with continuous-time synaptic plasticity and visualization.", "Channels: Na+ / K+ | Python / C++", ""],
+  ["Autonomous Observability", "AgentWatch Instrumentation", "Full-fidelity provenance, execution replay, and state divergence tracing for autonomous AI-native development loops.", "Telemetry Suite | Runtime Guardrails", ""],
+]
+
+let mut rcards_html = ""
+for rc in research_cards {
+  let mut tcls = "tag"
+  if rc[4] == "warn" { tcls = "tag warn" }
+  rcards_html = rcards_html + "<article class=\"card\"><span class=\"" + tcls + "\">" + rc[0] + "</span><h3>" + rc[1] + "</h3><p class=\"lead\">" + rc[2] + "</p><div class=\"meta\">" + rc[3] + "</div></article>"
+}
+
+let arsenal = [
+  ["Autonomous Systems · Python", "RepoPilot", "Autonomous repository modification and loop evaluation with test-feedback verification."],
+  ["Build Infrastructure · Rust", "VEX", "Fast build and execution infrastructure engineered for reproducible developer workflows."],
+  ["Distributed Telemetry · Go", "PulseStack", "Low-overhead telemetry ingestion and monitoring across distributed experiments."],
+  ["Reactive Pipelines", "FluxCore", "Composable workflow infrastructure for running repeatable research pipelines."],
+]
+
+let mut acards_html = ""
+for ac in arsenal {
+  acards_html = acards_html + "<article class=\"card\"><span class=\"tag\">" + ac[0] + "</span><h3>" + ac[1] + "</h3><p class=\"lead\">" + ac[2] + "</p></article>"
+}
+
+let index_body = "<main id=\"main\"><div class=\"wrap\"><section class=\"hero\"><div><span class=\"eyebrow mono\">Independent AI Research &amp; Computational Systems</span><h1>Investigating artificial intelligence beyond Assumptions.</h1><p class=\"lead\">We isolate how intelligent systems reason, learn, and break under genuine stress — retaining negative outcomes, releasing live testbenches, and publishing reproducible experimental trails.</p><div class=\"btns\"><a class=\"btn primary\" href=\"research.html\">Explore Research Archive &rarr;</a><a class=\"btn\" href=\"https://discord.gg/UT9uaeY46e\">Join Discord &#8599;</a><a class=\"btn\" href=\"engineering.html\">Engineering Systems &#8599;</a></div></div><div class=\"card bloch-wrap\"><div class=\"mono\" style=\"color:var(--muted)\">BLOCH SPHERE 3D &middot; DRAG TO ORBIT</div><canvas id=\"bloch\" width=\"340\" height=\"280\"></canvas><div class=\"readout\" id=\"bloch-readout\"></div><div class=\"bloch-ctrls\"><button onclick=\"setState(0,0)\">|0&rang;</button><button onclick=\"setState(Math.PI,0)\">|1&rang;</button><button onclick=\"setState(Math.PI/2,0)\">|+&rang;</button><button onclick=\"setState(Math.PI/2,Math.PI/2)\">|i&rang;</button><button onclick=\"toggleSpin(this)\">SPIN: ON</button></div></div></section></div>" + ticker + "<div class=\"wrap\"><section class=\"section\" style=\"border-top:none\"><div class=\"mono\" style=\"color:var(--accent)\">Empirical Research Grid</div><h2>Investigating systems where outcomes remain unvarnished.</h2><p class=\"lead\">Each program starts with a falsifiable hypothesis. We evaluate baselines against noisy real-world conditions and retain every negative result.</p><div class=\"grid\">" + rcards_html + "</div></section><section class=\"section\"><div class=\"mono\" style=\"color:var(--accent)\">Statement of Inquiry</div><p class=\"stmt\">We dismantle intelligence to its computational foundations, leaving no assumption unchallenged.</p></section><section class=\"section\"><div class=\"mono\" style=\"color:var(--accent)\">Systems Engineering Arsenal</div><h2>Infrastructure built to render theory executable.</h2><div class=\"grid\">" + acards_html + "</div></section><section class=\"section\"><div class=\"card\"><h2>Good questions deserve independent reproduction.</h2><p class=\"lead\">Clone our experimental repositories, challenge our evaluations, or join our Discord community.</p><div class=\"btns\"><a class=\"btn primary\" href=\"https://discord.gg/UT9uaeY46e\">Join Discord (UT9uaeY46e) &#8599;</a><a class=\"btn\" href=\"contribute.html\">Contribute to the Work &rarr;</a><a class=\"btn\" href=\"https://github.com/Shinraya-Tech-Labs\">GitHub Organization &#8599;</a></div></div></section></div></main>"
+
+let research_body = "<main class=\"wrap\"><span class=\"eyebrow mono\">Research Archive</span><h1>Empirical Programs &amp; Negative Results</h1><p class=\"lead\">Every program publishes its hypothesis, classical or naive baseline, and unadulterated outcome — including refuted results.</p><div class=\"grid\">" + rcards_html + "</div></main>"
+
+let eng_body = "<main class=\"wrap\"><span class=\"eyebrow mono\">Systems Engineering</span><h1>Infrastructure Built to Render Theory Executable</h1><p class=\"lead\">Open instrumentation powering reproducible research, telemetry, and autonomous loops.</p><div class=\"grid\">" + acards_html + "</div></main>"
+
+let pub_body = "<main class=\"wrap\"><span class=\"eyebrow mono\">Publications</span><h1>Reports, Audits &amp; Experimental Trails</h1><div class=\"grid\"><article class=\"card\"><span class=\"tag warn\">Negative Report</span><h3>ATLAS Manifold Engine — HotpotQA Audit</h3><p class=\"lead\">Persistent topology failed to outperform direct dense cosine similarity on multi-hop QA tasks. Full validation logs archived.</p></article><article class=\"card\"><span class=\"tag\">Protocol</span><h3>Robust Reasoning Under Corrupt Verifiers</h3><p class=\"lead\">Measuring policy entropy and reward hack index under adversarial label corruption on GSM8K.</p></article></div></main>"
+
+let about_body = "<main class=\"wrap\"><span class=\"eyebrow mono\">Lab Principles</span><h1>Evidence over intuition. Every hypothesis tested to failure.</h1><p class=\"lead\">A compelling idea is a starting point. A reproducible result is progress.</p><div class=\"grid\"><article class=\"card\"><h3>Controlled Evaluation</h3><p class=\"lead\">Inject adversarial noise systematically and measure true validation pass rates against drift.</p></article><article class=\"card\"><h3>Classical Reference Comparison</h3><p class=\"lead\">Always pair novel methods against strong, tuned classical baselines to avoid optimization artifacts.</p></article><article class=\"card\"><h3>Negative Outcome Discipline</h3><p class=\"lead\">Archive and publish refuted hypotheses so the community does not repeat dead ends.</p></article></div></main>"
+
+let contrib_body = "<main class=\"wrap\"><span class=\"eyebrow mono\">Open Collaboration</span><h1>Contribute to Shinraya Tech Labs</h1><p class=\"lead\">We welcome reproducible bug reports, experimental proposals, and rigorous benchmarks.</p><div class=\"card\"><h3>How to get involved</h3><p class=\"lead\">1. Fork any repository under <a href=\"https://github.com/Shinraya-Tech-Labs\">github.com/Shinraya-Tech-Labs</a>.<br>2. Include a minimal reproduction or falsifiable hypothesis.<br>3. Join the discussion on <a href=\"https://discord.gg/UT9uaeY46e\">Discord (UT9uaeY46e)</a>.</p></div></main>"
+
+let built_ms = json.stringify(time.now())
+fs.mkdir("./site")
+fs.write("./site/style.css", css)
+fs.write("./site/bloch.js", js)
+fs.write("./site/index.html", page_shell("Home", "index.html", index_body))
+fs.write("./site/research.html", page_shell("Research", "research.html", research_body))
+fs.write("./site/engineering.html", page_shell("Engineering", "engineering.html", eng_body))
+fs.write("./site/publications.html", page_shell("Publications", "publications.html", pub_body))
+fs.write("./site/about.html", page_shell("About", "about.html", about_body))
+fs.write("./site/contribute.html", page_shell("Contribute", "contribute.html", contrib_body))
+
+let files = ["style.css", "bloch.js", "index.html", "research.html", "engineering.html", "publications.html", "about.html", "contribute.html"]
+let manifest = "built_at_ms=" + built_ms + "\nfiles=" + json.stringify(files.len()) + "\n"
+fs.write("./site/build.meta", manifest)
+print("built", files.len(), "files into ./site")
