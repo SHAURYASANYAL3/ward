@@ -316,6 +316,12 @@ impl Effects {
     }
 
     pub fn http_get(&self, url: &str) -> Result<ExecOutput, WardError> {
+        if url.bytes().any(|b| b < 0x20 || b == 0x7f) {
+            return Err(WardError::runtime(
+                "net",
+                "URL must not contain control characters or CRLF",
+            ));
+        }
         let rest = if let Some(r) = url.strip_prefix("http://") {
             r
         } else if url.starts_with("https://") {
@@ -332,13 +338,31 @@ impl Effects {
             Some(idx) => (&rest[..idx], &rest[idx..]),
             None => (rest, "/"),
         };
-        let (host, port) = match host_port.rsplit_once(':') {
-            Some((h, p)) => (
-                h,
-                p.parse::<u16>()
-                    .map_err(|_| WardError::runtime("net", format!("invalid port '{}'", p)))?,
-            ),
-            None => (host_port, 80u16),
+        let (host, port) = if let Some(after_bracket) = host_port.strip_prefix('[') {
+            let (h, tail) = after_bracket.split_once(']').ok_or_else(|| {
+                WardError::runtime("net", format!("invalid IPv6 host '{}'", host_port))
+            })?;
+            let p = if tail.is_empty() {
+                80u16
+            } else if let Some(ps) = tail.strip_prefix(':') {
+                ps.parse::<u16>()
+                    .map_err(|_| WardError::runtime("net", format!("invalid port '{}'", ps)))?
+            } else {
+                return Err(WardError::runtime(
+                    "net",
+                    format!("invalid host '{}'", host_port),
+                ));
+            };
+            (h, p)
+        } else {
+            match host_port.rsplit_once(':') {
+                Some((h, p)) => (
+                    h,
+                    p.parse::<u16>()
+                        .map_err(|_| WardError::runtime("net", format!("invalid port '{}'", p)))?,
+                ),
+                None => (host_port, 80u16),
+            }
         };
         let host_lc = host.to_ascii_lowercase();
         if !self.net_get.contains(&host_lc) {
@@ -680,9 +704,12 @@ impl Effects {
             .spawn()
             .map_err(|e| WardError::runtime("exec", format!("exec('{}') failed: {}", bin, e)))?;
 
-        // Drain stdout/stderr on threads with hard byte caps so children cannot OOM or deadlock pipes.
+        // Drain stdout/stderr on threads with hard byte caps; flag overflow to kill immediately.
         let mut out_pipe = child.stdout.take().unwrap();
         let mut err_pipe = child.stderr.take().unwrap();
+        let overflowed = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let ov_out = std::sync::Arc::clone(&overflowed);
+        let ov_err = std::sync::Arc::clone(&overflowed);
         let out_h = thread::spawn(move || {
             let mut b = Vec::new();
             let _ = out_pipe
@@ -691,6 +718,7 @@ impl Effects {
                 .read_to_end(&mut b);
             let truncated = (b.len() as u64) > MAX_EXEC_OUTPUT_BYTES;
             if truncated {
+                ov_out.store(true, std::sync::atomic::Ordering::Relaxed);
                 b.truncate(MAX_EXEC_OUTPUT_BYTES as usize);
             }
             (b, truncated)
@@ -703,6 +731,7 @@ impl Effects {
                 .read_to_end(&mut b);
             let truncated = (b.len() as u64) > MAX_EXEC_OUTPUT_BYTES;
             if truncated {
+                ov_err.store(true, std::sync::atomic::Ordering::Relaxed);
                 b.truncate(MAX_EXEC_OUTPUT_BYTES as usize);
             }
             (b, truncated)
@@ -710,6 +739,19 @@ impl Effects {
 
         let start = Instant::now();
         let status = loop {
+            if overflowed.load(std::sync::atomic::Ordering::Relaxed) {
+                kill_process_tree(&mut child);
+                let _ = child.wait();
+                let _ = out_h.join();
+                let _ = err_h.join();
+                return Err(WardError::runtime(
+                    "limit",
+                    format!(
+                        "exec('{}') output exceeded limit ({} bytes)",
+                        bin, MAX_EXEC_OUTPUT_BYTES
+                    ),
+                ));
+            }
             match child.try_wait() {
                 Ok(Some(s)) => break s,
                 Ok(None) => {
@@ -794,14 +836,24 @@ fn minimal_os_env_keys() -> &'static [&'static str] {
 fn is_disallowed_ssrf_ip(ip: std::net::IpAddr) -> bool {
     match ip {
         std::net::IpAddr::V4(v4) => {
+            let o = v4.octets();
+            let is_cgnat = o[0] == 100 && (64..=127).contains(&o[1]);
+            let is_benchmark = o[0] == 198 && (o[1] == 18 || o[1] == 19);
+            let is_reserved = o[0] >= 240 || o[0] == 0;
             v4.is_loopback()
                 || v4.is_private()
                 || v4.is_link_local()
                 || v4.is_unspecified()
                 || v4.is_multicast()
                 || v4.is_broadcast()
+                || is_cgnat
+                || is_benchmark
+                || is_reserved
         }
         std::net::IpAddr::V6(v6) => {
+            if let Some(v4) = v6.to_ipv4_mapped() {
+                return is_disallowed_ssrf_ip(std::net::IpAddr::V4(v4));
+            }
             v6.is_loopback()
                 || v6.is_unspecified()
                 || v6.is_multicast()
@@ -927,9 +979,9 @@ fn strip_win_extended_prefix(path: &Path) -> String {
 }
 
 /// Canonicalizes a path for policy checks, even if leaf files/dirs do not yet exist.
-/// Resolves symlinks on the deepest existing ancestor and rejects `..` escape past it.
+/// Resolves both live and dangling symlinks (bounded hops) so broken links cannot escape policy.
 pub fn normalize_for_policy(path: &Path) -> Result<PathBuf, WardError> {
-    let abs = if path.is_absolute() {
+    let mut current = if path.is_absolute() {
         path.to_path_buf()
     } else {
         env::current_dir()
@@ -937,46 +989,72 @@ pub fn normalize_for_policy(path: &Path) -> Result<PathBuf, WardError> {
             .join(path)
     };
 
-    let mut cleaned = PathBuf::new();
-    for comp in abs.components() {
-        match comp {
-            Component::CurDir => {}
-            Component::ParentDir => {
-                if !cleaned.pop() {
-                    return Err(WardError::runtime(
-                        "cap",
-                        format!("invalid path traversal: '{}'", path.display()),
-                    ));
+    'hops: for _hop in 0..16 {
+        let mut cleaned = PathBuf::new();
+        for comp in current.components() {
+            match comp {
+                Component::CurDir => {}
+                Component::ParentDir => {
+                    if !cleaned.pop() {
+                        return Err(WardError::runtime(
+                            "cap",
+                            format!("invalid path traversal: '{}'", path.display()),
+                        ));
+                    }
+                }
+                other => cleaned.push(other.as_os_str()),
+            }
+        }
+
+        let mut probe = cleaned.as_path();
+        let mut tail: Vec<std::ffi::OsString> = Vec::new();
+        loop {
+            if let Ok(meta) = fs::symlink_metadata(probe) {
+                if meta.file_type().is_symlink() {
+                    if let Ok(link_target) = fs::read_link(probe) {
+                        let resolved = if link_target.is_absolute() {
+                            link_target
+                        } else {
+                            probe
+                                .parent()
+                                .unwrap_or_else(|| Path::new("."))
+                                .join(link_target)
+                        };
+                        let mut next = resolved;
+                        for part in tail.into_iter().rev() {
+                            next.push(part);
+                        }
+                        current = next;
+                        continue 'hops;
+                    }
+                }
+                if probe.exists() {
+                    let mut base = fs::canonicalize(probe).map_err(|e| {
+                        WardError::runtime(
+                            "io",
+                            format!("cannot canonicalize '{}': {}", probe.display(), e),
+                        )
+                    })?;
+                    for part in tail.into_iter().rev() {
+                        base.push(part);
+                    }
+                    return Ok(base);
                 }
             }
-            other => cleaned.push(other.as_os_str()),
+            match probe.file_name() {
+                Some(name) => {
+                    tail.push(name.to_os_string());
+                    probe = match probe.parent() {
+                        Some(p) => p,
+                        None => return Ok(cleaned),
+                    };
+                }
+                None => return Ok(cleaned),
+            }
         }
     }
-
-    let mut probe = cleaned.as_path();
-    let mut tail: Vec<std::ffi::OsString> = Vec::new();
-    loop {
-        if probe.exists() {
-            let mut base = fs::canonicalize(probe).map_err(|e| {
-                WardError::runtime(
-                    "io",
-                    format!("cannot canonicalize '{}': {}", probe.display(), e),
-                )
-            })?;
-            for part in tail.into_iter().rev() {
-                base.push(part);
-            }
-            return Ok(base);
-        }
-        match probe.file_name() {
-            Some(name) => {
-                tail.push(name.to_os_string());
-                probe = match probe.parent() {
-                    Some(p) => p,
-                    None => return Ok(cleaned),
-                };
-            }
-            None => return Ok(cleaned),
-        }
-    }
+    Err(WardError::runtime(
+        "cap",
+        format!("symlink loop detected for path '{}'", path.display()),
+    ))
 }

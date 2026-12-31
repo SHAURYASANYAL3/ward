@@ -827,3 +827,101 @@ fn proc_list_kill_caps_and_dry_run() {
     assert!(String::from_utf8_lossy(&res3.stderr).contains("[bounds]"));
     let _ = fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn http_get_rejects_crlf_and_ipv6_mapped_ssrf() {
+    let dir = temp_dir("http_hardening");
+    let crlf = write_script(
+        &dir,
+        "crlf.ward",
+        "allow net.get(\"example.com\")\nhttp.get(\"http://example.com/a\\r\\nInjected: 1\")\n",
+    );
+    let res = run_ward(&["run", "--allow-all", crlf.to_str().unwrap()], Some(&dir));
+    assert!(!res.status.success());
+    assert!(String::from_utf8_lossy(&res.stderr).contains("control characters"));
+
+    let v6_ssrf = write_script(
+        &dir,
+        "v6.ward",
+        "allow net.get(\"localhost\")\nhttp.get(\"http://localhost:80/\")\n",
+    );
+    let res2 = run_ward(
+        &["run", "--allow-all", v6_ssrf.to_str().unwrap()],
+        Some(&dir),
+    );
+    assert!(!res2.status.success());
+    assert!(String::from_utf8_lossy(&res2.stderr).contains("blocked restricted resolved IP"));
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn try_catch_with_break_continue_return_keeps_stack_clean() {
+    let dir = temp_dir("try_flow");
+    let s = write_script(
+        &dir,
+        "tf.ward",
+        "let mut sum = 0\nfor i in range(6) {\n  try {\n    if i == 1 { continue }\n    if i == 4 { break }\n    sum = sum + i\n  } catch e {\n    print(\"BAD\")\n  }\n}\nfn early() {\n  try {\n    return 7\n  } catch e {\n    return 0\n  }\n}\nprint(sum, early())\n",
+    );
+    let res = run_ward(&["run", s.to_str().unwrap()], Some(&dir));
+    assert!(
+        res.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&res.stderr)
+    );
+    // 0 + 2 + 3 = 5, early() = 7
+    assert_eq!(String::from_utf8_lossy(&res.stdout).trim(), "5 7");
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn rejects_let_args_range_overflow_and_string_bomb() {
+    let dir = temp_dir("limits_hard");
+    let args_s = write_script(&dir, "a.ward", "let args = [\"hack\"]\n");
+    let r1 = run_ward(&["run", args_s.to_str().unwrap()], Some(&dir));
+    assert!(!r1.status.success());
+    assert!(String::from_utf8_lossy(&r1.stderr).contains("cannot redeclare"));
+
+    let rng = write_script(
+        &dir,
+        "r.ward",
+        "print(range(-9000000000000000000, 9000000000000000000).len())\n",
+    );
+    let r2 = run_ward(&["run", rng.to_str().unwrap()], Some(&dir));
+    assert!(!r2.status.success());
+    assert!(String::from_utf8_lossy(&r2.stderr).contains("[limit]"));
+
+    let bomb = write_script(
+        &dir,
+        "b.ward",
+        "let mut s = \"aaaaaaaaaaaaaaaa\"\nfor i in range(30) {\n  s = s + s\n}\n",
+    );
+    let r3 = run_ward(&["run", bomb.to_str().unwrap()], Some(&dir));
+    assert!(!r3.status.success());
+    assert!(String::from_utf8_lossy(&r3.stderr).contains("string length exceeded limit"));
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[cfg(unix)]
+#[test]
+fn dangling_symlink_cannot_escape_write_cap() {
+    use std::os::unix::fs::symlink;
+    let dir = temp_dir("dangling_sym");
+    let safe = dir.join("safe");
+    fs::create_dir_all(&safe).unwrap();
+    let outside_target = dir.join("pwned_nonexistent.txt");
+    symlink(&outside_target, safe.join("link.txt")).unwrap();
+
+    let s = write_script(
+        &dir,
+        "ds.ward",
+        "allow fs.write(\"./safe\")\nfs.write(\"./safe/link.txt\", \"escape\")\n",
+    );
+    let res = run_ward(&["run", "--allow-all", s.to_str().unwrap()], Some(&dir));
+    assert!(!res.status.success());
+    assert!(
+        !outside_target.exists(),
+        "dangling symlink escaped sandbox!"
+    );
+    assert!(String::from_utf8_lossy(&res.stderr).contains("fs.write denied"));
+    let _ = fs::remove_dir_all(&dir);
+}

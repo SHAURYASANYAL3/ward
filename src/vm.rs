@@ -17,6 +17,7 @@ const MAX_CALL_DEPTH: usize = 64;
 const MAX_RANGE_LEN: i64 = 1_000_000;
 const MAX_SLEEP_MS: i64 = 60_000;
 const MAX_WORKERS_CAP: usize = 64;
+const MAX_STRING_BYTES: usize = 16 * 1024 * 1024;
 
 #[derive(Clone, Debug)]
 pub enum Value {
@@ -217,6 +218,7 @@ struct Compiler {
 struct LoopCtx {
     continue_target: usize,
     break_jumps: Vec<usize>,
+    try_depth_at_entry: usize,
 }
 
 struct FnBuilder<'c> {
@@ -225,6 +227,7 @@ struct FnBuilder<'c> {
     code: Vec<Op>,
     scopes: Vec<HashMap<String, (usize, bool)>>,
     loops: Vec<LoopCtx>,
+    try_depth: usize,
     next_local: usize,
     max_locals: usize,
 }
@@ -237,6 +240,7 @@ impl<'c> FnBuilder<'c> {
             code: Vec::new(),
             scopes: vec![HashMap::new()],
             loops: Vec::new(),
+            try_depth: 0,
             next_local: 0,
             max_locals: 0,
         }
@@ -390,6 +394,7 @@ impl<'c> FnBuilder<'c> {
                 self.loops.push(LoopCtx {
                     continue_target: loop_start,
                     break_jumps: Vec::new(),
+                    try_depth_at_entry: self.try_depth,
                 });
                 for s in body {
                     self.compile_stmt(s)?;
@@ -412,6 +417,7 @@ impl<'c> FnBuilder<'c> {
                 self.loops.push(LoopCtx {
                     continue_target: loop_start,
                     break_jumps: Vec::new(),
+                    try_depth_at_entry: self.try_depth,
                 });
                 self.compile_block(body)?;
                 let lctx = self.loops.pop().unwrap();
@@ -424,9 +430,12 @@ impl<'c> FnBuilder<'c> {
                 Ok(())
             }
             Stmt::Break(span) => {
-                let j = self.emit(Op::Jump(0));
-                if let Some(lctx) = self.loops.last_mut() {
-                    lctx.break_jumps.push(j);
+                if let Some(entry_depth) = self.loops.last().map(|l| l.try_depth_at_entry) {
+                    for _ in entry_depth..self.try_depth {
+                        self.emit(Op::LeaveTry);
+                    }
+                    let j = self.emit(Op::Jump(0));
+                    self.loops.last_mut().unwrap().break_jumps.push(j);
                     Ok(())
                 } else {
                     Err(WardError::new(*span, "check", "'break' outside loop"))
@@ -434,7 +443,11 @@ impl<'c> FnBuilder<'c> {
             }
             Stmt::Continue(span) => {
                 if let Some(lctx) = self.loops.last() {
+                    let entry_depth = lctx.try_depth_at_entry;
                     let target = lctx.continue_target;
+                    for _ in entry_depth..self.try_depth {
+                        self.emit(Op::LeaveTry);
+                    }
                     self.emit(Op::Jump(target));
                     Ok(())
                 } else {
@@ -453,9 +466,11 @@ impl<'c> FnBuilder<'c> {
                     catch_ip: 0,
                     err_slot,
                 });
+                self.try_depth += 1;
                 for s in try_body {
                     self.compile_stmt(s)?;
                 }
+                self.try_depth -= 1;
                 self.emit(Op::LeaveTry);
                 let j_end = self.emit(Op::Jump(0));
                 let catch_ip = self.code.len();
@@ -474,6 +489,9 @@ impl<'c> FnBuilder<'c> {
                     None => {
                         self.emit(Op::Const(Value::Null));
                     }
+                }
+                for _ in 0..self.try_depth {
+                    self.emit(Op::LeaveTry);
                 }
                 self.emit(Op::Return);
                 Ok(())
@@ -716,9 +734,17 @@ fn compile_program(program: &Program) -> Result<Compiler, WardError> {
                 fn_indices.insert(name.clone(), idx);
                 fn_defs.push((params.clone(), body.clone()));
             }
-            Stmt::Let { name, mutable, .. } if !global_indices.contains_key(name) => {
-                global_indices.insert(name.clone(), (num_globals, *mutable));
-                num_globals += 1;
+            Stmt::Let { name, mutable, .. } => {
+                if name == "args" {
+                    return Err(WardError::runtime(
+                        "check",
+                        "cannot redeclare built-in immutable global 'args'",
+                    ));
+                }
+                if !global_indices.contains_key(name) {
+                    global_indices.insert(name.clone(), (num_globals, *mutable));
+                    num_globals += 1;
+                }
             }
             _ => {}
         }
@@ -859,7 +885,7 @@ fn par_run_map(
     let workers = max_workers.min(total).max(1);
     let next_idx = AtomicUsize::new(0);
     let cancel = AtomicBool::new(false);
-    let deadline = timeout_ms.map(|ms| Instant::now() + Duration::from_millis(ms));
+    let deadline = timeout_ms.and_then(|ms| Instant::now().checked_add(Duration::from_millis(ms)));
     let out_slots: Mutex<Vec<Option<Value>>> = Mutex::new(vec![None; total]);
     let first_err: Mutex<Option<(usize, WardError)>> = Mutex::new(None);
 
@@ -870,63 +896,69 @@ fn par_run_map(
             let cancel_ref = &cancel;
             let out_ref = &out_slots;
             let err_ref = &first_err;
-            s.spawn(move || {
-                let mut local_globals = globals_snap.to_vec();
-                loop {
-                    if cancel_ref.load(Ordering::Relaxed) {
-                        break;
-                    }
-                    if let Some(dl) = deadline {
-                        if Instant::now() >= dl {
-                            cancel_ref.store(true, Ordering::Relaxed);
-                            let mut guard = err_ref.lock().unwrap();
-                            if guard.is_none() {
-                                *guard = Some((
-                                    0,
-                                    WardError::runtime(
-                                        "par",
-                                        format!(
-                                            "parallel task timed out after {} ms",
-                                            timeout_ms.unwrap_or(0)
-                                        ),
+            s.spawn(move || loop {
+                if cancel_ref.load(Ordering::Relaxed) {
+                    break;
+                }
+                if let Some(dl) = deadline {
+                    if Instant::now() >= dl {
+                        cancel_ref.store(true, Ordering::Relaxed);
+                        let mut guard = err_ref.lock().unwrap();
+                        if guard.is_none() {
+                            *guard = Some((
+                                0,
+                                WardError::runtime(
+                                    "par",
+                                    format!(
+                                        "parallel task timed out after {} ms",
+                                        timeout_ms.unwrap_or(0)
                                     ),
-                                ));
-                            }
-                            break;
+                                ),
+                            ));
                         }
-                    }
-                    let idx = next_ref.fetch_add(1, Ordering::Relaxed);
-                    if idx >= total {
                         break;
                     }
-                    match run_vm(
-                        compiled,
-                        effects,
-                        &mut local_globals,
-                        fidx,
-                        vec![items_ref[idx].clone()],
-                        cancel_ref,
-                        deadline,
-                    ) {
-                        Ok(val) => {
-                            out_ref.lock().unwrap()[idx] = Some(val);
-                        }
-                        Err(e) => {
-                            cancel_ref.store(true, Ordering::Relaxed);
-                            let mut guard = err_ref.lock().unwrap();
-                            // Never let a sibling's "task cancelled" mask the root cause error (e.g. timeout).
-                            let should_replace = match &*guard {
-                                None => true,
-                                Some((_, prev)) => {
+                }
+                let idx = next_ref.fetch_add(1, Ordering::Relaxed);
+                if idx >= total {
+                    break;
+                }
+                // Fresh globals snapshot per task so one task cannot leak state to the next.
+                let mut local_globals = globals_snap.to_vec();
+                match run_vm(
+                    compiled,
+                    effects,
+                    &mut local_globals,
+                    fidx,
+                    vec![items_ref[idx].clone()],
+                    cancel_ref,
+                    deadline,
+                ) {
+                    Ok(val) => {
+                        out_ref.lock().unwrap()[idx] = Some(val);
+                    }
+                    Err(e) => {
+                        cancel_ref.store(true, Ordering::Relaxed);
+                        let mut guard = err_ref.lock().unwrap();
+                        let e_uncatchable =
+                            matches!(e.kind, "cap" | "limit") || e.exit_code.is_some();
+                        let should_replace = match &*guard {
+                            None => true,
+                            Some((_, prev)) => {
+                                let prev_uncatchable = matches!(prev.kind, "cap" | "limit")
+                                    || prev.exit_code.is_some();
+                                if e_uncatchable && !prev_uncatchable {
+                                    true
+                                } else {
                                     prev.message == "task cancelled"
                                         && e.message != "task cancelled"
                                 }
-                            };
-                            if should_replace {
-                                *guard = Some((idx, e));
                             }
-                            break;
+                        };
+                        if should_replace {
+                            *guard = Some((idx, e));
                         }
+                        break;
                     }
                 }
             });
@@ -1021,7 +1053,17 @@ fn par_run_exec(cmds_val: Value, effects: &Effects) -> Result<Vec<Value>, WardEr
                     Err(e) => {
                         cancel_ref.store(true, Ordering::Relaxed);
                         let mut guard = err_ref.lock().unwrap();
-                        if guard.is_none() {
+                        let e_uncatchable =
+                            matches!(e.kind, "cap" | "limit") || e.exit_code.is_some();
+                        let should_replace = match &*guard {
+                            None => true,
+                            Some((_, prev)) => {
+                                let prev_uncatchable = matches!(prev.kind, "cap" | "limit")
+                                    || prev.exit_code.is_some();
+                                e_uncatchable && !prev_uncatchable
+                            }
+                        };
+                        if should_replace {
                             *guard = Some((idx, e));
                         }
                         break;
@@ -1171,6 +1213,15 @@ fn run_vm(
                         Ok(())
                     }
                     (Value::Str(a), Value::Str(b)) => {
+                        if a.len().saturating_add(b.len()) > MAX_STRING_BYTES {
+                            return Err(WardError::runtime(
+                                "limit",
+                                format!(
+                                    "string length exceeded limit ({} bytes)",
+                                    MAX_STRING_BYTES
+                                ),
+                            ));
+                        }
                         stack.push(Value::Str(a + &b));
                         Ok(())
                     }
@@ -1674,8 +1725,8 @@ fn call_builtin(b: Builtin, args: Vec<Value>, effects: &Effects) -> Result<Value
             } else {
                 (expect_int(&args[0])?, expect_int(&args[1])?)
             };
-            let count = end - start;
-            if count > MAX_RANGE_LEN {
+            let count = (end as i128) - (start as i128);
+            if count > (MAX_RANGE_LEN as i128) {
                 return Err(WardError::runtime(
                     "limit",
                     format!("range size {} exceeds limit {}", count, MAX_RANGE_LEN),
