@@ -737,3 +737,23 @@ fn eval_stdin_reads_code() {
     );
     assert_eq!(String::from_utf8_lossy(&res.stdout).trim(), "from stdin 3");
 }
+
+#[test]
+fn triple_quoted_multiline_strings() {
+    let dir = temp_dir("multiline");
+    let s = write_script(
+        &dir,
+        "ml.ward",
+        "let html = \"\"\"<div class=\"card\">\n  <h1>Ward</h1>\n</div>\"\"\"\nprint(html.lines().len())\nprint(html.contains(\"class=\\\"card\\\"\"))\n",
+    );
+    let res = run_ward(&["run", s.to_str().unwrap()], Some(&dir));
+    assert!(
+        res.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&res.stderr)
+    );
+    let out = String::from_utf8_lossy(&res.stdout);
+    assert!(out.contains('3'));
+    assert!(out.contains("true"));
+    let _ = fs::remove_dir_all(&dir);
+}

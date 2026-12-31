@@ -140,6 +140,46 @@ pub fn tokenize(src: &str) -> Result<Vec<Token>, WardError> {
             continue;
         }
 
+        // Triple-quoted multi-line string literal (allows unescaped " and newlines).
+        if ch == '"' && chars.get(i + 1) == Some(&'"') && chars.get(i + 2) == Some(&'"') {
+            i += 3;
+            col += 3;
+            let mut s = String::new();
+            let mut closed = false;
+            while i < chars.len() {
+                if chars[i] == '"'
+                    && chars.get(i + 1) == Some(&'"')
+                    && chars.get(i + 2) == Some(&'"')
+                {
+                    i += 3;
+                    col += 3;
+                    closed = true;
+                    break;
+                }
+                let c = chars[i];
+                s.push(c);
+                if c == '\n' {
+                    line += 1;
+                    col = 1;
+                } else {
+                    col += 1;
+                }
+                i += 1;
+            }
+            if !closed {
+                return Err(WardError::new(
+                    span,
+                    "lex",
+                    "unterminated triple-quoted string literal",
+                ));
+            }
+            tokens.push(Token {
+                kind: TokenKind::Str(s),
+                span,
+            });
+            continue;
+        }
+
         // String literal
         if ch == '"' {
             i += 1;
