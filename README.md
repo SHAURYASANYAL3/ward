@@ -1,5 +1,7 @@
 <div align="center">
 
+<img src="assets/ward-logo.jpg" alt="WARD Logo" width="140" />
+
 # WARD
 
 **Write. Automate. Restrict. Deploy.**
