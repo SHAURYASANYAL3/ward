@@ -925,3 +925,36 @@ fn dangling_symlink_cannot_escape_write_cap() {
     assert!(String::from_utf8_lossy(&res.stderr).contains("fs.write denied"));
     let _ = fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn repl_shell_commands_work() {
+    use std::io::Write;
+    use std::process::Stdio;
+    let dir = temp_dir("repl_shell");
+    let mut child = Command::new(ward_bin())
+        .current_dir(&dir)
+        .env("NO_COLOR", "1")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    child
+        .stdin
+        .as_mut()
+        .unwrap()
+        .write_all(b"mkdir demo\nls\necho hi\nprint(2 + 3)\nexit\n")
+        .unwrap();
+    let res = child.wait_with_output().unwrap();
+    assert!(
+        res.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&res.stderr)
+    );
+    let out = String::from_utf8_lossy(&res.stdout);
+    assert!(out.contains("demo/"), "stdout: {}", out);
+    assert!(out.contains("hi"), "stdout: {}", out);
+    assert!(out.contains('5'), "stdout: {}", out);
+    assert!(dir.join("demo").is_dir());
+    let _ = fs::remove_dir_all(&dir);
+}

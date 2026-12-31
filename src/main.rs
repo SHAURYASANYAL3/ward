@@ -190,6 +190,146 @@ fn print_repl_banner(color: bool) {
     }
 }
 
+fn repl_shell_cmd(trimmed: &str, color: bool) -> bool {
+    let mut parts = trimmed.splitn(2, char::is_whitespace);
+    let cmd = parts.next().unwrap_or("");
+    let rest = parts.next().unwrap_or("").trim();
+
+    match cmd {
+        "ls" | "dir" => {
+            let target = if rest.is_empty() { "." } else { rest };
+            match fs::read_dir(target) {
+                Ok(entries) => {
+                    let mut rows: Vec<(bool, String, u64)> = Vec::new();
+                    for entry in entries.flatten() {
+                        let name = entry.file_name().to_string_lossy().into_owned();
+                        let meta = fs::symlink_metadata(entry.path()).ok();
+                        let is_dir = meta.as_ref().is_some_and(|m| m.is_dir());
+                        let size = meta.as_ref().map(|m| m.len()).unwrap_or(0);
+                        rows.push((is_dir, name, size));
+                    }
+                    rows.sort_by(|a, b| {
+                        (!a.0, a.1.to_lowercase()).cmp(&(!b.0, b.1.to_lowercase()))
+                    });
+                    for (is_dir, name, size) in rows {
+                        if is_dir {
+                            if color {
+                                println!("  \x1b[1;38;5;75m{name}/\x1b[0m");
+                            } else {
+                                println!("  {name}/");
+                            }
+                        } else {
+                            let sz = if size < 1024 {
+                                format!("{size} B")
+                            } else if size < 1024 * 1024 {
+                                format!("{:.1} KB", size as f64 / 1024.0)
+                            } else {
+                                format!("{:.1} MB", size as f64 / (1024.0 * 1024.0))
+                            };
+                            if color {
+                                println!("  {name:<32} \x1b[2m{sz}\x1b[0m");
+                            } else {
+                                println!("  {name:<32} {sz}");
+                            }
+                        }
+                    }
+                }
+                Err(e) => repl_err(color, &e),
+            }
+            true
+        }
+        "mkdir" => {
+            if rest.is_empty() {
+                repl_err(color, &"usage: mkdir <dir>");
+            } else if let Err(e) = fs::create_dir_all(rest) {
+                repl_err(color, &e);
+            }
+            true
+        }
+        "cat" | "type" => {
+            if rest.is_empty() {
+                repl_err(color, &"usage: cat <file>");
+            } else {
+                match fs::read_to_string(rest) {
+                    Ok(text) => print!("{text}"),
+                    Err(e) => repl_err(color, &e),
+                }
+            }
+            true
+        }
+        "touch" => {
+            if rest.is_empty() {
+                repl_err(color, &"usage: touch <file>");
+            } else if let Err(e) = fs::OpenOptions::new().create(true).append(true).open(rest) {
+                repl_err(color, &e);
+            }
+            true
+        }
+        "rm" => {
+            let (recursive, target) = if let Some(r) = rest.strip_prefix("-r ") {
+                (true, r.trim())
+            } else if let Some(r) = rest.strip_prefix("-rf ") {
+                (true, r.trim())
+            } else {
+                (false, rest)
+            };
+            if target.is_empty() {
+                repl_err(color, &"usage: rm [-r] <path>");
+            } else {
+                let p = Path::new(target);
+                let res = match fs::symlink_metadata(p) {
+                    Ok(m) if m.is_dir() && recursive => fs::remove_dir_all(p),
+                    Ok(m) if m.is_dir() => {
+                        Err(io::Error::other("target is a directory (use: rm -r <dir>)"))
+                    }
+                    Ok(_) => fs::remove_file(p),
+                    Err(e) => Err(e),
+                };
+                if let Err(e) = res {
+                    repl_err(color, &e);
+                }
+            }
+            true
+        }
+        "cp" => {
+            let args: Vec<&str> = rest.split_whitespace().collect();
+            if args.len() != 2 {
+                repl_err(color, &"usage: cp <src> <dst>");
+            } else if let Err(e) = fs::copy(args[0], args[1]) {
+                repl_err(color, &e);
+            }
+            true
+        }
+        "mv" => {
+            let args: Vec<&str> = rest.split_whitespace().collect();
+            if args.len() != 2 {
+                repl_err(color, &"usage: mv <src> <dst>");
+            } else if let Err(e) = fs::rename(args[0], args[1]) {
+                repl_err(color, &e);
+            }
+            true
+        }
+        "echo" => {
+            println!("{rest}");
+            true
+        }
+        "cd" => {
+            let dest = if rest.is_empty() {
+                env::var("USERPROFILE")
+                    .or_else(|_| env::var("HOME"))
+                    .unwrap_or_else(|_| ".".to_string())
+            } else {
+                rest.to_string()
+            };
+            if let Err(e) = env::set_current_dir(&dest) {
+                repl_err(color, &e);
+            }
+            true
+        }
+        _ => false,
+    }
+}
+
 fn run_repl() -> Result<i32, String> {
     let color = use_color();
     print_repl_banner(color);
@@ -234,13 +374,10 @@ fn run_repl() -> Result<i32, String> {
             continue;
         }
         if trimmed == "help" {
-            println!("  help        show this help");
-            println!("  pwd         print current directory");
-            println!("  cd <dir>    change directory");
-            println!("  clear/cls   clear screen");
-            println!("  version     print Ward version");
-            println!("  exit/quit   leave the REPL");
-            println!("  <expr>      run any pure Ward statement (e.g. print(1 + 2))");
+            println!("  Shell:  ls [dir]  cd [dir]  pwd  mkdir <dir>  cat <file>");
+            println!("          touch <f> rm [-r] <p> cp <a> <b>  mv <a> <b>  echo <txt>");
+            println!("  REPL:   clear/cls  version  help  exit/quit");
+            println!("  Ward:   enter any pure Ward statement (e.g. print(1 + 2))");
             continue;
         }
         if trimmed == "pwd" {
@@ -250,10 +387,7 @@ fn run_repl() -> Result<i32, String> {
             }
             continue;
         }
-        if let Some(rest) = trimmed.strip_prefix("cd ") {
-            if let Err(e) = env::set_current_dir(rest.trim()) {
-                repl_err(color, &e);
-            }
+        if repl_shell_cmd(trimmed, color) {
             continue;
         }
         let t0 = Instant::now();
