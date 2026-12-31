@@ -908,7 +908,15 @@ fn par_run_map(
                         Err(e) => {
                             cancel_ref.store(true, Ordering::Relaxed);
                             let mut guard = err_ref.lock().unwrap();
-                            if guard.is_none() {
+                            // Never let a sibling's "task cancelled" mask the root cause error (e.g. timeout).
+                            let should_replace = match &*guard {
+                                None => true,
+                                Some((_, prev)) => {
+                                    prev.message == "task cancelled"
+                                        && e.message != "task cancelled"
+                                }
+                            };
+                            if should_replace {
                                 *guard = Some((idx, e));
                             }
                             break;
