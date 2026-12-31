@@ -16,7 +16,7 @@
 | Documentation & limitations | **VERIFIED** | `README.md`, `CHANGELOG.md`, `CONCURRENCY.md`, `MIGRATION_040_TO_050.md`, `KNOWN_LIMITATIONS.md`, `WARD_COMPATIBILITY_MATRIX.md` |
 | Internal static security scan | **VERIFIED** | 0 `unsafe` blocks, 0 `sh -c`/`cmd /c`/`cmd.exe` calls; 6/6 Ward USLBS security tests pass *(not an external third-party pentest)* |
 | `cargo fmt` / `cargo clippy` locally | **VERIFIED** | Installed `rustfmt`/`clippy`; `cargo fmt --all -- --check` and `cargo clippy --all-targets -- -D warnings` both **PASS (0 warnings)** |
-| Cross-platform CI (Ubuntu, macOS, Windows) | **PENDING** | `D:\New_lang` is **not yet a git repository** (no `.git`/remote); `.github/workflows/ci.yml` is ready but **0 remote CI runs executed** |
+| Cross-platform CI (Ubuntu, macOS, Windows) | **VERIFIED** | GitHub Actions run [`52923198202`](https://github.com/SHAURYASANYAL3/ward/actions/runs/52923198202) (commit `182e097`): `ubuntu-latest` **PASS** (27s), `macos-latest` **PASS** (39s), `windows-latest` **PASS** (54s) — fmt, clippy `-D warnings`, 27 Rust tests, release build, USLBS unit tests, runtime detect |
 | Real-world user dogfooding | **PENDING** | Requires sustained daily script usage before `v1.0.0` |
 
 ## Benchmark Comparison: Ward `0.4.0` vs `0.5.0` (USLBS `--profile full`, 30 reps, median ms)
@@ -50,7 +50,5 @@
 6. **Fish** has no native Windows `winget` package and was not benchmarked locally.
 
 ## Release Recommendation
-**HOLD `v1.0.0`. Ship/test `ward 0.5.0-rc`:**
-1. Push to GitHub and verify `.github/workflows/ci.yml` passes on **Ubuntu, Windows, and macOS** (including `rustfmt` and `clippy`).
-2. Dogfood `0.5.0` on real daily scripts and confirm no ergonomics or runtime defects surface.
-3. Only after CI + dogfooding are green, consider tagging `v1.0.0`.
+**HOLD `v1.0.0`. All automated gates are now GREEN across Ubuntu, macOS, and Windows.**
+- Only remaining gate before considering `v1.0.0`: sustained real-world daily script dogfooding (and any follow-up defects discovered).
