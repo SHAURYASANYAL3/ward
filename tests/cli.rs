@@ -1034,3 +1034,29 @@ fn review_fixes_regression() {
 
     let _ = fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn check_catches_compile_errors_and_timeout_bounds() {
+    let dir = temp_dir("check_compile");
+
+    let undef = write_script(&dir, "u.ward", "print(does_not_exist)\n");
+    let r1 = run_ward(&["check", undef.to_str().unwrap()], Some(&dir));
+    assert!(!r1.status.success());
+    assert!(String::from_utf8_lossy(&r1.stderr).contains("undefined variable"));
+
+    let imm = write_script(&dir, "i.ward", "let x = 1\nx = 2\n");
+    let r2 = run_ward(&["check", imm.to_str().unwrap()], Some(&dir));
+    assert!(!r2.status.success());
+    assert!(String::from_utf8_lossy(&r2.stderr).contains("immutable"));
+
+    let huge_to = write_script(
+        &dir,
+        "ht.ward",
+        "fn id(x) { return x }\npar.map_timeout([1], \"id\", 999999999)\n",
+    );
+    let r3 = run_ward(&["run", huge_to.to_str().unwrap()], Some(&dir));
+    assert!(!r3.status.success());
+    assert!(String::from_utf8_lossy(&r3.stderr).contains("[limit]"));
+
+    let _ = fs::remove_dir_all(&dir);
+}

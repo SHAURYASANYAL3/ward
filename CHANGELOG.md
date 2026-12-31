@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.6.0 — 2026-12-31
+- Security hardening: `fs.glob` skips symlinks (`symlink_metadata`), `normalize_for_policy` resolves dangling symlinks (16-hop cap), `http.get` validates resolved IPs against SSRF (incl. IPv4-mapped IPv6, NAT64, CGNAT, TEST-NET-1/2/3), rejects CRLF/userinfo, handles `[::1]` and `?query` without `/`, enforces 4 MB response cap, `exec` kills immediately on 4 MB stdout/stderr overflow with `child.kill()` fallback on Windows.
+- Added `fs.read` 16 MB cap, `MAX_STRING_BYTES` 16 MB concat cap, `MAX_TIMEOUT_MS` (600 s) fail-closed bound, `i128` `range()` overflow guard, `try/catch` unwind on `break`/`continue`/`return`, per-task `par.*` globals isolation, immutable global & `args` redeclaration guards, `par.*` 1-arg arity check, and `ward check` full compile-time scope verification.
+- Added `"""..."""` triple-quoted multi-line raw strings, `ward eval -` stdin mode, loopback-only `http.serve(dir, port)` (`allow net.serve`), capability-gated `proc.list()` / `proc.kill(pid)` (`allow proc.read("*")` / `allow proc.kill("*")`), and interactive ANSI REPL shell commands.
+- Added `rust-version = "1.88"` to `Cargo.toml` and `WARD_SECURITY_MODEL.md`.
+
 ## 0.5.0 (Project Hyperion) — 2026-12-31
 - Added bounded native concurrency module `par` (pure Rust `std::thread::scope`, zero external crates):
   - `par.map(list, fn_name)` — deterministic parallel map.

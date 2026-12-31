@@ -23,6 +23,7 @@ fn parse_and_check_src(src: &str) -> Result<Program, WardError> {
     let tokens = lexer::tokenize(src)?;
     let program = parser::parse(tokens)?;
     checker::check(&program)?;
+    vm::check_compile(&program)?;
     Ok(program)
 }
 
@@ -57,7 +58,7 @@ struct Grants {
     env_read: HashSet<String>,
     env_pass: HashSet<String>,
     net_get: HashSet<String>,
-    net_serve: HashSet<String>,
+    net_serve: HashSet<u16>,
     proc_read: bool,
     proc_kill: bool,
     exec: HashSet<String>,
@@ -82,7 +83,12 @@ impl Grants {
             Cap::EnvRead(k) => self.env_read.contains(k),
             Cap::EnvPass(k) => self.env_pass.contains(k),
             Cap::NetGet(h) => self.net_get.contains(&h.to_ascii_lowercase()),
-            Cap::NetServe(p) => self.net_serve.contains(p),
+            Cap::NetServe(p) => {
+                let port = p
+                    .parse::<u16>()
+                    .map_err(|_| format!("invalid net.serve port '{}'", p))?;
+                self.net_serve.contains(&port)
+            }
             Cap::ProcRead => self.proc_read,
             Cap::ProcKill => self.proc_kill,
             Cap::Exec(b) => self.exec.contains(b),
@@ -465,9 +471,11 @@ fn parse_run_flags(args: &[String]) -> Result<RunFlags, String> {
                     .insert(take_value(args, &mut i, "--allow-net")?.to_ascii_lowercase());
             }
             "--allow-net-serve" => {
-                grants
-                    .net_serve
-                    .insert(take_value(args, &mut i, "--allow-net-serve")?);
+                let raw = take_value(args, &mut i, "--allow-net-serve")?;
+                let port = raw
+                    .parse::<u16>()
+                    .map_err(|_| format!("invalid --allow-net-serve port '{}'", raw))?;
+                grants.net_serve.insert(port);
             }
             "--allow-proc-read" => grants.proc_read = true,
             "--allow-proc-kill" => grants.proc_kill = true,

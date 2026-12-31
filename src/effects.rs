@@ -12,6 +12,7 @@ use crate::ast::{Cap, CapDecl, WardError};
 
 const MAX_HTTP_BYTES: u64 = 4 * 1024 * 1024;
 const MAX_EXEC_OUTPUT_BYTES: u64 = 4 * 1024 * 1024;
+const MAX_FILE_READ_BYTES: u64 = 16 * 1024 * 1024;
 const HTTP_TIMEOUT_SECS: u64 = 15;
 
 pub struct FileStat {
@@ -128,8 +129,24 @@ impl Effects {
             println!("[dry-run] fs.read(\"{}\")", raw);
             return Ok(String::new());
         }
-        fs::read_to_string(&target)
-            .map_err(|e| WardError::runtime("io", format!("fs.read('{}') failed: {}", raw, e)))
+        let f = fs::File::open(&target)
+            .map_err(|e| WardError::runtime("io", format!("fs.read('{}') failed: {}", raw, e)))?;
+        let mut buf = Vec::new();
+        f.take(MAX_FILE_READ_BYTES + 1)
+            .read_to_end(&mut buf)
+            .map_err(|e| WardError::runtime("io", format!("fs.read('{}') failed: {}", raw, e)))?;
+        if (buf.len() as u64) > MAX_FILE_READ_BYTES {
+            return Err(WardError::runtime(
+                "limit",
+                format!(
+                    "fs.read('{}') exceeded limit ({} bytes)",
+                    raw, MAX_FILE_READ_BYTES
+                ),
+            ));
+        }
+        String::from_utf8(buf).map_err(|e| {
+            WardError::runtime("io", format!("fs.read('{}') invalid UTF-8: {}", raw, e))
+        })
     }
 
     pub fn fs_exists(&self, raw: &str) -> Result<bool, WardError> {
@@ -343,10 +360,19 @@ impl Effects {
             return Err(WardError::runtime("net", format!("invalid URL '{}'", url)));
         };
 
-        let (host_port, path) = match rest.find(['/', '?', '#']) {
+        let (host_port, raw_path) = match rest.find(['/', '?', '#']) {
             Some(idx) => (&rest[..idx], &rest[idx..]),
             None => (rest, "/"),
         };
+        let path_no_frag = raw_path.split('#').next().unwrap_or("/");
+        let normalized_path = if path_no_frag.is_empty() {
+            "/".to_string()
+        } else if path_no_frag.starts_with('?') {
+            format!("/{}", path_no_frag)
+        } else {
+            path_no_frag.to_string()
+        };
+        let path = normalized_path.as_str();
         if host_port.contains('@') {
             return Err(WardError::runtime(
                 "net",
@@ -829,11 +855,16 @@ impl Effects {
 fn kill_process_tree(child: &mut std::process::Child) {
     #[cfg(windows)]
     {
-        let _ = Command::new("taskkill")
+        let ok = Command::new("taskkill")
             .args(["/T", "/F", "/PID", &child.id().to_string()])
             .stdout(Stdio::null())
             .stderr(Stdio::null())
-            .status();
+            .status()
+            .map(|s| s.success())
+            .unwrap_or(false);
+        if !ok {
+            let _ = child.kill();
+        }
     }
     #[cfg(not(windows))]
     {
@@ -865,8 +896,11 @@ fn is_disallowed_ssrf_ip(ip: std::net::IpAddr) -> bool {
             let o = v4.octets();
             let is_cgnat = o[0] == 100 && (64..=127).contains(&o[1]);
             let is_benchmark = o[0] == 198 && (o[1] == 18 || o[1] == 19);
-            let is_reserved =
-                o[0] >= 240 || o[0] == 0 || (o[0] == 192 && o[1] == 0 && (o[2] == 0 || o[2] == 2));
+            let is_reserved = o[0] >= 240
+                || o[0] == 0
+                || (o[0] == 192 && o[1] == 0 && (o[2] == 0 || o[2] == 2))
+                || (o[0] == 198 && o[1] == 51 && o[2] == 100)
+                || (o[0] == 203 && o[1] == 0 && o[2] == 113);
             v4.is_loopback()
                 || v4.is_private()
                 || v4.is_link_local()
@@ -880,6 +914,17 @@ fn is_disallowed_ssrf_ip(ip: std::net::IpAddr) -> bool {
         std::net::IpAddr::V6(v6) => {
             if let Some(v4) = v6.to_ipv4_mapped() {
                 return is_disallowed_ssrf_ip(std::net::IpAddr::V4(v4));
+            }
+            let segs = v6.segments();
+            let is_nat64 = segs[0] == 0x0064 && segs[1] == 0xff9b && segs[2..6] == [0, 0, 0, 0];
+            if is_nat64 {
+                let embedded = std::net::Ipv4Addr::new(
+                    (segs[6] >> 8) as u8,
+                    (segs[6] & 0xff) as u8,
+                    (segs[7] >> 8) as u8,
+                    (segs[7] & 0xff) as u8,
+                );
+                return is_disallowed_ssrf_ip(std::net::IpAddr::V4(embedded));
             }
             v6.is_loopback()
                 || v6.is_unspecified()

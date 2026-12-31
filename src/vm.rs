@@ -16,6 +16,7 @@ const MAX_STEPS: u64 = 5_000_000;
 const MAX_CALL_DEPTH: usize = 64;
 const MAX_RANGE_LEN: i64 = 1_000_000;
 const MAX_SLEEP_MS: i64 = 60_000;
+const MAX_TIMEOUT_MS: i64 = 600_000;
 const MAX_WORKERS_CAP: usize = 64;
 const MAX_STRING_BYTES: usize = 16 * 1024 * 1024;
 
@@ -839,6 +840,11 @@ fn handle_error(
     }
 }
 
+pub fn check_compile(program: &Program) -> Result<(), WardError> {
+    let _ = compile_program(program)?;
+    Ok(())
+}
+
 pub fn eval_program(
     program: &Program,
     effects: &Effects,
@@ -906,6 +912,9 @@ fn par_run_map(
     let next_idx = AtomicUsize::new(0);
     let cancel = AtomicBool::new(false);
     let deadline = timeout_ms.and_then(|ms| Instant::now().checked_add(Duration::from_millis(ms)));
+    if timeout_ms.is_some() && deadline.is_none() {
+        return Err(WardError::runtime("limit", "timeout_ms overflow"));
+    }
     let out_slots: Mutex<Vec<Option<Value>>> = Mutex::new(vec![None; total]);
     let first_err: Mutex<Option<(usize, WardError)>> = Mutex::new(None);
 
@@ -1536,8 +1545,11 @@ fn run_vm(
                         };
                         let fn_name = expect_str(&args[1])?;
                         let ms = expect_int(&args[2])?;
-                        if ms < 1 {
-                            return Err(WardError::runtime("limit", "timeout_ms must be >= 1"));
+                        if !(1..=MAX_TIMEOUT_MS).contains(&ms) {
+                            return Err(WardError::runtime(
+                                "limit",
+                                format!("timeout_ms must be between 1 and {} ms", MAX_TIMEOUT_MS),
+                            ));
                         }
                         let res = par_run_map(
                             items,
@@ -1925,8 +1937,11 @@ fn call_builtin(b: Builtin, args: Vec<Value>, effects: &Effects) -> Result<Value
                 }
             };
             let ms = expect_int(&args[2])?;
-            if ms < 1 {
-                return Err(WardError::runtime("limit", "timeout_ms must be >= 1"));
+            if !(1..=MAX_TIMEOUT_MS).contains(&ms) {
+                return Err(WardError::runtime(
+                    "limit",
+                    format!("timeout_ms must be between 1 and {} ms", MAX_TIMEOUT_MS),
+                ));
             }
             let res = effects.exec_with_timeout(bin, &raw_args, Some(ms as u64))?;
             Ok(Value::Result {

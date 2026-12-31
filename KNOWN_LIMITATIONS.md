@@ -1,6 +1,6 @@
 # Ward `0.5.0-rc` Known Limitations
 
-Every item below is backed by direct inspection of `D:\New_lang\src\` or live test execution.
+Every item below is backed by direct inspection of `src/` or live test execution.
 
 ## Language & Data Types
 - **No floating-point numbers** (*Not implemented*): Ward supports `int` (`i64`) only; `json.parse` returns `[json]` error on floats/exponents (`src/json.rs`).
