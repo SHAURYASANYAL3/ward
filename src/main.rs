@@ -44,7 +44,7 @@ fn print_usage() {
     eprintln!("  ward run [--dry-run] [--allow-all] [--time] [--exec-timeout-ms <ms>]");
     eprintln!("           [--allow-fs-read <path>] [--allow-fs-write <path>]");
     eprintln!("           [--allow-env <key>] [--allow-env-pass <key>]");
-    eprintln!("           [--allow-net <host>] [--allow-exec <bin>]");
+    eprintln!("           [--allow-net <host>] [--allow-net-serve <port>] [--allow-exec <bin>]");
     eprintln!("           <script.ward> [-- <args>...]");
 }
 
@@ -56,6 +56,7 @@ struct Grants {
     env_read: HashSet<String>,
     env_pass: HashSet<String>,
     net_get: HashSet<String>,
+    net_serve: HashSet<String>,
     exec: HashSet<String>,
 }
 
@@ -78,6 +79,7 @@ impl Grants {
             Cap::EnvRead(k) => self.env_read.contains(k),
             Cap::EnvPass(k) => self.env_pass.contains(k),
             Cap::NetGet(h) => self.net_get.contains(&h.to_ascii_lowercase()),
+            Cap::NetServe(p) => self.net_serve.contains(p),
             Cap::Exec(b) => self.exec.contains(b),
         })
     }
@@ -256,6 +258,11 @@ fn parse_run_flags(args: &[String]) -> Result<RunFlags, String> {
                 grants
                     .net_get
                     .insert(take_value(args, &mut i, "--allow-net")?.to_ascii_lowercase());
+            }
+            "--allow-net-serve" => {
+                grants
+                    .net_serve
+                    .insert(take_value(args, &mut i, "--allow-net-serve")?);
             }
             "--allow-exec" => {
                 grants

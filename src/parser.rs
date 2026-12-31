@@ -125,6 +125,7 @@ impl Parser {
                 ("env", "read") => Cap::EnvRead(arg),
                 ("env", "pass") => Cap::EnvPass(arg),
                 ("net", "get") => Cap::NetGet(arg),
+                ("net", "serve") => Cap::NetServe(arg),
                 _ => {
                     return Err(WardError::new(
                         first_span,

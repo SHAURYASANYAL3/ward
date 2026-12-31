@@ -7,6 +7,7 @@ pub fn check(program: &Program) -> Result<(), WardError> {
     let mut has_fs_write = false;
     let mut has_env_read = false;
     let mut has_net_get = false;
+    let mut has_net_serve = false;
     let mut allowed_exec: Vec<&str> = Vec::new();
 
     for decl in &program.caps {
@@ -16,6 +17,7 @@ pub fn check(program: &Program) -> Result<(), WardError> {
             Cap::EnvRead(_) => has_env_read = true,
             Cap::EnvPass(_) => {}
             Cap::NetGet(_) => has_net_get = true,
+            Cap::NetServe(_) => has_net_serve = true,
             Cap::Exec(bin) => allowed_exec.push(bin.as_str()),
         }
     }
@@ -41,6 +43,7 @@ pub fn check(program: &Program) -> Result<(), WardError> {
         has_fs_write,
         has_env_read,
         has_net_get,
+        has_net_serve,
         allowed_exec,
         user_fns,
         in_fn: false,
@@ -58,6 +61,7 @@ struct CheckCtx<'a> {
     has_fs_write: bool,
     has_env_read: bool,
     has_net_get: bool,
+    has_net_serve: bool,
     allowed_exec: Vec<&'a str>,
     user_fns: HashMap<&'a str, usize>,
     in_fn: bool,
@@ -71,6 +75,7 @@ impl<'a> CheckCtx<'a> {
             has_fs_write: self.has_fs_write,
             has_env_read: self.has_env_read,
             has_net_get: self.has_net_get,
+            has_net_serve: self.has_net_serve,
             allowed_exec: self.allowed_exec.clone(),
             user_fns: self.user_fns.clone(),
             in_fn,
@@ -342,6 +347,17 @@ impl<'a> CheckCtx<'a> {
                                 *span,
                                 "cap",
                                 "'http.get' requires an allow net.get(...) declaration",
+                            ));
+                        }
+                        Ok(())
+                    }
+                    "http.serve" => {
+                        self.require_arity(callee, args.len(), 2, *span)?;
+                        if !self.has_net_serve || !self.has_fs_read {
+                            return Err(WardError::new(
+                                *span,
+                                "cap",
+                                "'http.serve' requires allow net.serve(\"<port>\") and allow fs.read(\"<dir>\")",
                             ));
                         }
                         Ok(())

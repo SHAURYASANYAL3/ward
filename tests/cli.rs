@@ -757,3 +757,27 @@ fn triple_quoted_multiline_strings() {
     assert!(out.contains("true"));
     let _ = fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn http_serve_caps_and_dry_run() {
+    let dir = temp_dir("http_serve");
+    fs::create_dir_all(dir.join("site")).unwrap();
+    let bad = write_script(&dir, "bad.ward", "http.serve(\"./site\", 8080)\n");
+    let res = run_ward(&["check", bad.to_str().unwrap()], Some(&dir));
+    assert!(!res.status.success());
+    assert!(String::from_utf8_lossy(&res.stderr).contains("net.serve"));
+
+    let ok = write_script(
+        &dir,
+        "ok.ward",
+        "allow fs.read(\"./site\")\nallow net.serve(\"8080\")\nhttp.serve(\"./site\", 8080)\n",
+    );
+    let dry = run_ward(&["run", "--dry-run", ok.to_str().unwrap()], Some(&dir));
+    assert!(
+        dry.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&dry.stderr)
+    );
+    assert!(String::from_utf8_lossy(&dry.stdout).contains("[dry-run] http.serve"));
+    let _ = fs::remove_dir_all(&dir);
+}

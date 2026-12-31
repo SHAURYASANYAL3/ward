@@ -113,6 +113,7 @@ enum Builtin {
     FsGlob,
     EnvGet,
     HttpGet,
+    HttpServe,
     JsonParse,
     JsonStringify,
     PathJoin,
@@ -656,6 +657,7 @@ impl<'c> FnBuilder<'c> {
                     "fs.glob" => Some(Builtin::FsGlob),
                     "env.get" => Some(Builtin::EnvGet),
                     "http.get" => Some(Builtin::HttpGet),
+                    "http.serve" => Some(Builtin::HttpServe),
                     "json.parse" => Some(Builtin::JsonParse),
                     "json.stringify" => Some(Builtin::JsonStringify),
                     "path.join" => Some(Builtin::PathJoin),
@@ -1744,6 +1746,18 @@ fn call_builtin(b: Builtin, args: Vec<Value>, effects: &Effects) -> Result<Value
                 stdout: res.stdout,
                 stderr: res.stderr,
             })
+        }
+        Builtin::HttpServe => {
+            let dir = expect_str(&args[0])?;
+            let port = expect_int(&args[1])?;
+            if !(1..=65535).contains(&port) {
+                return Err(WardError::runtime(
+                    "limit",
+                    format!("http.serve port {} must be in 1..=65535", port),
+                ));
+            }
+            effects.http_serve(dir, port as u16)?;
+            Ok(Value::Null)
         }
         Builtin::JsonParse => json::parse(expect_str(&args[0])?),
         Builtin::JsonStringify => Ok(Value::Str(json::stringify(&args[0]))),

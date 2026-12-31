@@ -34,6 +34,7 @@ pub struct Effects {
     env_read: HashSet<String>,
     env_pass: HashSet<String>,
     net_get: HashSet<String>,
+    net_serve: HashSet<u16>,
     exec_bins: HashSet<String>,
     exec_timeout: Duration,
     pub dry_run: bool,
@@ -50,6 +51,7 @@ impl Effects {
         let mut env_read = HashSet::new();
         let mut env_pass = HashSet::new();
         let mut net_get = HashSet::new();
+        let mut net_serve = HashSet::new();
         let mut exec_bins = HashSet::new();
 
         for d in decls {
@@ -65,6 +67,12 @@ impl Effects {
                 Cap::NetGet(h) => {
                     net_get.insert(h.to_ascii_lowercase());
                 }
+                Cap::NetServe(p) => {
+                    let port = p.parse::<u16>().map_err(|_| {
+                        WardError::runtime("cap", format!("invalid net.serve port '{}'", p))
+                    })?;
+                    net_serve.insert(port);
+                }
                 Cap::Exec(b) => {
                     exec_bins.insert(b.clone());
                 }
@@ -77,6 +85,7 @@ impl Effects {
             env_read,
             env_pass,
             net_get,
+            net_serve,
             exec_bins,
             exec_timeout: Duration::from_millis(exec_timeout_ms),
             dry_run,
@@ -410,6 +419,116 @@ impl Effects {
             stdout: body.to_string(),
             stderr: String::new(),
         })
+    }
+
+    /// Loopback-only static file server guarded by allow fs.read(dir) and allow net.serve(port).
+    pub fn http_serve(&self, raw_dir: &str, port: u16) -> Result<(), WardError> {
+        let root = Self::check_path_allowed(&self.fs_read, raw_dir, "fs.read")?;
+        if !self.net_serve.contains(&port) {
+            return Err(WardError::runtime(
+                "cap",
+                format!("net.serve denied for port '{}'", port),
+            ));
+        }
+        if self.dry_run {
+            println!(
+                "[dry-run] http.serve(\"{}\", {}) -> http://127.0.0.1:{}/",
+                raw_dir, port, port
+            );
+            return Ok(());
+        }
+        let listener = std::net::TcpListener::bind(("127.0.0.1", port)).map_err(|e| {
+            WardError::runtime("net", format!("failed to bind 127.0.0.1:{}: {}", port, e))
+        })?;
+        println!("serving {} at http://127.0.0.1:{}/", raw_dir, port);
+        for conn in listener.incoming() {
+            let mut stream = match conn {
+                Ok(s) => s,
+                Err(_) => continue,
+            };
+            let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
+            let mut req_buf = [0u8; 4096];
+            let n = match stream.read(&mut req_buf) {
+                Ok(n) if n > 0 => n,
+                _ => continue,
+            };
+            let req_line = String::from_utf8_lossy(&req_buf[..n])
+                .lines()
+                .next()
+                .unwrap_or("")
+                .to_string();
+            let mut parts = req_line.split_whitespace();
+            let method = parts.next().unwrap_or("");
+            let raw_path = parts.next().unwrap_or("/");
+            if method != "GET" && method != "HEAD" {
+                let _ = stream.write_all(
+                    b"HTTP/1.1 405 Method Not Allowed\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                );
+                continue;
+            }
+            let rel = raw_path
+                .split('?')
+                .next()
+                .unwrap_or("/")
+                .trim_start_matches('/');
+            let rel = if rel.is_empty() { "index.html" } else { rel };
+            let candidate = root.join(rel);
+            let resolved = match normalize_for_policy(&candidate) {
+                Ok(p) if p.starts_with(&root) => p,
+                _ => {
+                    let _ = stream.write_all(
+                        b"HTTP/1.1 403 Forbidden\r\nContent-Length: 9\r\nConnection: close\r\n\r\nForbidden",
+                    );
+                    continue;
+                }
+            };
+            let meta = match fs::symlink_metadata(&resolved) {
+                Ok(m) if !m.file_type().is_symlink() && m.is_file() => m,
+                _ => {
+                    let _ = stream.write_all(
+                        b"HTTP/1.1 404 Not Found\r\nContent-Length: 9\r\nConnection: close\r\n\r\nNot Found",
+                    );
+                    continue;
+                }
+            };
+            if meta.len() > MAX_HTTP_BYTES {
+                let _ = stream.write_all(
+                    b"HTTP/1.1 413 Payload Too Large\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                );
+                continue;
+            }
+            let body = match fs::read(&resolved) {
+                Ok(b) => b,
+                Err(_) => {
+                    let _ = stream.write_all(
+                        b"HTTP/1.1 500 Internal Server Error\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                    );
+                    continue;
+                }
+            };
+            let ctype = match resolved.extension().and_then(|e| e.to_str()).unwrap_or("") {
+                "html" | "htm" => "text/html; charset=utf-8",
+                "css" => "text/css; charset=utf-8",
+                "js" => "application/javascript; charset=utf-8",
+                "json" => "application/json; charset=utf-8",
+                "txt" | "md" | "ward" => "text/plain; charset=utf-8",
+                "svg" => "image/svg+xml",
+                "png" => "image/png",
+                "jpg" | "jpeg" => "image/jpeg",
+                "webp" => "image/webp",
+                _ => "application/octet-stream",
+            };
+            let hdr = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: {}\r\nContent-Length: {}\r\nX-Content-Type-Options: nosniff\r\nConnection: close\r\n\r\n",
+                ctype,
+                body.len()
+            );
+            let _ = stream.write_all(hdr.as_bytes());
+            if method == "GET" {
+                let _ = stream.write_all(&body);
+            }
+        }
+        Ok(())
     }
 
     pub fn exec(&self, bin: &str, args: &[String]) -> Result<ExecOutput, WardError> {
