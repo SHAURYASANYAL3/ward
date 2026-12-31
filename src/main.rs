@@ -10,7 +10,7 @@ mod vm;
 use std::collections::HashSet;
 use std::env;
 use std::fs;
-use std::io::{self, BufRead, Write};
+use std::io::{self, BufRead, Read, Write};
 use std::path::{Path, PathBuf};
 use std::process;
 use std::time::Instant;
@@ -40,7 +40,7 @@ fn print_usage() {
     eprintln!("  ward version | help");
     eprintln!("  ward caps <script.ward>");
     eprintln!("  ward check <script.ward>");
-    eprintln!("  ward eval [--allow-all] [--dry-run] [--time] <code> [-- <args>...]");
+    eprintln!("  ward eval [flags] <code|-> [-- <args>...]");
     eprintln!("  ward run [--dry-run] [--allow-all] [--time] [--exec-timeout-ms <ms>]");
     eprintln!("           [--allow-fs-read <path>] [--allow-fs-write <path>]");
     eprintln!("           [--allow-env <key>] [--allow-env-pass <key>]");
@@ -262,7 +262,7 @@ fn parse_run_flags(args: &[String]) -> Result<RunFlags, String> {
                     .exec
                     .insert(take_value(args, &mut i, "--allow-exec")?);
             }
-            other if other.starts_with('-') => {
+            other if other.starts_with('-') && other != "-" => {
                 return Err(format!("unknown flag '{}'", other));
             }
             other => {
@@ -328,10 +328,19 @@ fn run_cli() -> Result<i32, String> {
         "eval" => {
             let (dry_run, show_time, exec_timeout_ms, grants, target, script_args) =
                 parse_run_flags(&args)?;
-            let code = target.ok_or_else(|| {
+            let code_arg = target.ok_or_else(|| {
                 print_usage();
-                "missing code string for eval".to_string()
+                "missing code string for eval (use '-' to read from stdin)".to_string()
             })?;
+            let code = if code_arg == "-" {
+                let mut buf = String::new();
+                io::stdin()
+                    .read_to_string(&mut buf)
+                    .map_err(|e| format!("failed to read stdin: {}", e))?;
+                buf
+            } else {
+                code_arg
+            };
             let t0 = Instant::now();
             let program = parse_and_check_src(&code).map_err(|e| e.to_string())?;
             run_program(

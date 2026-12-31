@@ -711,3 +711,29 @@ fn fs_glob_skips_symlink_escape() {
     assert!(!out.contains("secret.rs"), "symlink escape leaked: {}", out);
     let _ = fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn eval_stdin_reads_code() {
+    use std::io::Write;
+    use std::process::Stdio;
+    let mut child = Command::new(ward_bin())
+        .args(["eval", "-"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    child
+        .stdin
+        .as_mut()
+        .unwrap()
+        .write_all(b"print(\"from stdin\", 1 + 2)\n")
+        .unwrap();
+    let res = child.wait_with_output().unwrap();
+    assert!(
+        res.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&res.stderr)
+    );
+    assert_eq!(String::from_utf8_lossy(&res.stdout).trim(), "from stdin 3");
+}
