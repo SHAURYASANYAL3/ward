@@ -1,11 +1,22 @@
 [package]
-name = "ward"
+name = "ward-lang"
 version = "0.7.0"
 edition = "2021"
 rust-version = "1.88"
 license = "MIT"
 repository = "https://github.com/SHAURYASANYAL3/ward"
+readme = "README.md"
+keywords = ["shell", "scripting", "security", "capabilities", "cli"]
+categories = ["command-line-utilities", "development-tools"]
 description = "Capability-locked, dry-run-first automation scripting language"
+
+[lib]
+name = "ward"
+path = "src/lib.rs"
+
+[[bin]]
+name = "ward"
+path = "src/main.rs"
 
 [dependencies]
 
