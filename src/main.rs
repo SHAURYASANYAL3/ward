@@ -164,7 +164,14 @@ fn repl_err(color: bool, msg: &dyn std::fmt::Display) {
 }
 
 fn use_color() -> bool {
-    env::var_os("NO_COLOR").is_none()
+    use std::io::IsTerminal;
+    if env::var_os("NO_COLOR").is_some() {
+        return false;
+    }
+    if env::var_os("FORCE_COLOR").is_some() {
+        return true;
+    }
+    io::stdout().is_terminal()
 }
 
 fn short_cwd() -> String {
