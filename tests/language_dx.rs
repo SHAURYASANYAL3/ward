@@ -105,3 +105,62 @@ fn unused() {
     assert!(!res.status.success());
     let _ = fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn json_supports_floats_and_vm_arithmetic() {
+    use ward::{json, vm::Value};
+
+    let parsed = json::parse(r#"{"pi":3.14,"neg":-0.5,"sci":1.5e2,"whole":42}"#).unwrap();
+    let rt = json::stringify(&parsed);
+    assert!(rt.contains("\"pi\":3.14"), "round-trip: {rt}");
+    assert!(rt.contains("\"neg\":-0.5"), "round-trip: {rt}");
+    assert!(rt.contains("\"sci\":150"), "round-trip: {rt}");
+    assert!(rt.contains("\"whole\":42"), "round-trip: {rt}");
+
+    // Malformed / non-finite numbers must error.
+    assert!(json::parse("1.").is_err());
+    assert!(json::parse("1e").is_err());
+    assert!(json::parse("1e9999").is_err());
+    assert_eq!(json::stringify(&Value::Float(f64::NAN)), "null");
+
+    // End-to-end VM eval with parsed JSON floats.
+    let dir = temp_dir("json_float_vm");
+    let res = run_ward(
+        &[
+            "eval",
+            r#"
+let d = json.parse("{\"a\":1.5,\"b\":2}")
+print(d["a"] + d["b"])
+print(d["a"] < d["b"])
+print(d["a"] == json.parse("1.5"))
+print(json.stringify(d))
+"#,
+        ],
+        &dir,
+    );
+    let stdout = String::from_utf8_lossy(&res.stdout);
+    let stderr = String::from_utf8_lossy(&res.stderr);
+    assert!(res.status.success(), "stderr: {stderr}");
+    let lines: Vec<&str> = stdout.lines().collect();
+    assert_eq!(lines[0], "3.5");
+    assert_eq!(lines[1], "true");
+    assert_eq!(lines[2], "true");
+    assert!(lines[3].contains("1.5"), "stringify: {}", lines[3]);
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[cfg(windows)]
+#[test]
+fn stale_appcontainer_journal_cleanup_removes_dead_pid_entry() {
+    let jdir = std::env::temp_dir().join("ward-appcontainer-journals");
+    fs::create_dir_all(&jdir).unwrap();
+    // Use an obviously unused PID (u32::MAX - 1) and a dummy profile name.
+    let dead_pid = u32::MAX - 1;
+    let jfile = jdir.join(format!("{dead_pid}-999999.journal"));
+    let profile = format!("Ward.Sandbox.TestCleanup.{dead_pid}");
+    fs::write(&jfile, format!("{dead_pid}\n{profile}\n")).unwrap();
+    assert!(jfile.exists());
+    let cleaned = ward::win_sandbox::cleanup_stale_appcontainer_profiles();
+    assert!(cleaned >= 1, "expected >= 1 cleaned journal, got {cleaned}");
+    assert!(!jfile.exists(), "stale journal should be removed");
+}

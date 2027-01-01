@@ -52,6 +52,13 @@ fn write_value(val: &Value, out: &mut String) {
         Value::Null => out.push_str("null"),
         Value::Bool(b) => out.push_str(if *b { "true" } else { "false" }),
         Value::Int(n) => out.push_str(&n.to_string()),
+        Value::Float(n) => {
+            if n.is_finite() {
+                out.push_str(&n.to_string());
+            } else {
+                out.push_str("null");
+            }
+        }
         Value::Str(s) => write_str(s, out),
         Value::List(items) => {
             out.push('[');
@@ -142,7 +149,7 @@ impl<'a> JsonParser<'a> {
             Some(b'"') => Ok(Value::Str(self.parse_string()?)),
             Some(b'[') => self.parse_array(),
             Some(b'{') => self.parse_object(),
-            Some(b'-') | Some(b'0'..=b'9') => self.parse_int(),
+            Some(b'-') | Some(b'0'..=b'9') => self.parse_number(),
             _ => Err(WardError::runtime("json", "unexpected token in JSON")),
         }
     }
@@ -202,26 +209,66 @@ impl<'a> JsonParser<'a> {
         Err(WardError::runtime("json", "unterminated JSON string"))
     }
 
-    fn parse_int(&mut self) -> Result<Value, WardError> {
+    fn parse_number(&mut self) -> Result<Value, WardError> {
         let start = self.pos;
         if self.peek() == Some(b'-') {
             self.pos += 1;
         }
+        let int_start = self.pos;
         while let Some(b'0'..=b'9') = self.peek() {
             self.pos += 1;
         }
-        if matches!(self.peek(), Some(b'.') | Some(b'e') | Some(b'E')) {
-            return Err(WardError::runtime(
-                "json",
-                "floating-point JSON numbers are not supported in Ward v0",
-            ));
+        if self.pos == int_start {
+            return Err(WardError::runtime("json", "invalid number in JSON"));
+        }
+        let mut is_float = false;
+        if self.peek() == Some(b'.') {
+            is_float = true;
+            self.pos += 1;
+            let frac_start = self.pos;
+            while let Some(b'0'..=b'9') = self.peek() {
+                self.pos += 1;
+            }
+            if self.pos == frac_start {
+                return Err(WardError::runtime(
+                    "json",
+                    "invalid fractional number in JSON",
+                ));
+            }
+        }
+        if matches!(self.peek(), Some(b'e') | Some(b'E')) {
+            is_float = true;
+            self.pos += 1;
+            if matches!(self.peek(), Some(b'+') | Some(b'-')) {
+                self.pos += 1;
+            }
+            let exp_start = self.pos;
+            while let Some(b'0'..=b'9') = self.peek() {
+                self.pos += 1;
+            }
+            if self.pos == exp_start {
+                return Err(WardError::runtime("json", "invalid exponent in JSON"));
+            }
         }
         let s = std::str::from_utf8(&self.bytes[start..self.pos])
-            .map_err(|_| WardError::runtime("json", "invalid integer in JSON"))?;
-        let n = s
-            .parse::<i64>()
-            .map_err(|_| WardError::runtime("json", format!("integer overflow in JSON: {}", s)))?;
-        Ok(Value::Int(n))
+            .map_err(|_| WardError::runtime("json", "invalid number in JSON"))?;
+        if is_float {
+            let n = s
+                .parse::<f64>()
+                .map_err(|_| WardError::runtime("json", format!("invalid float in JSON: {}", s)))?;
+            if !n.is_finite() {
+                return Err(WardError::runtime(
+                    "json",
+                    format!("non-finite float in JSON: {}", s),
+                ));
+            }
+            Ok(Value::Float(n))
+        } else {
+            let n = s.parse::<i64>().map_err(|_| {
+                WardError::runtime("json", format!("integer overflow in JSON: {}", s))
+            })?;
+            Ok(Value::Int(n))
+        }
     }
 
     fn parse_array(&mut self) -> Result<Value, WardError> {

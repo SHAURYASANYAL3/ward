@@ -402,6 +402,38 @@ impl ShellState {
             }
         }
 
+        // Multi-stage external-only pipeline: stream via kernel OS pipes (no full buffering).
+        if pipeline.cmds.len() > 1 {
+            let expanded_stages: Vec<(Vec<String>, &[Redir])> = pipeline
+                .cmds
+                .iter()
+                .filter(|c| !c.args.is_empty())
+                .map(|c| (self.expand_alias(&c.args), c.redirs.as_slice()))
+                .collect();
+            let all_external = !expanded_stages.is_empty()
+                && expanded_stages.iter().all(|(args, redirs)| {
+                    let lc = args[0].to_ascii_lowercase();
+                    !BUILTIN_NAMES.iter().any(|b| b.eq_ignore_ascii_case(&lc))
+                        && !redirs.iter().any(|r| {
+                            matches!(
+                                r.kind,
+                                RedirKind::StderrToStdout
+                                    | RedirKind::StdoutTrunc
+                                    | RedirKind::StdoutAppend
+                            )
+                        })
+                })
+                && expanded_stages
+                    .iter()
+                    .skip(1)
+                    .all(|(_, redirs)| !redirs.iter().any(|r| matches!(r.kind, RedirKind::Stdin)));
+            if all_external {
+                let code = exec_external_pipeline_streaming(&expanded_stages)?;
+                self.set_status(code);
+                return Ok(());
+            }
+        }
+
         // General pipeline and/or redirection path: pass stdout buffer between stages.
         let mut stdin_data: Vec<u8> = Vec::new();
         let n = pipeline.cmds.len();
@@ -1185,6 +1217,85 @@ fn exec_single_external_streaming(
     Ok(status.code().unwrap_or(1))
 }
 
+fn exec_external_pipeline_streaming(stages: &[(Vec<String>, &[Redir])]) -> Result<i32, String> {
+    let mut children: Vec<Child> = Vec::with_capacity(stages.len());
+    let mut prev_stdout: Option<std::process::ChildStdout> = None;
+    let last_idx = stages.len() - 1;
+
+    for (idx, (args, redirs)) in stages.iter().enumerate() {
+        let mut cmd = build_external_command(&args[0], &args[1..]);
+        let mut stdin_stdio = match prev_stdout.take() {
+            Some(out) => Stdio::from(out),
+            None => Stdio::inherit(),
+        };
+        let mut stderr_stdio = Stdio::inherit();
+
+        for r in *redirs {
+            match r.kind {
+                RedirKind::Stdin => {
+                    let f = fs::File::open(&r.target)
+                        .map_err(|e| format!("cannot open '{}' for input: {}", r.target, e))?;
+                    stdin_stdio = Stdio::from(f);
+                }
+                RedirKind::StderrTrunc | RedirKind::StderrAppend => {
+                    let lc = r.target.to_ascii_lowercase();
+                    stderr_stdio = if lc == "nul" || lc == "/dev/null" {
+                        Stdio::null()
+                    } else {
+                        Stdio::from(open_target_file(
+                            &r.target,
+                            matches!(r.kind, RedirKind::StderrAppend),
+                        )?)
+                    };
+                }
+                _ => {}
+            }
+        }
+
+        let stdout_stdio = if idx == last_idx {
+            Stdio::inherit()
+        } else {
+            Stdio::piped()
+        };
+
+        let mut child = cmd
+            .stdin(stdin_stdio)
+            .stdout(stdout_stdio)
+            .stderr(stderr_stdio)
+            .spawn()
+            .map_err(|e| {
+                // Reap any already-spawned upstream stages before returning error.
+                for mut c in children.drain(..) {
+                    let _ = c.kill();
+                    let _ = c.wait();
+                }
+                format!("{}: {e}", args[0])
+            })?;
+
+        if idx < last_idx {
+            prev_stdout = child.stdout.take();
+        }
+        children.push(child);
+    }
+
+    let mut last_code = 0;
+    for (idx, mut child) in children.into_iter().enumerate() {
+        match child.wait() {
+            Ok(status) => {
+                if idx == last_idx {
+                    last_code = status.code().unwrap_or(1);
+                }
+            }
+            Err(e) => {
+                if idx == last_idx {
+                    return Err(format!("pipeline wait failed: {e}"));
+                }
+            }
+        }
+    }
+    Ok(last_code)
+}
+
 fn open_target_file(target: &str, append: bool) -> Result<fs::File, String> {
     let mut opts = fs::OpenOptions::new();
     opts.create(true).write(true);
@@ -1911,6 +2022,15 @@ fn builtin_sort_object(stdin_data: &[u8], rest: &[String]) -> (i32, Vec<u8>, Vec
         };
         match (av, bv) {
             (Some(Value::Int(x)), Some(Value::Int(y))) => x.cmp(y),
+            (Some(Value::Float(x)), Some(Value::Float(y))) => {
+                x.partial_cmp(y).unwrap_or(std::cmp::Ordering::Equal)
+            }
+            (Some(Value::Int(x)), Some(Value::Float(y))) => (*x as f64)
+                .partial_cmp(y)
+                .unwrap_or(std::cmp::Ordering::Equal),
+            (Some(Value::Float(x)), Some(Value::Int(y))) => x
+                .partial_cmp(&(*y as f64))
+                .unwrap_or(std::cmp::Ordering::Equal),
             _ => av
                 .map(|v| v.to_string().to_ascii_lowercase())
                 .unwrap_or_default()

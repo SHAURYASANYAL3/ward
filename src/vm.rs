@@ -23,6 +23,7 @@ const MAX_STRING_BYTES: usize = 16 * 1024 * 1024;
 #[derive(Clone, Debug)]
 pub enum Value {
     Int(i64),
+    Float(f64),
     Bool(bool),
     Str(String),
     List(Vec<Value>),
@@ -40,6 +41,7 @@ impl fmt::Display for Value {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Value::Int(n) => write!(f, "{}", n),
+            Value::Float(n) => write!(f, "{}", n),
             Value::Bool(b) => write!(f, "{}", b),
             Value::Str(s) => write!(f, "{}", s),
             Value::List(items) => {
@@ -66,6 +68,7 @@ impl Value {
     fn type_name(&self) -> &'static str {
         match self {
             Value::Int(_) => "int",
+            Value::Float(_) => "float",
             Value::Bool(_) => "bool",
             Value::Str(_) => "string",
             Value::List(_) => "list",
@@ -78,6 +81,9 @@ impl Value {
     fn eq_val(&self, other: &Value) -> bool {
         match (self, other) {
             (Value::Int(a), Value::Int(b)) => a == b,
+            (Value::Float(a), Value::Float(b)) => a == b,
+            (Value::Int(a), Value::Float(b)) => (*a as f64) == *b,
+            (Value::Float(a), Value::Int(b)) => *a == (*b as f64),
             (Value::Bool(a), Value::Bool(b)) => a == b,
             (Value::Str(a), Value::Str(b)) => a == b,
             (Value::Null, Value::Null) => true,
@@ -1233,9 +1239,13 @@ fn run_vm(
                     stack.push(Value::Int(v));
                     Ok(())
                 }
+                Value::Float(n) => {
+                    stack.push(Value::Float(-n));
+                    Ok(())
+                }
                 other => Err(WardError::runtime(
                     "type",
-                    format!("unary '-' expects int, got {}", other.type_name()),
+                    format!("unary '-' expects int or float, got {}", other.type_name()),
                 )),
             },
             Op::Add => {
@@ -1247,6 +1257,18 @@ fn run_vm(
                             WardError::runtime("math", "integer addition overflow")
                         })?;
                         stack.push(Value::Int(v));
+                        Ok(())
+                    }
+                    (Value::Float(a), Value::Float(b)) => {
+                        stack.push(Value::Float(a + b));
+                        Ok(())
+                    }
+                    (Value::Int(a), Value::Float(b)) => {
+                        stack.push(Value::Float(a as f64 + b));
+                        Ok(())
+                    }
+                    (Value::Float(a), Value::Int(b)) => {
+                        stack.push(Value::Float(a + b as f64));
                         Ok(())
                     }
                     (Value::Str(a), Value::Str(b)) => {
@@ -1279,6 +1301,18 @@ fn run_vm(
                         stack.push(Value::Int(v));
                         Ok(())
                     }
+                    (Value::Float(a), Value::Float(b)) => {
+                        stack.push(Value::Float(a - b));
+                        Ok(())
+                    }
+                    (Value::Int(a), Value::Float(b)) => {
+                        stack.push(Value::Float(a as f64 - b));
+                        Ok(())
+                    }
+                    (Value::Float(a), Value::Int(b)) => {
+                        stack.push(Value::Float(a - b as f64));
+                        Ok(())
+                    }
                     (a, b) => Err(WardError::runtime(
                         "type",
                         format!("cannot subtract {} and {}", a.type_name(), b.type_name()),
@@ -1294,6 +1328,18 @@ fn run_vm(
                             WardError::runtime("math", "integer multiplication overflow")
                         })?;
                         stack.push(Value::Int(v));
+                        Ok(())
+                    }
+                    (Value::Float(a), Value::Float(b)) => {
+                        stack.push(Value::Float(a * b));
+                        Ok(())
+                    }
+                    (Value::Int(a), Value::Float(b)) => {
+                        stack.push(Value::Float(a as f64 * b));
+                        Ok(())
+                    }
+                    (Value::Float(a), Value::Int(b)) => {
+                        stack.push(Value::Float(a * b as f64));
                         Ok(())
                     }
                     (a, b) => Err(WardError::runtime(
@@ -1314,6 +1360,27 @@ fn run_vm(
                             WardError::runtime("math", "integer division overflow")
                         })?;
                         stack.push(Value::Int(v));
+                        Ok(())
+                    }
+                    (Value::Float(a), Value::Float(b)) => {
+                        if b == 0.0 {
+                            return Err(WardError::runtime("math", "division by zero"));
+                        }
+                        stack.push(Value::Float(a / b));
+                        Ok(())
+                    }
+                    (Value::Int(a), Value::Float(b)) => {
+                        if b == 0.0 {
+                            return Err(WardError::runtime("math", "division by zero"));
+                        }
+                        stack.push(Value::Float(a as f64 / b));
+                        Ok(())
+                    }
+                    (Value::Float(a), Value::Int(b)) => {
+                        if b == 0 {
+                            return Err(WardError::runtime("math", "division by zero"));
+                        }
+                        stack.push(Value::Float(a / b as f64));
                         Ok(())
                     }
                     (a, b) => Err(WardError::runtime(
@@ -1689,7 +1756,7 @@ fn run_vm(
     }
 }
 
-fn int_cmp<F: Fn(i64, i64) -> bool>(
+fn int_cmp<F: Fn(f64, f64) -> bool>(
     stack: &mut Vec<Value>,
     f: F,
     op: &str,
@@ -1698,7 +1765,27 @@ fn int_cmp<F: Fn(i64, i64) -> bool>(
     let l = stack.pop().unwrap();
     match (l, r) {
         (Value::Int(a), Value::Int(b)) => {
+            let ord = a.cmp(&b);
+            let res = match op {
+                "<" => ord.is_lt(),
+                "<=" => ord.is_le(),
+                ">" => ord.is_gt(),
+                ">=" => ord.is_ge(),
+                _ => f(a as f64, b as f64),
+            };
+            stack.push(Value::Bool(res));
+            Ok(())
+        }
+        (Value::Float(a), Value::Float(b)) => {
             stack.push(Value::Bool(f(a, b)));
+            Ok(())
+        }
+        (Value::Int(a), Value::Float(b)) => {
+            stack.push(Value::Bool(f(a as f64, b)));
+            Ok(())
+        }
+        (Value::Float(a), Value::Int(b)) => {
+            stack.push(Value::Bool(f(a, b as f64)));
             Ok(())
         }
         (a, b) => Err(WardError::runtime(

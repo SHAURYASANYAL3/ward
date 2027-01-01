@@ -428,6 +428,352 @@ unsafe extern "system" {
         lp_name: *const u16,
     ) -> *mut c_void;
     fn ReleaseMutex(h_mutex: *mut c_void) -> i32;
+    fn OpenProcess(
+        dw_desired_access: u32,
+        b_inherit_handle: i32,
+        dw_process_id: u32,
+    ) -> *mut c_void;
+    fn ReadConsoleInputW(
+        h_console_input: *mut c_void,
+        lp_buffer: *mut InputRecord,
+        n_length: u32,
+        lp_number_of_events_read: *mut u32,
+    ) -> i32;
+}
+
+#[cfg(windows)]
+const STD_INPUT_HANDLE: u32 = (-10i32) as u32;
+#[cfg(windows)]
+const PROCESS_SYNCHRONIZE: u32 = 0x0010_0000;
+#[cfg(windows)]
+const WAIT_TIMEOUT: u32 = 258;
+#[cfg(windows)]
+const KEY_EVENT: u16 = 1;
+#[cfg(windows)]
+const LEFT_CTRL_PRESSED: u32 = 0x0008;
+#[cfg(windows)]
+const RIGHT_CTRL_PRESSED: u32 = 0x0004;
+
+#[cfg(windows)]
+#[repr(C)]
+#[derive(Copy, Clone)]
+struct KeyEventRecord {
+    b_key_down: i32,
+    w_repeat_count: u16,
+    w_virtual_key_code: u16,
+    w_virtual_scan_code: u16,
+    unicode_char: u16,
+    dw_control_key_state: u32,
+}
+
+#[cfg(windows)]
+#[repr(C)]
+#[derive(Copy, Clone)]
+struct InputRecord {
+    event_type: u16,
+    _pad: u16,
+    key_event: KeyEventRecord,
+}
+
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub enum ConsoleKey {
+    Char(char),
+    Ctrl(char),
+    Enter,
+    Backspace,
+    Delete,
+    Tab,
+    Escape,
+    Left,
+    Right,
+    Up,
+    Down,
+    Home,
+    End,
+}
+
+/// RAII guard switching Windows stdin into raw input mode (disabling line/echo/processed input)
+/// and restoring the exact original console mode on drop.
+pub struct ConsoleRawGuard {
+    #[cfg(windows)]
+    handle: *mut c_void,
+    #[cfg(windows)]
+    orig_mode: u32,
+    #[cfg(windows)]
+    active: bool,
+}
+
+impl ConsoleRawGuard {
+    pub fn enter() -> Option<Self> {
+        #[cfg(windows)]
+        {
+            let h = unsafe { GetStdHandle(STD_INPUT_HANDLE) };
+            if h.is_null() || h == (-1isize as *mut c_void) {
+                return None;
+            }
+            let mut mode: u32 = 0;
+            if unsafe { GetConsoleMode(h, &mut mode) } == 0 {
+                return None;
+            }
+            // Clear ENABLE_PROCESSED_INPUT (0x1), ENABLE_LINE_INPUT (0x2), ENABLE_ECHO_INPUT (0x4).
+            let raw = mode & !0x0007;
+            if unsafe { SetConsoleMode(h, raw) } == 0 {
+                return None;
+            }
+            Some(Self {
+                handle: h,
+                orig_mode: mode,
+                active: true,
+            })
+        }
+        #[cfg(not(windows))]
+        {
+            None
+        }
+    }
+
+    pub fn read_key(&self) -> Option<ConsoleKey> {
+        #[cfg(windows)]
+        {
+            if !self.active {
+                return None;
+            }
+            loop {
+                let mut rec = InputRecord {
+                    event_type: 0,
+                    _pad: 0,
+                    key_event: KeyEventRecord {
+                        b_key_down: 0,
+                        w_repeat_count: 0,
+                        w_virtual_key_code: 0,
+                        w_virtual_scan_code: 0,
+                        unicode_char: 0,
+                        dw_control_key_state: 0,
+                    },
+                };
+                let mut read: u32 = 0;
+                if unsafe { ReadConsoleInputW(self.handle, &mut rec, 1, &mut read) } == 0
+                    || read == 0
+                {
+                    return None;
+                }
+                if rec.event_type != KEY_EVENT || rec.key_event.b_key_down == 0 {
+                    continue;
+                }
+                let vk = rec.key_event.w_virtual_key_code;
+                let ctrl = (rec.key_event.dw_control_key_state
+                    & (LEFT_CTRL_PRESSED | RIGHT_CTRL_PRESSED))
+                    != 0;
+                match vk {
+                    0x08 => return Some(ConsoleKey::Backspace),
+                    0x09 => return Some(ConsoleKey::Tab),
+                    0x0D => return Some(ConsoleKey::Enter),
+                    0x1B => return Some(ConsoleKey::Escape),
+                    0x23 => return Some(ConsoleKey::End),
+                    0x24 => return Some(ConsoleKey::Home),
+                    0x25 => return Some(ConsoleKey::Left),
+                    0x26 => return Some(ConsoleKey::Up),
+                    0x27 => return Some(ConsoleKey::Right),
+                    0x28 => return Some(ConsoleKey::Down),
+                    0x2E => return Some(ConsoleKey::Delete),
+                    _ => {
+                        let ch_u = rec.key_event.unicode_char;
+                        if ctrl {
+                            if (1..=26).contains(&ch_u) {
+                                let c = (b'a' + (ch_u as u8 - 1)) as char;
+                                return Some(ConsoleKey::Ctrl(c));
+                            }
+                            if (b'A' as u16..=b'Z' as u16).contains(&vk) {
+                                let c = (vk as u8 as char).to_ascii_lowercase();
+                                return Some(ConsoleKey::Ctrl(c));
+                            }
+                        }
+                        if ch_u >= 0x20 {
+                            if let Some(c) = char::from_u32(ch_u as u32) {
+                                return Some(ConsoleKey::Char(c));
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        #[cfg(not(windows))]
+        {
+            None
+        }
+    }
+}
+
+impl Drop for ConsoleRawGuard {
+    fn drop(&mut self) {
+        #[cfg(windows)]
+        if self.active {
+            unsafe {
+                let _ = SetConsoleMode(self.handle, self.orig_mode);
+            }
+        }
+    }
+}
+
+#[cfg(windows)]
+fn journal_dir() -> std::path::PathBuf {
+    std::env::temp_dir().join("ward-appcontainer-journals")
+}
+
+#[cfg(windows)]
+fn is_pid_alive(pid: u32) -> bool {
+    let h = unsafe { OpenProcess(PROCESS_SYNCHRONIZE, 0, pid) };
+    if h.is_null() {
+        return false;
+    }
+    let alive = unsafe { WaitForSingleObject(h, 0) } == WAIT_TIMEOUT;
+    unsafe {
+        CloseHandle(h);
+    }
+    alive
+}
+
+#[cfg(windows)]
+fn write_ac_journal(
+    journal_path: &std::path::Path,
+    pid: u32,
+    profile: &str,
+    paths: &[(bool, std::path::PathBuf)],
+) {
+    if let Some(parent) = journal_path.parent() {
+        let _ = std::fs::create_dir_all(parent);
+    }
+    let mut text = format!("{pid}\n{profile}\n");
+    for (is_dir, p) in paths {
+        let kind = if *is_dir { "D" } else { "F" };
+        let raw = p.to_string_lossy();
+        let clean = raw.strip_prefix(r"\\?\").unwrap_or(&raw);
+        text.push_str(&format!("{kind}\t{clean}\n"));
+    }
+    let _ = std::fs::write(journal_path, text);
+}
+
+#[cfg(windows)]
+fn revoke_ace_for_path(path: &std::path::Path, sid: *mut c_void, is_dir: bool) {
+    let raw = path.to_string_lossy();
+    let path_wide = to_wide(raw.strip_prefix(r"\\?\").unwrap_or(&raw));
+    let inheritance = if is_dir {
+        SUB_CONTAINERS_AND_OBJECTS_INHERIT
+    } else {
+        0
+    };
+    with_acl_lock(|| {
+        let mut old_dacl: *mut c_void = null_mut();
+        let mut sd: *mut c_void = null_mut();
+        let rc = unsafe {
+            GetNamedSecurityInfoW(
+                path_wide.as_ptr(),
+                SE_FILE_OBJECT,
+                DACL_SECURITY_INFORMATION,
+                null_mut(),
+                null_mut(),
+                &mut old_dacl,
+                null_mut(),
+                &mut sd,
+            )
+        };
+        if rc != 0 {
+            return;
+        }
+        let ea = ExplicitAccessW {
+            grf_access_permissions: 0,
+            grf_access_mode: REVOKE_ACCESS,
+            grf_inheritance: inheritance,
+            trustee: TrusteeW {
+                p_multiple_trustee: null_mut(),
+                multiple_trustee_operation: 0,
+                trustee_form: TRUSTEE_IS_SID,
+                trustee_type: TRUSTEE_IS_UNKNOWN,
+                ptstr_name: sid.cast::<u16>(),
+            },
+        };
+        let mut new_dacl: *mut c_void = null_mut();
+        let rc2 = unsafe { SetEntriesInAclW(1, &ea, old_dacl, &mut new_dacl) };
+        if rc2 == 0 && !new_dacl.is_null() {
+            unsafe {
+                SetNamedSecurityInfoW(
+                    path_wide.as_ptr(),
+                    SE_FILE_OBJECT,
+                    DACL_SECURITY_INFORMATION,
+                    null_mut(),
+                    null_mut(),
+                    new_dacl,
+                    null_mut(),
+                );
+                LocalFree(new_dacl);
+            }
+        }
+        unsafe {
+            LocalFree(sd);
+        }
+    });
+}
+
+/// Cleans up orphaned AppContainer profiles and ACEs left behind by hard-killed Ward processes.
+/// Returns the number of stale journals cleaned up.
+pub fn cleanup_stale_appcontainer_profiles() -> usize {
+    #[cfg(windows)]
+    {
+        let dir = journal_dir();
+        let Ok(entries) = std::fs::read_dir(&dir) else {
+            return 0;
+        };
+        let mut cleaned = 0usize;
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if path.extension().and_then(|e| e.to_str()) != Some("journal") {
+                continue;
+            }
+            let Ok(text) = std::fs::read_to_string(&path) else {
+                continue;
+            };
+            let mut lines = text.lines();
+            let Some(pid_str) = lines.next() else {
+                let _ = std::fs::remove_file(&path);
+                continue;
+            };
+            let Ok(pid) = pid_str.parse::<u32>() else {
+                let _ = std::fs::remove_file(&path);
+                continue;
+            };
+            if is_pid_alive(pid) {
+                continue;
+            }
+            let Some(profile) = lines.next() else {
+                let _ = std::fs::remove_file(&path);
+                continue;
+            };
+            let profile_w = to_wide(profile);
+            let mut sid: *mut c_void = null_mut();
+            let hr =
+                unsafe { DeriveAppContainerSidFromAppContainerName(profile_w.as_ptr(), &mut sid) };
+            if hr >= 0 && !sid.is_null() {
+                for l in lines {
+                    if let Some((kind, p)) = l.split_once('\t') {
+                        revoke_ace_for_path(std::path::Path::new(p), sid, kind == "D");
+                    }
+                }
+                unsafe {
+                    FreeSid(sid);
+                }
+            }
+            unsafe {
+                let _ = DeleteAppContainerProfile(profile_w.as_ptr());
+            }
+            let _ = std::fs::remove_file(&path);
+            cleaned += 1;
+        }
+        cleaned
+    }
+    #[cfg(not(windows))]
+    {
+        0
+    }
 }
 
 #[cfg(windows)]
@@ -650,6 +996,7 @@ pub struct AppContainerChild {
     pub stderr: Option<std::fs::File>,
     _job: Option<JobObject>,
     _acl_guards: Vec<AclGuard>,
+    journal_path: std::path::PathBuf,
     profile_name: Vec<u16>,
     app_sid: *mut c_void,
     net_sid: *mut c_void,
@@ -714,6 +1061,7 @@ impl Drop for AppContainerChild {
                 let _ = DeleteAppContainerProfile(self.profile_name.as_ptr());
             }
         }
+        let _ = std::fs::remove_file(&self.journal_path);
     }
 }
 
@@ -730,9 +1078,14 @@ pub fn spawn_in_appcontainer(
 ) -> Result<AppContainerChild, String> {
     use std::os::windows::io::FromRawHandle;
 
+    // Best-effort cleanup of any orphaned AppContainer profiles/ACEs from hard-killed runs.
+    let _ = cleanup_stale_appcontainer_profiles();
+
     static AC_COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
     let seq = AC_COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-    let profile_str = format!("Ward.Sandbox.{}.{}", std::process::id(), seq);
+    let pid = std::process::id();
+    let profile_str = format!("Ward.Sandbox.{pid}.{seq}");
+    let journal_path = journal_dir().join(format!("{pid}-{seq}.journal"));
     let profile_name = to_wide(&profile_str);
     let display_name = to_wide("Ward AppContainer Sandbox");
     let desc = to_wide("Capability-scoped child process isolation for Ward");
@@ -765,6 +1118,14 @@ pub fn spawn_in_appcontainer(
     }
 
     // Grant temporary explicit ACLs only for declared paths (revoked on Drop).
+    let mut journal_paths: Vec<(bool, std::path::PathBuf)> = Vec::new();
+    for p in fs_read.iter().chain(fs_write.iter()) {
+        if p.exists() {
+            journal_paths.push((p.is_dir(), p.clone()));
+        }
+    }
+    write_ac_journal(&journal_path, pid, &profile_str, &journal_paths);
+
     let mut acl_guards = Vec::new();
     for p in fs_read {
         if let Some(g) = AclGuard::grant(p, app_sid, false) {
@@ -824,6 +1185,7 @@ pub fn spawn_in_appcontainer(
             unsafe { LocalFree(net_sid) };
         }
         unsafe { FreeSid(app_sid) };
+        let _ = std::fs::remove_file(&journal_path);
         return Err("CreatePipe failed for AppContainer child".into());
     }
     unsafe {
@@ -866,6 +1228,7 @@ pub fn spawn_in_appcontainer(
             unsafe { LocalFree(net_sid) };
         }
         unsafe { FreeSid(app_sid) };
+        let _ = std::fs::remove_file(&journal_path);
         return Err("failed to initialize AppContainer SECURITY_CAPABILITIES".into());
     }
 
@@ -991,6 +1354,7 @@ pub fn spawn_in_appcontainer(
         unsafe {
             let _ = DeleteAppContainerProfile(profile_name.as_ptr());
         }
+        let _ = std::fs::remove_file(&journal_path);
         return Err(format!(
             "AppContainer CreateProcessW('{}') failed: {}",
             bin, last_err
@@ -1015,6 +1379,7 @@ pub fn spawn_in_appcontainer(
         stderr: Some(stderr_file),
         _job: job,
         _acl_guards: acl_guards,
+        journal_path,
         profile_name,
         app_sid,
         net_sid,

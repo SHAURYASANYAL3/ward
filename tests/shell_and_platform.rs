@@ -830,3 +830,22 @@ fn appcontainer_concurrent_spawns_isolated() {
     }
     let _ = fs::remove_dir_all(&dir);
 }
+
+#[cfg(windows)]
+#[test]
+fn repl_external_multistage_pipeline_streams_via_os_pipes() {
+    let dir = temp_dir("ext_pipe_stream");
+    let script = "\
+cmd /c echo alpha_stream_line | cmd /c findstr alpha_stream | cmd /c findstr line
+exit
+";
+    let res = run_repl(script, &dir);
+    let stdout = String::from_utf8_lossy(&res.stdout);
+    let stderr = String::from_utf8_lossy(&res.stderr);
+    assert!(res.status.success(), "stderr: {stderr}");
+    assert!(
+        stdout.contains("alpha_stream_line"),
+        "streaming external pipeline failed: stdout={stdout}"
+    );
+    let _ = fs::remove_dir_all(&dir);
+}

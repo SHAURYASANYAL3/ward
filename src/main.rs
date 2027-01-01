@@ -5,7 +5,7 @@ use ward::{
 use std::collections::HashSet;
 use std::env;
 use std::fs;
-use std::io::{self, BufRead, Read, Write};
+use std::io::{self, BufRead, IsTerminal, Read, Write};
 use std::path::{Path, PathBuf};
 use std::process;
 use std::time::Instant;
@@ -164,7 +164,6 @@ fn repl_err(color: bool, msg: &dyn std::fmt::Display) {
 }
 
 fn use_color() -> bool {
-    use std::io::IsTerminal;
     if env::var_os("NO_COLOR").is_some() {
         return false;
     }
@@ -208,6 +207,235 @@ fn print_repl_banner(color: bool) {
     }
 }
 
+fn common_prefix(items: &[String]) -> String {
+    let Some(first) = items.first() else {
+        return String::new();
+    };
+    let mut prefix: Vec<char> = first.chars().collect();
+    for item in &items[1..] {
+        let chars: Vec<char> = item.chars().collect();
+        let mut len = 0;
+        while len < prefix.len() && len < chars.len() && prefix[len] == chars[len] {
+            len += 1;
+        }
+        prefix.truncate(len);
+    }
+    prefix.into_iter().collect()
+}
+
+fn redraw_line(prompt: &str, buf: &[char], cursor: usize) {
+    let text: String = buf.iter().collect();
+    let mut out = io::stdout();
+    let _ = write!(out, "\r\x1b[2K{prompt}{text}");
+    let back = buf.len().saturating_sub(cursor);
+    if back > 0 {
+        let _ = write!(out, "\x1b[{back}D");
+    }
+    let _ = out.flush();
+}
+
+enum LineRead {
+    Line(String),
+    Eof,
+    Interrupted,
+}
+
+fn read_line_raw(prompt: &str, sh: &shell::ShellState) -> Option<LineRead> {
+    if !io::stdin().is_terminal() || !io::stdout().is_terminal() {
+        return None;
+    }
+    let raw = win_sandbox::ConsoleRawGuard::enter()?;
+    let mut out = io::stdout();
+    let _ = write!(out, "{prompt}");
+    let _ = out.flush();
+
+    let mut buf: Vec<char> = Vec::new();
+    let mut cursor: usize = 0;
+    let mut hist_idx: Option<usize> = None;
+    let mut draft = String::new();
+    let mut search_mode = false;
+    let mut search_query = String::new();
+
+    loop {
+        let Some(key) = raw.read_key() else {
+            return Some(LineRead::Eof);
+        };
+        if search_mode {
+            match key {
+                win_sandbox::ConsoleKey::Enter => {
+                    let _ = write!(out, "\r\n");
+                    let _ = out.flush();
+                    return Some(LineRead::Line(buf.iter().collect()));
+                }
+                win_sandbox::ConsoleKey::Escape | win_sandbox::ConsoleKey::Ctrl('c') => {
+                    search_mode = false;
+                    search_query.clear();
+                    buf = draft.chars().collect();
+                    cursor = buf.len();
+                    redraw_line(prompt, &buf, cursor);
+                }
+                win_sandbox::ConsoleKey::Backspace => {
+                    search_query.pop();
+                    let best = if search_query.is_empty() {
+                        draft.clone()
+                    } else {
+                        sh.search_history(&search_query)
+                            .into_iter()
+                            .next()
+                            .unwrap_or_default()
+                    };
+                    buf = best.chars().collect();
+                    cursor = buf.len();
+                    let sp = format!("(reverse-i-search)'{search_query}': ");
+                    redraw_line(&sp, &buf, cursor);
+                }
+                win_sandbox::ConsoleKey::Char(c) => {
+                    search_query.push(c);
+                    let best = sh
+                        .search_history(&search_query)
+                        .into_iter()
+                        .next()
+                        .unwrap_or_default();
+                    buf = best.chars().collect();
+                    cursor = buf.len();
+                    let sp = format!("(reverse-i-search)'{search_query}': ");
+                    redraw_line(&sp, &buf, cursor);
+                }
+                _ => {}
+            }
+            continue;
+        }
+
+        match key {
+            win_sandbox::ConsoleKey::Enter => {
+                let _ = write!(out, "\r\n");
+                let _ = out.flush();
+                return Some(LineRead::Line(buf.iter().collect()));
+            }
+            win_sandbox::ConsoleKey::Ctrl('c') => {
+                let _ = write!(out, "^C\r\n");
+                let _ = out.flush();
+                return Some(LineRead::Interrupted);
+            }
+            win_sandbox::ConsoleKey::Ctrl('d') => {
+                if buf.is_empty() {
+                    let _ = write!(out, "\r\n");
+                    let _ = out.flush();
+                    return Some(LineRead::Eof);
+                }
+            }
+            win_sandbox::ConsoleKey::Ctrl('l') => {
+                let _ = write!(out, "\x1b[2J\x1b[H");
+                redraw_line(prompt, &buf, cursor);
+            }
+            win_sandbox::ConsoleKey::Ctrl('r') => {
+                draft = buf.iter().collect();
+                search_mode = true;
+                search_query.clear();
+                let sp = "(reverse-i-search)'': ";
+                redraw_line(sp, &buf, cursor);
+            }
+            win_sandbox::ConsoleKey::Char(c) => {
+                buf.insert(cursor, c);
+                cursor += 1;
+                redraw_line(prompt, &buf, cursor);
+            }
+            win_sandbox::ConsoleKey::Backspace => {
+                if cursor > 0 {
+                    cursor -= 1;
+                    buf.remove(cursor);
+                    redraw_line(prompt, &buf, cursor);
+                }
+            }
+            win_sandbox::ConsoleKey::Delete => {
+                if cursor < buf.len() {
+                    buf.remove(cursor);
+                    redraw_line(prompt, &buf, cursor);
+                }
+            }
+            win_sandbox::ConsoleKey::Left => {
+                if cursor > 0 {
+                    cursor -= 1;
+                    redraw_line(prompt, &buf, cursor);
+                }
+            }
+            win_sandbox::ConsoleKey::Right => {
+                if cursor < buf.len() {
+                    cursor += 1;
+                    redraw_line(prompt, &buf, cursor);
+                }
+            }
+            win_sandbox::ConsoleKey::Home => {
+                cursor = 0;
+                redraw_line(prompt, &buf, cursor);
+            }
+            win_sandbox::ConsoleKey::End => {
+                cursor = buf.len();
+                redraw_line(prompt, &buf, cursor);
+            }
+            win_sandbox::ConsoleKey::Up => {
+                if sh.history.is_empty() {
+                    continue;
+                }
+                let next = match hist_idx {
+                    None => {
+                        draft = buf.iter().collect();
+                        sh.history.len() - 1
+                    }
+                    Some(i) => i.saturating_sub(1),
+                };
+                hist_idx = Some(next);
+                buf = sh.history[next].chars().collect();
+                cursor = buf.len();
+                redraw_line(prompt, &buf, cursor);
+            }
+            win_sandbox::ConsoleKey::Down => {
+                let Some(i) = hist_idx else {
+                    continue;
+                };
+                if i + 1 < sh.history.len() {
+                    let next = i + 1;
+                    hist_idx = Some(next);
+                    buf = sh.history[next].chars().collect();
+                } else {
+                    hist_idx = None;
+                    buf = draft.chars().collect();
+                }
+                cursor = buf.len();
+                redraw_line(prompt, &buf, cursor);
+            }
+            win_sandbox::ConsoleKey::Tab => {
+                let before: String = buf[..cursor].iter().collect();
+                let matches = sh.complete(&before);
+                if matches.is_empty() {
+                    continue;
+                }
+                let token_start = before.rfind(' ').map(|i| i + 1).unwrap_or(0);
+                let token_len = before[token_start..].chars().count();
+                let replacement = if matches.len() == 1 {
+                    matches[0].clone()
+                } else {
+                    let cp = common_prefix(&matches);
+                    if cp.len() > before[token_start..].len() {
+                        cp
+                    } else {
+                        let _ = write!(out, "\r\n");
+                        let _ = writeln!(out, "{}", matches.join("  "));
+                        redraw_line(prompt, &buf, cursor);
+                        continue;
+                    }
+                };
+                let start_chars = before[..token_start].chars().count();
+                let rep_chars: Vec<char> = replacement.chars().collect();
+                buf.splice(start_chars..(start_chars + token_len), rep_chars.clone());
+                cursor = start_chars + rep_chars.len();
+                redraw_line(prompt, &buf, cursor);
+            }
+            win_sandbox::ConsoleKey::Escape | win_sandbox::ConsoleKey::Ctrl(_) => {}
+        }
+    }
+}
+
 fn run_repl() -> Result<i32, String> {
     win_sandbox::install_ctrl_c_handler();
     let color = use_color();
@@ -232,28 +460,44 @@ fn run_repl() -> Result<i32, String> {
 
     loop {
         let dir = short_cwd();
-        if pending.is_empty() {
+        let prompt = if pending.is_empty() {
             if color {
-                print!("\x1b[1;38;5;75mward\x1b[0m \x1b[2m[{dir}]\x1b[0m\x1b[38;5;39m❯\x1b[0m ");
+                format!("\x1b[1;38;5;75mward\x1b[0m \x1b[2m[{dir}]\x1b[0m\x1b[38;5;39m❯\x1b[0m ")
             } else {
-                print!("ward [{dir}]> ");
+                format!("ward [{dir}]> ")
             }
         } else if color {
-            print!("\x1b[2m...>\x1b[0m ");
+            "\x1b[2m...>\x1b[0m ".to_string()
         } else {
-            print!("...> ");
-        }
-        let _ = stdout.flush();
+            "...> ".to_string()
+        };
         line.clear();
-        match stdin.lock().read_line(&mut line) {
-            Ok(0) => break,
-            Ok(_) => {}
-            Err(e) if e.kind() == io::ErrorKind::Interrupted || e.raw_os_error() == Some(995) => {
-                pending.clear();
-                println!();
-                continue;
+        if let Some(read) = read_line_raw(&prompt, &sh) {
+            match read {
+                LineRead::Eof => break,
+                LineRead::Interrupted => {
+                    pending.clear();
+                    continue;
+                }
+                LineRead::Line(s) => {
+                    line = s;
+                }
             }
-            Err(e) => return Err(e.to_string()),
+        } else {
+            print!("{prompt}");
+            let _ = stdout.flush();
+            match stdin.lock().read_line(&mut line) {
+                Ok(0) => break,
+                Ok(_) => {}
+                Err(e)
+                    if e.kind() == io::ErrorKind::Interrupted || e.raw_os_error() == Some(995) =>
+                {
+                    pending.clear();
+                    println!();
+                    continue;
+                }
+                Err(e) => return Err(e.to_string()),
+            }
         }
         let raw_trimmed = line
             .trim_start_matches('\u{feff}')
