@@ -18,7 +18,13 @@ pub fn load_with_imports(path: &Path) -> Result<String, WardError> {
     let raw_full = fs::read_to_string(path).map_err(|e| {
         WardError::runtime("io", format!("cannot read '{}': {}", path.display(), e))
     })?;
-    let raw = raw_full.trim_start_matches('\u{feff}');
+    load_with_imports_from_source(path, &raw_full)
+}
+
+/// Expands top-level `import "..."` directives recursively using the already-read
+/// entry file source (avoiding a second disk read / TOCTOU after SHA-256 verification).
+pub fn load_with_imports_from_source(path: &Path, entry_raw: &str) -> Result<String, WardError> {
+    let raw = entry_raw.trim_start_matches('\u{feff}');
     if !raw.lines().any(|l| parse_import_line(l.trim()).is_some()) {
         return Ok(raw.to_string());
     }
@@ -26,7 +32,15 @@ pub fn load_with_imports(path: &Path) -> Result<String, WardError> {
     let mut loaded = HashSet::new();
     let mut allows = Vec::new();
     let mut body = Vec::new();
-    load_file(path, 0, &mut visiting, &mut loaded, &mut allows, &mut body)?;
+    load_file(
+        path,
+        0,
+        Some(raw),
+        &mut visiting,
+        &mut loaded,
+        &mut allows,
+        &mut body,
+    )?;
 
     let mut out = String::new();
     for line in allows {
@@ -43,6 +57,7 @@ pub fn load_with_imports(path: &Path) -> Result<String, WardError> {
 fn load_file(
     path: &Path,
     depth: usize,
+    entry_override: Option<&str>,
     visiting: &mut HashSet<PathBuf>,
     loaded: &mut HashSet<PathBuf>,
     allows: &mut Vec<String>,
@@ -70,10 +85,15 @@ fn load_file(
         ));
     }
 
-    let src_full = fs::read_to_string(&canon).map_err(|e| {
-        WardError::runtime("io", format!("cannot read '{}': {}", path.display(), e))
-    })?;
-    let src = src_full.trim_start_matches('\u{feff}');
+    let owned_src;
+    let src = if let Some(s) = entry_override {
+        s
+    } else {
+        owned_src = fs::read_to_string(&canon).map_err(|e| {
+            WardError::runtime("io", format!("cannot read '{}': {}", path.display(), e))
+        })?;
+        owned_src.trim_start_matches('\u{feff}')
+    };
     let base_dir = canon.parent().unwrap_or_else(|| Path::new("."));
 
     let mut seen_code = false;
@@ -87,7 +107,7 @@ fn load_file(
             if next.extension().is_none() {
                 next.set_extension("ward");
             }
-            load_file(&next, depth + 1, visiting, loaded, allows, body)?;
+            load_file(&next, depth + 1, None, visiting, loaded, allows, body)?;
         } else if (depth > 0 || !seen_code) && trimmed.starts_with("allow ") {
             if !allows.iter().any(|a| a == trimmed) {
                 allows.push(trimmed.to_string());

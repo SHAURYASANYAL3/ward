@@ -1103,6 +1103,36 @@ fn verify_sha256_cli_and_run_flag() {
     assert!(!run_bad.status.success());
     assert!(String::from_utf8_lossy(&run_bad.stdout).is_empty());
 
+    // `ward eval --verify-sha256` must be rejected rather than silently ignored.
+    let eval_bad = run_ward(
+        &["eval", "--verify-sha256", &bad_hash, "print(1)"],
+        Some(&dir),
+    );
+    assert!(!eval_bad.status.success());
+    assert!(String::from_utf8_lossy(&eval_bad.stdout).is_empty());
+    assert!(String::from_utf8_lossy(&eval_bad.stderr).contains("--verify-sha256"));
+
+    // Verify entry file with a local import (exercises single-read load_with_imports_from_source).
+    write_script(&dir, "helper.ward", "fn greet() { return \"hi-import\" }\n");
+    let main_src = "import \"./helper.ward\"\nprint(greet())\n";
+    let main_path = write_script(&dir, "main_imp.ward", main_src);
+    let main_hash = ward::crypto::sha256_hex(main_src);
+    let imp_ok = run_ward(
+        &[
+            "run",
+            "--verify-sha256",
+            &main_hash,
+            main_path.to_str().unwrap(),
+        ],
+        Some(&dir),
+    );
+    assert!(
+        imp_ok.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&imp_ok.stderr)
+    );
+    assert_eq!(String::from_utf8_lossy(&imp_ok.stdout).trim(), "hi-import");
+
     let _ = fs::remove_dir_all(&dir);
 }
 
@@ -1112,7 +1142,7 @@ fn fs_read_chunk_and_write_bytes_roundtrip() {
     let s = write_script(
         &dir,
         "bin.ward",
-        "allow fs.write(\"./out.bin\")\nallow fs.read(\"./out.bin\")\nfs.write_bytes(\"./out.bin\", [0, 127, 255, 128, 42])\nprint(fs.read_chunk(\"./out.bin\", 1, 3))\n",
+        "allow fs.write(\"./out.bin\")\nallow fs.read(\"./out.bin\")\nfs.write_bytes(\"./out.bin\", [0, 127, 255, 128, 42])\nprint(fs.read_chunk(\"./out.bin\", 1, 3))\nprint(fs.read_chunk(\"./out.bin\", 999, 4))\nprint(fs.read_chunk(\"./out.bin\", 0, 0))\nfs.write_bytes(\"./out.bin\", [])\nprint(fs.read_chunk(\"./out.bin\", 0, 4))\n",
     );
 
     let dry = run_ward(&["run", "--dry-run", s.to_str().unwrap()], Some(&dir));
@@ -1134,7 +1164,7 @@ fn fs_read_chunk_and_write_bytes_roundtrip() {
     );
     assert_eq!(
         String::from_utf8_lossy(&real.stdout).trim(),
-        "[127, 255, 128]"
+        "[127, 255, 128]\n[]\n[]\n[]"
     );
 
     let bad_byte = write_script(
@@ -1149,11 +1179,66 @@ fn fs_read_chunk_and_write_bytes_roundtrip() {
     assert!(!rb.status.success());
     assert!(String::from_utf8_lossy(&rb.stderr).contains("out of range"));
 
+    let neg_byte = write_script(
+        &dir,
+        "neg_byte.ward",
+        "allow fs.write(\"./x.bin\")\nfs.write_bytes(\"./x.bin\", [-1])\n",
+    );
+    let nb = run_ward(
+        &["run", "--allow-all", neg_byte.to_str().unwrap()],
+        Some(&dir),
+    );
+    assert!(!nb.status.success());
+    assert!(String::from_utf8_lossy(&nb.stderr).contains("out of range"));
+
+    let neg_off = write_script(
+        &dir,
+        "neg_off.ward",
+        "allow fs.read(\"./out.bin\")\nfs.read_chunk(\"./out.bin\", -1, 4)\n",
+    );
+    let no = run_ward(
+        &["run", "--allow-all", neg_off.to_str().unwrap()],
+        Some(&dir),
+    );
+    assert!(!no.status.success());
+    assert!(String::from_utf8_lossy(&no.stderr).contains("offset must be >= 0"));
+
+    let neg_len = write_script(
+        &dir,
+        "neg_len.ward",
+        "allow fs.read(\"./out.bin\")\nfs.read_chunk(\"./out.bin\", 0, -2)\n",
+    );
+    let nl = run_ward(
+        &["run", "--allow-all", neg_len.to_str().unwrap()],
+        Some(&dir),
+    );
+    assert!(!nl.status.success());
+    assert!(String::from_utf8_lossy(&nl.stderr).contains("length must be >= 0"));
+
+    let too_big = write_script(
+        &dir,
+        "too_big.ward",
+        "allow fs.read(\"./out.bin\")\nfs.read_chunk(\"./out.bin\", 0, 2000000)\n",
+    );
+    let tb = run_ward(
+        &[
+            "run",
+            "--allow-all",
+            "--max-fs-read-mb",
+            "1",
+            too_big.to_str().unwrap(),
+        ],
+        Some(&dir),
+    );
+    assert!(!tb.status.success());
+    assert!(String::from_utf8_lossy(&tb.stderr).contains("exceeding limit"));
+
     let _ = fs::remove_dir_all(&dir);
 }
 
 #[test]
 fn programmable_shell_tab_completion() {
+    let dir = temp_dir("shell_complete");
     let mut sh = ward::shell::ShellState::new(false);
     let git_matches = sh.complete("git st");
     assert!(git_matches.contains(&"status".to_string()));
@@ -1162,9 +1247,36 @@ fn programmable_shell_tab_completion() {
     let cargo_matches = sh.complete("cargo cl");
     assert!(cargo_matches.contains(&"clippy".to_string()));
 
+    // Missing args and empty command name must fail.
+    assert!(sh.exec_line("complete --set mytool").unwrap());
+    assert!(!sh.last_ok);
+    assert!(sh.exec_line("complete --set \"\" foo").unwrap());
+    assert!(!sh.last_ok);
+
     assert!(sh
         .exec_line("complete --set mytool deploy rollback")
         .unwrap());
+    assert!(sh.last_ok);
     let custom = sh.complete("mytool de");
     assert_eq!(custom, vec!["deploy".to_string()]);
+
+    // `complete mytool` (without trailing space) should list registered completions.
+    let out_file = dir.join("comp.txt");
+    assert!(sh
+        .exec_line(&format!("complete mytool > \"{}\"", out_file.display()))
+        .unwrap());
+    assert!(sh.last_ok);
+    let out_s = fs::read_to_string(&out_file).unwrap();
+    assert!(out_s.contains("deploy"), "got: {out_s}");
+    assert!(out_s.contains("rollback"), "got: {out_s}");
+
+    let list_file = dir.join("list.txt");
+    assert!(sh
+        .exec_line(&format!("complete --list > \"{}\"", list_file.display()))
+        .unwrap());
+    assert!(sh.last_ok);
+    let list_s = fs::read_to_string(&list_file).unwrap();
+    assert!(list_s.contains("mytool: deploy rollback"), "got: {list_s}");
+
+    let _ = fs::remove_dir_all(&dir);
 }

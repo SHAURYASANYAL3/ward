@@ -854,7 +854,7 @@ impl ShellState {
             }
             "complete" => {
                 if rest.first().map(|s| s.as_str()) == Some("--set") {
-                    if rest.len() < 3 {
+                    if rest.len() < 3 || rest[1].trim().is_empty() {
                         return Ok((
                             1,
                             Vec::new(),
@@ -875,7 +875,13 @@ impl ShellState {
                     }
                     return Ok((0, out.into_bytes(), Vec::new()));
                 }
-                let pref = rest.join(" ");
+                let pref = if rest.len() == 1
+                    && self.completions.contains_key(&rest[0].to_ascii_lowercase())
+                {
+                    format!("{} ", rest[0])
+                } else {
+                    rest.join(" ")
+                };
                 let mut out = String::new();
                 for c in self.complete(&pref) {
                     out.push_str(&c);

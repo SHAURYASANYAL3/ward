@@ -683,7 +683,7 @@ struct RunFlags {
     script_args: Vec<String>,
 }
 
-fn verify_file_sha256(path: &str, expected: &str) -> Result<String, String> {
+fn verify_file_sha256(path: &str, expected: &str) -> Result<(String, Vec<u8>), String> {
     let exp = expected.trim().to_ascii_lowercase();
     if exp.len() != 64 || !exp.bytes().all(|b| b.is_ascii_hexdigit()) {
         return Err(format!(
@@ -704,7 +704,7 @@ fn verify_file_sha256(path: &str, expected: &str) -> Result<String, String> {
             path, exp, actual
         ));
     }
-    Ok(actual)
+    Ok((actual, bytes))
 }
 
 fn parse_run_flags(args: &[String]) -> Result<RunFlags, String> {
@@ -943,7 +943,7 @@ fn run_cli() -> Result<i32, String> {
                 print_usage();
                 return Err("verify expects <script.ward> <sha256>".into());
             }
-            let actual = verify_file_sha256(&args[1], &args[2])?;
+            let (actual, _) = verify_file_sha256(&args[1], &args[2])?;
             println!("ok ({actual})");
             Ok(0)
         }
@@ -967,6 +967,11 @@ fn run_cli() -> Result<i32, String> {
         }
         "eval" => {
             let flags = parse_run_flags(&args)?;
+            if flags.verify_sha256.is_some() {
+                return Err(
+                    "--verify-sha256 is only supported with 'ward run <script.ward>'".into(),
+                );
+            }
             let code_arg = flags.target.as_deref().ok_or_else(|| {
                 print_usage();
                 "missing code string for eval (use '-' to read from stdin)".to_string()
@@ -990,11 +995,17 @@ fn run_cli() -> Result<i32, String> {
                 print_usage();
                 "missing script file".to_string()
             })?;
-            if let Some(ref expected) = flags.verify_sha256 {
-                verify_file_sha256(path, expected)?;
-            }
             let t0 = Instant::now();
-            let program = load_and_check(path).map_err(|e| e.to_string())?;
+            let program = if let Some(ref expected) = flags.verify_sha256 {
+                let (_, bytes) = verify_file_sha256(path, expected)?;
+                let entry_src = String::from_utf8(bytes)
+                    .map_err(|e| format!("cannot decode '{}' as UTF-8: {}", path, e))?;
+                let expanded = modules::load_with_imports_from_source(Path::new(path), &entry_src)
+                    .map_err(|e| e.to_string())?;
+                parse_and_check_src(&expanded).map_err(|e| e.to_string())?
+            } else {
+                load_and_check(path).map_err(|e| e.to_string())?
+            };
             run_program(&program, &flags, t0)
         }
         other => {
