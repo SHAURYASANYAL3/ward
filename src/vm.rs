@@ -2129,13 +2129,9 @@ fn call_builtin(b: Builtin, args: Vec<Value>, effects: &Effects) -> Result<Value
             let text = expect_str(&args[1])?;
             let repl = expect_str(&args[2])?;
             let re = regex::Regex::compile(pat).map_err(|e| WardError::runtime("regex", e))?;
-            let out = re.replace_all(text, repl);
-            if out.len() > MAX_STRING_BYTES {
-                return Err(WardError::runtime(
-                    "limit",
-                    format!("string result exceeds limit ({} bytes)", MAX_STRING_BYTES),
-                ));
-            }
+            let out = re
+                .replace_all(text, repl, MAX_STRING_BYTES)
+                .map_err(|e| WardError::runtime("limit", e))?;
             Ok(Value::Str(out))
         }
         Builtin::ProcList => {

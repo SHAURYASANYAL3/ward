@@ -24,7 +24,7 @@ A capability-based automation scripting language and bytecode VM written in pure
 
 **WARD** is an early-stage, security-oriented automation scripting language implemented in Rust with zero external Cargo dependencies. It pairs a statically checked bytecode compiler and stack-based virtual machine with **deny-by-default capability declarations**, **typed process argument lists**, **built-in `--dry-run` preview**, and **bounded native concurrency** (`par.*`).
 
-**Development status:** `0.6.0` (active pre-`1.0` development; not yet tagged `v1.0.0`). Automated CI passes on `ubuntu-latest`, `macos-latest`, and `windows-latest`. WARD is **not** a production-certified sandbox and has not undergone an external third-party security audit.
+**Development status:** `0.7.0` (active pre-`1.0` development; not yet tagged `v1.0.0`). Automated CI covers `ubuntu-latest`, `macos-latest`, and `windows-latest`. WARD is **not** a production-certified sandbox and has not undergone an external third-party security audit.
 
 ## Why WARD Exists
 
@@ -58,7 +58,7 @@ ward version
 
 Expected output:
 ```text
-ward 0.6.0
+ward 0.7.0
 ```
 
 ### First Program
@@ -76,7 +76,7 @@ ward run --allow-fs-read ./src --allow-env WARD_MODE examples/status.ward
 
 ## Verified Examples
 
-All examples below use actual implemented `0.6.0` syntax verified by `tests/cli.rs`, `tests/real_world.rs`, and `examples/real_world/`.
+All examples below use actual implemented `0.7.0` syntax verified by `tests/cli.rs`, `tests/real_world.rs`, and `examples/real_world/`.
 
 ### 1. Hello World & Variables
 ```ward
@@ -239,7 +239,7 @@ See [CONCURRENCY.md](CONCURRENCY.md) for verified examples and cancellation sema
 > - **B. OS-level process isolation (Not implemented):** WARD does not yet wrap execution in Landlock/seccomp/namespaces (Linux), AppContainer/Job Objects (Windows), or sandbox profiles (macOS).
 > - **C. Child-process security (Host OS bound):** Once `allow exec("python")` is granted, that child binary runs with the OS user's permissions.
 
-### Controls Implemented in `0.6.0`
+### Controls Implemented in `0.7.0`
 - **Deny-by-default:** Scripts with declared capabilities fail closed unless `--dry-run`, `--allow-all`, or matching `--allow-*` flags are supplied.
 - **Filesystem:** Component-wise `Path::starts_with` after canonicalization (blocks `../` traversal and `./src` vs `./src2` prefix collisions). `fs.glob` uses `fs::symlink_metadata()` and skips symlinks.
 - **Networking (`http.get`):** Exact host allowlist plus resolved IP validation (`is_disallowed_ssrf_ip`) blocking loopback, private, link-local, unspecified, multicast, broadcast, and IPv6 ULA/link-local addresses unless that exact literal IP is explicitly allowed. Plain `http://` only; `https://` returns an explicit error.
@@ -374,7 +374,7 @@ ward/
 ---
 
 <details>
-<summary><h2>AI Agent Reference (Compact Spec — Ward 0.6.0)</h2></summary>
+<summary><h2>AI Agent Reference (Compact Spec — Ward 0.7.0)</h2></summary>
 
 - **Hard rules:** newline-delimited (no `;`); `"""..."""` multi-line raw strings supported; `i64` only (no floats); no implicit coercion (`+` is int+int or str+str); no string interpolation; all `allow ...` headers must precede all statements; `let` is immutable unless `let mut`; `par.*` takes string function name `"fn_name"` (no closures); `//` line comments only.
 - **Capabilities:** `allow fs.read("<p>")`, `allow fs.write("<p>")`, `allow env.read("<KEY>")`, `allow env.pass("<KEY>")`, `allow net.get("<host>")`, `allow net.serve("<port>")`, `allow proc.read("*")`, `allow proc.kill("*")`, `allow exec("<bin>")`.

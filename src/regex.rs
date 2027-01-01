@@ -473,29 +473,56 @@ impl Regex {
         out
     }
 
-    pub fn replace_all(&self, text: &str, replacement: &str) -> String {
+    pub fn replace_all(
+        &self,
+        text: &str,
+        replacement: &str,
+        max_bytes: usize,
+    ) -> Result<String, String> {
         let chars: Vec<char> = text.chars().collect();
         let mut out = String::new();
         let mut pos = 0;
         let mut count = 0;
-        while pos <= chars.len() && count < MAX_REPLACE_MATCHES {
+        while pos <= chars.len() {
             let Some((s, e)) = self.find_at(&chars, pos) else {
-                out.extend(&chars[pos..]);
+                for &ch in &chars[pos..] {
+                    if out.len() + ch.len_utf8() > max_bytes {
+                        return Err(format!("string result exceeds limit ({} bytes)", max_bytes));
+                    }
+                    out.push(ch);
+                }
                 break;
             };
-            out.extend(&chars[pos..s]);
+            if count >= MAX_REPLACE_MATCHES {
+                return Err(format!(
+                    "regex replace exceeded match limit ({})",
+                    MAX_REPLACE_MATCHES
+                ));
+            }
+            for &ch in &chars[pos..s] {
+                if out.len() + ch.len_utf8() > max_bytes {
+                    return Err(format!("string result exceeds limit ({} bytes)", max_bytes));
+                }
+                out.push(ch);
+            }
+            if out.len() + replacement.len() > max_bytes {
+                return Err(format!("string result exceeds limit ({} bytes)", max_bytes));
+            }
             out.push_str(replacement);
             count += 1;
             if e > s {
                 pos = e;
             } else if s < chars.len() {
+                if out.len() + chars[s].len_utf8() > max_bytes {
+                    return Err(format!("string result exceeds limit ({} bytes)", max_bytes));
+                }
                 out.push(chars[s]);
                 pos = s + 1;
             } else {
                 break;
             }
         }
-        out
+        Ok(out)
     }
 }
 
@@ -523,8 +550,45 @@ mod tests {
     #[test]
     fn escapes_and_replace() {
         let r = Regex::compile(r"\d+").unwrap();
-        assert_eq!(r.replace_all("v1.2.3", "#"), "v#.#.#");
+        assert_eq!(r.replace_all("v1.2.3", "#", 1024).unwrap(), "v#.#.#");
         assert_eq!(r.find("abc"), None);
+    }
+
+    #[test]
+    fn empty_branches_negated_classes_and_zero_width() {
+        let empty = Regex::compile("").unwrap();
+        assert_eq!(empty.find_all("ab"), vec!["", "", ""]);
+        assert_eq!(empty.replace_all("ab", "-", 1024).unwrap(), "-a-b-");
+        assert_eq!(empty.replace_all("", "-", 1024).unwrap(), "-");
+
+        let opt_branch = Regex::compile("(a|)b").unwrap();
+        assert!(opt_branch.is_match("ab"));
+        assert!(opt_branch.is_match("b"));
+        assert!(!opt_branch.is_match("c"));
+
+        let trail_alt = Regex::compile("a|").unwrap();
+        assert_eq!(trail_alt.find_all("aba"), vec!["a", "", "a", ""]);
+
+        let neg = Regex::compile("[^0-9]+").unwrap();
+        assert_eq!(neg.find_all("a1bc23d"), vec!["a", "bc", "d"]);
+
+        let star = Regex::compile("a*").unwrap();
+        assert_eq!(star.replace_all("abc", "X", 1024).unwrap(), "XXbXcX");
+
+        let bracket = Regex::compile("[]a]+").unwrap();
+        assert_eq!(bracket.find("x]a]y"), Some("]a]".to_string()));
+
+        let dash = Regex::compile("[-a]+").unwrap();
+        assert_eq!(dash.find("x-a-y"), Some("-a-".to_string()));
+    }
+
+    #[test]
+    fn replace_all_enforces_byte_and_match_limits() {
+        let r = Regex::compile("a").unwrap();
+        assert!(r.replace_all("aaa", "xxxx", 8).is_err());
+
+        let too_many = "a".repeat(MAX_REPLACE_MATCHES + 1);
+        assert!(r.replace_all(&too_many, "b", too_many.len() + 16).is_err());
     }
 
     #[test]

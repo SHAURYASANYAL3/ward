@@ -238,6 +238,7 @@ fn char_display_width(c: char) -> usize {
                 | 0x20D0..=0x20FF // Combining Diacritical Marks for Symbols
                 | 0xFE00..=0xFE0F // Variation Selectors
                 | 0xFE20..=0xFE2F // Combining Half Marks
+                | 0x1F3FB..=0x1F3FF // Emoji Fitzpatrick skin-tone modifiers
                 | 0xE0100..=0xE01EF // Variation Selectors Supplement
         )
     {
@@ -268,7 +269,23 @@ fn char_display_width(c: char) -> usize {
 }
 
 fn slice_display_width(chars: &[char]) -> usize {
-    chars.iter().copied().map(char_display_width).sum()
+    let mut width = 0;
+    let mut after_zwj = false;
+    for &c in chars {
+        if c == '\u{200D}' {
+            after_zwj = true;
+            continue;
+        }
+        let w = char_display_width(c);
+        if after_zwj {
+            if w > 0 {
+                after_zwj = false;
+            }
+            continue;
+        }
+        width += w;
+    }
+    width
 }
 
 fn redraw_line(prompt: &str, buf: &[char], cursor: usize) {
@@ -974,5 +991,11 @@ mod tests {
         // h(1) i(1) 中(2) 文(2) 😀(2) e(1) ́(0) = 9
         assert_eq!(slice_display_width(&s), 9);
         assert_eq!(slice_display_width(&s[2..]), 7);
+
+        let family: Vec<char> = "👨\u{200D}👩\u{200D}👧".chars().collect();
+        assert_eq!(slice_display_width(&family), 2);
+        let coder: Vec<char> = "hi👩\u{1F3FD}\u{200D}💻!".chars().collect();
+        // h(1) i(1) 👩🏽‍💻(2) !(1) = 5
+        assert_eq!(slice_display_width(&coder), 5);
     }
 }
