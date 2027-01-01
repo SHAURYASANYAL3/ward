@@ -1356,30 +1356,52 @@ fn tokenize_shell(input: &str, state: &ShellState) -> Result<Vec<RawToken>, Stri
                     i += 1;
                 }
                 '"' => {
-                    quoted = true;
-                    i += 1;
-                    while i < chars.len() && chars[i] != '"' {
-                        if chars[i] == '\\' && i + 1 < chars.len() {
-                            let next = chars[i + 1];
-                            if matches!(next, '"' | '\\' | '$') {
-                                buf.push(next);
+                    // Preserve literal quotes inside unquoted JSON payloads like `[{"n":"b"}]`.
+                    let is_json_word = buf.starts_with('{') || buf.starts_with('[');
+                    if is_json_word {
+                        buf.push('"');
+                        i += 1;
+                        while i < chars.len() && chars[i] != '"' {
+                            if chars[i] == '\\' && i + 1 < chars.len() {
+                                buf.push(chars[i]);
+                                buf.push(chars[i + 1]);
                                 i += 2;
                                 continue;
                             }
+                            buf.push(chars[i]);
+                            i += 1;
                         }
-                        if chars[i] == '$' {
-                            let (val, next_i) = expand_var(&chars, i, state);
-                            buf.push_str(&val);
-                            i = next_i;
-                            continue;
+                        if i >= chars.len() {
+                            return Err("unclosed double quote".into());
                         }
-                        buf.push(chars[i]);
+                        buf.push('"');
+                        i += 1;
+                    } else {
+                        quoted = true;
+                        i += 1;
+                        while i < chars.len() && chars[i] != '"' {
+                            if chars[i] == '\\' && i + 1 < chars.len() {
+                                let next = chars[i + 1];
+                                if matches!(next, '"' | '\\' | '$') {
+                                    buf.push(next);
+                                    i += 2;
+                                    continue;
+                                }
+                            }
+                            if chars[i] == '$' {
+                                let (val, next_i) = expand_var(&chars, i, state);
+                                buf.push_str(&val);
+                                i = next_i;
+                                continue;
+                            }
+                            buf.push(chars[i]);
+                            i += 1;
+                        }
+                        if i >= chars.len() {
+                            return Err("unclosed double quote".into());
+                        }
                         i += 1;
                     }
-                    if i >= chars.len() {
-                        return Err("unclosed double quote".into());
-                    }
-                    i += 1;
                 }
                 '$' => {
                     let (val, next_i) = expand_var(&chars, i, state);

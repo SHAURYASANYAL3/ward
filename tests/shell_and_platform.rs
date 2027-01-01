@@ -397,3 +397,51 @@ fn module_import_before_allow_and_late_allow_rejected() {
     assert!(!bad.status.success());
     let _ = fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn echo_json_quotes_preserved_into_convertfrom_json() {
+    let dir = temp_dir("echo_json");
+    let script = concat!(
+        "echo [{\"n\":\"b\",\"v\":2},{\"n\":\"a\",\"v\":1}] | ConvertFrom-Json | Sort-Object v | Format-Table\n",
+        "echo '[{\"n\":\"z\",\"v\":9},{\"n\":\"x\",\"v\":3}]' | ConvertFrom-Json | Sort-Object v | Format-Table\n",
+        "exit\n"
+    );
+    let res = run_repl(script, &dir);
+    let stdout = String::from_utf8_lossy(&res.stdout);
+    let stderr = String::from_utf8_lossy(&res.stderr);
+    assert!(res.status.success(), "stderr: {stderr}");
+    assert!(
+        !stderr.contains("[json]") && !stdout.contains("[json]"),
+        "JSON parse failed: stdout={stdout} stderr={stderr}"
+    );
+    let pos_a = stdout.find('a').expect("missing 'a' row in output");
+    let pos_b = stdout.find('b').expect("missing 'b' row in output");
+    assert!(pos_a < pos_b, "expected 'a' sorted before 'b':\n{stdout}");
+    let pos_x = stdout.find('x').expect("missing 'x' row in output");
+    let pos_z = stdout.find('z').expect("missing 'z' row in output");
+    assert!(pos_x < pos_z, "expected 'x' sorted before 'z':\n{stdout}");
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn help_and_version_write_to_stdout_070() {
+    let dir = temp_dir("help_stdout");
+    let h = run_ward(&["--help"], &dir);
+    assert!(h.status.success());
+    assert!(
+        String::from_utf8_lossy(&h.stdout).contains("ward 0.7.0"),
+        "stdout: {}",
+        String::from_utf8_lossy(&h.stdout)
+    );
+    assert!(
+        String::from_utf8_lossy(&h.stderr).is_empty(),
+        "expected empty stderr on --help, got: {}",
+        String::from_utf8_lossy(&h.stderr)
+    );
+
+    let v = run_ward(&["version"], &dir);
+    assert!(v.status.success());
+    assert_eq!(String::from_utf8_lossy(&v.stdout).trim(), "ward 0.7.0");
+    assert!(String::from_utf8_lossy(&v.stderr).is_empty());
+    let _ = fs::remove_dir_all(&dir);
+}

@@ -27,26 +27,33 @@ fn load_and_check(path: &str) -> Result<Program, WardError> {
     parse_and_check_src(&src)
 }
 
+fn format_usage() -> String {
+    format!(
+        "ward {}\n\
+usage:\n\
+  ward                          (start interactive REPL)\n\
+  ward repl                     (start interactive REPL)\n\
+  ward version | help\n\
+  ward caps <script.ward>\n\
+  ward check <script.ward>\n\
+  ward fmt [--check] <script.ward>\n\
+  ward lint [--deny-warnings] <script.ward>\n\
+  ward sandbox\n\
+  ward shell-profile\n\
+  ward eval [flags] <code|-> [-- <args>...]\n\
+  ward run [--dry-run] [--allow-all] [--time] [--exec-timeout-ms <ms>]\n\
+           [--max-fs-read-mb <n>] [--max-exec-output-mb <n>]\n\
+           [--allow-fs-read <path>] [--allow-fs-write <path>]\n\
+           [--allow-env <key>] [--allow-env-pass <key>]\n\
+           [--allow-net <host>] [--allow-net-serve <port>] [--allow-exec <bin>]\n\
+           [--allow-proc-read] [--allow-proc-kill]\n\
+           <script.ward> [-- <args>...]\n",
+        env!("CARGO_PKG_VERSION")
+    )
+}
+
 fn print_usage() {
-    eprintln!("ward {}", env!("CARGO_PKG_VERSION"));
-    eprintln!("usage:");
-    eprintln!("  ward                          (start interactive REPL)");
-    eprintln!("  ward repl                     (start interactive REPL)");
-    eprintln!("  ward version | help");
-    eprintln!("  ward caps <script.ward>");
-    eprintln!("  ward check <script.ward>");
-    eprintln!("  ward fmt [--check] <script.ward>");
-    eprintln!("  ward lint [--deny-warnings] <script.ward>");
-    eprintln!("  ward sandbox");
-    eprintln!("  ward shell-profile");
-    eprintln!("  ward eval [flags] <code|-> [-- <args>...]");
-    eprintln!("  ward run [--dry-run] [--allow-all] [--time] [--exec-timeout-ms <ms>]");
-    eprintln!("           [--max-fs-read-mb <n>] [--max-exec-output-mb <n>]");
-    eprintln!("           [--allow-fs-read <path>] [--allow-fs-write <path>]");
-    eprintln!("           [--allow-env <key>] [--allow-env-pass <key>]");
-    eprintln!("           [--allow-net <host>] [--allow-net-serve <port>] [--allow-exec <bin>]");
-    eprintln!("           [--allow-proc-read] [--allow-proc-kill]");
-    eprintln!("           <script.ward> [-- <args>...]");
+    eprint!("{}", format_usage());
 }
 
 #[derive(Default)]
@@ -435,7 +442,7 @@ fn run_cli() -> Result<i32, String> {
             Ok(0)
         }
         "help" | "--help" | "-h" => {
-            print_usage();
+            print!("{}", format_usage());
             Ok(0)
         }
         "caps" => {
