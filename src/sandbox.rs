@@ -15,7 +15,7 @@ pub fn detect() -> SandboxReport {
     let (backend, enforced) = if cfg!(target_os = "linux") {
         if crate::unix_sandbox::bwrap_available() {
             (
-                "bubblewrap (bwrap) available (opt-in via unix_sandbox::wrap_command)",
+                "bubblewrap (bwrap) available (opt-in via --unix-sandbox)",
                 false,
             )
         } else if crate::unix_sandbox::linux_landlock_present() {

@@ -1,6 +1,6 @@
 use ward::{
     ast, cache, checker, codegen_c, crypto, effects, fmt, lexer, lint, lsp, modules, parser,
-    sandbox, shell, vm, win_sandbox,
+    registry, sandbox, shell, testing, typecheck, vm, win_sandbox,
 };
 
 use std::collections::HashSet;
@@ -37,17 +37,21 @@ usage:\n\
   ward version | help\n\
   ward caps <script.ward>\n\
   ward check <script.ward>\n\
+  ward typecheck <script.ward>\n\
   ward fmt [--check] <script.ward>\n\
   ward lint [--deny-warnings] <script.ward>\n\
+  ward test [--filter <substr>] [--max-steps <n>] [--jobs <n>] [--prop-cases <n>] [--seed <n>] [<path>...]\n\
   ward verify <script.ward> <sha256>\n\
+  ward pkg init [<name>] | add <name>[@<req>] [--registry <dir>] | install [--registry <dir>] [dir] |\n\
+           verify [dir] | list [dir]\n\
   ward build [--emit-c] [-o <output>] <script.ward>\n\
   ward sandbox\n\
   ward lsp\n\
   ward shell-profile\n\
   ward eval [flags] <code|-> [-- <args>...]\n\
-  ward run [--dry-run] [--allow-all] [--appcontainer] [--time] [--exec-timeout-ms <ms>]\n\
+  ward run [--dry-run] [--allow-all] [--appcontainer] [--unix-sandbox] [--time] [--exec-timeout-ms <ms>]\n\
            [--verify-sha256 <hex>]\n\
-           [--max-fs-read-mb <n>] [--max-exec-output-mb <n>]\n\
+           [--max-fs-read-mb <n>] [--max-exec-output-mb <n>] [--max-steps <n>]\n\
            [--allow-fs-read <path>] [--allow-fs-write <path>]\n\
            [--allow-env <key>] [--allow-env-pass <key>]\n\
            [--allow-net <host>] [--allow-net-serve <port>] [--allow-exec <bin>]\n\
@@ -149,7 +153,8 @@ fn run_compiled(
     )
     .map_err(|e| e.to_string())?;
     eff.set_appcontainer(flags.appcontainer);
-    let result = vm::eval_compiled(compiled, &eff, &flags.script_args);
+    eff.set_unix_sandbox(flags.unix_sandbox);
+    let result = vm::eval_compiled_with_steps(compiled, &eff, &flags.script_args, flags.max_steps);
     if flags.show_time {
         eprintln!("[ward-time] {:.3} ms", t0.elapsed().as_secs_f64() * 1000.0);
     }
@@ -571,7 +576,9 @@ fn run_repl() -> Result<i32, String> {
         exec_timeout_ms: DEFAULT_EXEC_TIMEOUT_MS,
         max_fs_read_bytes: effects::DEFAULT_MAX_FILE_READ_BYTES,
         max_exec_output_bytes: effects::DEFAULT_MAX_EXEC_OUTPUT_BYTES,
+        max_steps: vm::DEFAULT_MAX_STEPS,
         appcontainer: false,
+        unix_sandbox: false,
         verify_sha256: None,
         grants: Grants::default(),
         target: None,
@@ -688,7 +695,9 @@ struct RunFlags {
     exec_timeout_ms: u64,
     max_fs_read_bytes: u64,
     max_exec_output_bytes: u64,
+    max_steps: u64,
     appcontainer: bool,
+    unix_sandbox: bool,
     verify_sha256: Option<String>,
     grants: Grants,
     target: Option<String>,
@@ -725,7 +734,9 @@ fn parse_run_flags(args: &[String]) -> Result<RunFlags, String> {
     let mut exec_timeout_ms = DEFAULT_EXEC_TIMEOUT_MS;
     let mut max_fs_read_bytes = effects::DEFAULT_MAX_FILE_READ_BYTES;
     let mut max_exec_output_bytes = effects::DEFAULT_MAX_EXEC_OUTPUT_BYTES;
+    let mut max_steps = vm::DEFAULT_MAX_STEPS;
     let mut appcontainer = false;
+    let mut unix_sandbox = false;
     let mut verify_sha256: Option<String> = None;
     let mut grants = Grants::default();
     let mut target: Option<String> = None;
@@ -741,6 +752,7 @@ fn parse_run_flags(args: &[String]) -> Result<RunFlags, String> {
             "--dry-run" => dry_run = true,
             "--allow-all" => grants.allow_all = true,
             "--appcontainer" => appcontainer = true,
+            "--unix-sandbox" => unix_sandbox = true,
             "--verify-sha256" => {
                 verify_sha256 = Some(take_value(args, &mut i, "--verify-sha256")?);
             }
@@ -760,6 +772,19 @@ fn parse_run_flags(args: &[String]) -> Result<RunFlags, String> {
                     return Err("--max-fs-read-mb must be >= 1".into());
                 }
                 max_fs_read_bytes = mb.saturating_mul(1024 * 1024);
+            }
+            "--max-steps" => {
+                let v = take_value(args, &mut i, "--max-steps")?;
+                let n = v
+                    .parse::<u64>()
+                    .map_err(|_| format!("invalid --max-steps '{}'", v))?;
+                if n == 0 || n > vm::HARD_MAX_STEPS {
+                    return Err(format!(
+                        "--max-steps must be between 1 and {}",
+                        vm::HARD_MAX_STEPS
+                    ));
+                }
+                max_steps = n;
             }
             "--max-exec-output-mb" => {
                 let v = take_value(args, &mut i, "--max-exec-output-mb")?;
@@ -831,7 +856,9 @@ fn parse_run_flags(args: &[String]) -> Result<RunFlags, String> {
         exec_timeout_ms,
         max_fs_read_bytes,
         max_exec_output_bytes,
+        max_steps,
         appcontainer,
+        unix_sandbox,
         verify_sha256,
         grants,
         target,
@@ -914,6 +941,29 @@ fn run_cli() -> Result<i32, String> {
                 Ok(0)
             }
         }
+        "typecheck" => {
+            if args.len() != 2 {
+                print_usage();
+                return Err("typecheck expects 1 file argument".into());
+            }
+            let src = modules::load_with_imports(Path::new(&args[1])).map_err(|e| e.to_string())?;
+            let tokens = lexer::tokenize(&src).map_err(|e| e.to_string())?;
+            let program = parser::parse(tokens).map_err(|e| e.to_string())?;
+            let mut diags = Vec::new();
+            if let Err(e) = checker::check(&program) {
+                diags.push(e);
+            }
+            diags.extend(typecheck::check_program(&program));
+            if diags.is_empty() {
+                println!("ok");
+                Ok(0)
+            } else {
+                for d in &diags {
+                    eprintln!("{}", d);
+                }
+                Ok(1)
+            }
+        }
         "lint" => {
             let mut deny_warnings = false;
             let mut path: Option<&str> = None;
@@ -948,6 +998,210 @@ fn run_cli() -> Result<i32, String> {
                 Err("lint failed with warnings".into())
             } else {
                 Ok(0)
+            }
+        }
+        "test" => {
+            let mut opts = testing::TestOptions::default();
+            let mut paths: Vec<PathBuf> = Vec::new();
+            let mut i = 1;
+            while i < args.len() {
+                match args[i].as_str() {
+                    "--filter" => {
+                        let v = take_value(&args, &mut i, "--filter")?;
+                        opts.filter = Some(v);
+                    }
+                    "--max-steps" => {
+                        let v = take_value(&args, &mut i, "--max-steps")?;
+                        let n = v
+                            .parse::<u64>()
+                            .map_err(|_| format!("invalid --max-steps '{}'", v))?;
+                        if n == 0 || n > vm::HARD_MAX_STEPS {
+                            return Err(format!(
+                                "--max-steps must be between 1 and {}",
+                                vm::HARD_MAX_STEPS
+                            ));
+                        }
+                        opts.max_steps = n;
+                    }
+                    "--jobs" => {
+                        let v = take_value(&args, &mut i, "--jobs")?;
+                        let n = v
+                            .parse::<usize>()
+                            .map_err(|_| format!("invalid --jobs '{}'", v))?;
+                        if n == 0 || n > 256 {
+                            return Err("--jobs must be between 1 and 256".into());
+                        }
+                        opts.jobs = n;
+                    }
+                    "--prop-cases" => {
+                        let v = take_value(&args, &mut i, "--prop-cases")?;
+                        opts.prop_cases = v
+                            .parse::<usize>()
+                            .map_err(|_| format!("invalid --prop-cases '{}'", v))?
+                            .max(1);
+                    }
+                    "--seed" => {
+                        let v = take_value(&args, &mut i, "--seed")?;
+                        opts.seed = v
+                            .parse::<u64>()
+                            .map_err(|_| format!("invalid --seed '{}'", v))?;
+                    }
+                    other if other.starts_with('-') => {
+                        return Err(format!("unknown flag '{}' for test", other));
+                    }
+                    other => paths.push(PathBuf::from(other)),
+                }
+                i += 1;
+            }
+            if paths.is_empty() {
+                paths = testing::default_test_paths();
+            }
+            let summary = testing::run_paths(&paths, &opts).map_err(|e| e.to_string())?;
+            println!("running {} test(s)", summary.passed + summary.failed);
+            for r in &summary.results {
+                match &r.status {
+                    testing::TestStatus::Passed => {
+                        println!(
+                            "test {}::{} ... ok ({:.2}ms)",
+                            r.file.display(),
+                            r.name,
+                            r.elapsed_ms
+                        );
+                    }
+                    testing::TestStatus::Failed(msg) => {
+                        println!(
+                            "test {}::{} ... FAILED ({:.2}ms)\n    {}",
+                            r.file.display(),
+                            r.name,
+                            r.elapsed_ms,
+                            msg.replace('\n', "\n    ")
+                        );
+                    }
+                }
+            }
+            if summary.failed > 0 {
+                println!(
+                    "test result: FAILED. {} passed; {} failed; {} skipped",
+                    summary.passed, summary.failed, summary.skipped
+                );
+                Ok(1)
+            } else {
+                println!(
+                    "test result: ok. {} passed; {} failed; {} skipped",
+                    summary.passed, summary.failed, summary.skipped
+                );
+                Ok(0)
+            }
+        }
+        "pkg" => {
+            let sub = args.get(1).map(|s| s.as_str()).unwrap_or("");
+            match sub {
+                "init" => {
+                    let mut dir = PathBuf::from(".");
+                    let mut name: Option<String> = None;
+                    let mut i = 2;
+                    while i < args.len() {
+                        match args[i].as_str() {
+                            "--dir" => {
+                                let v = take_value(&args, &mut i, "--dir")?;
+                                dir = PathBuf::from(v);
+                            }
+                            other if other.starts_with('-') => {
+                                return Err(format!("unknown flag '{}' for pkg init", other));
+                            }
+                            other => {
+                                if name.is_some() {
+                                    return Err("pkg init accepts at most one package name".into());
+                                }
+                                name = Some(other.to_string());
+                            }
+                        }
+                        i += 1;
+                    }
+                    let msg =
+                        registry::cmd_init(&dir, name.as_deref()).map_err(|e| e.to_string())?;
+                    println!("{}", msg);
+                    Ok(0)
+                }
+                "add" => {
+                    let mut project_dir = PathBuf::from(".");
+                    let mut reg: Option<PathBuf> = None;
+                    let mut spec: Option<String> = None;
+                    let mut install = true;
+                    let mut i = 2;
+                    while i < args.len() {
+                        match args[i].as_str() {
+                            "--registry" => {
+                                let v = take_value(&args, &mut i, "--registry")?;
+                                reg = Some(PathBuf::from(v));
+                            }
+                            "--no-install" => install = false,
+                            "--dir" => {
+                                let v = take_value(&args, &mut i, "--dir")?;
+                                project_dir = PathBuf::from(v);
+                            }
+                            other if other.starts_with('-') => {
+                                return Err(format!("unknown flag '{}' for pkg add", other));
+                            }
+                            other => {
+                                if spec.is_some() {
+                                    return Err("pkg add expects one package spec".into());
+                                }
+                                spec = Some(other.to_string());
+                            }
+                        }
+                        i += 1;
+                    }
+                    let spec = spec.ok_or("pkg add expects <name>[@<version>]")?;
+                    let msg = registry::cmd_add(&project_dir, &spec, reg.as_deref(), install)
+                        .map_err(|e| e.to_string())?;
+                    println!("{}", msg);
+                    Ok(0)
+                }
+                "install" => {
+                    let mut project_dir = PathBuf::from(".");
+                    let mut reg: Option<PathBuf> = None;
+                    let mut i = 2;
+                    while i < args.len() {
+                        match args[i].as_str() {
+                            "--registry" => {
+                                let v = take_value(&args, &mut i, "--registry")?;
+                                reg = Some(PathBuf::from(v));
+                            }
+                            other if other.starts_with('-') => {
+                                return Err(format!("unknown flag '{}' for pkg install", other));
+                            }
+                            other => project_dir = PathBuf::from(other),
+                        }
+                        i += 1;
+                    }
+                    let msg = registry::cmd_install(&project_dir, reg.as_deref())
+                        .map_err(|e| e.to_string())?;
+                    println!("{}", msg);
+                    Ok(0)
+                }
+                "verify" => {
+                    let project_dir = args
+                        .get(2)
+                        .map(PathBuf::from)
+                        .unwrap_or_else(|| PathBuf::from("."));
+                    let msg = registry::cmd_verify(&project_dir).map_err(|e| e.to_string())?;
+                    println!("{}", msg);
+                    Ok(0)
+                }
+                "list" => {
+                    let project_dir = args
+                        .get(2)
+                        .map(PathBuf::from)
+                        .unwrap_or_else(|| PathBuf::from("."));
+                    let msg = registry::cmd_list(&project_dir).map_err(|e| e.to_string())?;
+                    println!("{}", msg);
+                    Ok(0)
+                }
+                other => Err(format!(
+                    "unknown pkg subcommand '{}' (expected init|add|install|verify|list)",
+                    other
+                )),
             }
         }
         "verify" => {

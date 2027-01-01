@@ -137,9 +137,22 @@ fn codegen_c_emits_clean_c_and_rejects_caps() {
     assert!(c.contains("wf_fib"));
     assert!(c.contains("PRId64"));
 
-    let with_cap = "allow fs.read(\"a.txt\")\nprint(\"hi\")\n";
+    let with_cap = "allow env.read(\"HOME\")\nprint(\"hi\")\n";
     let prog_cap = parser::parse(lexer::tokenize(with_cap).unwrap()).unwrap();
     assert!(codegen_c::emit_c(&prog_cap).is_err());
+
+    // fs.read/fs.write with literal paths covered by declared caps is supported by AOT.
+    let fs_script = "allow fs.read(\"a.txt\")\nallow fs.write(\"b.txt\")\nlet d = fs.read(\"a.txt\")\nfs.write(\"b.txt\", d + \"!\")\nprint(crypto.sha256(d))\n";
+    let prog_fs = parser::parse(lexer::tokenize(fs_script).unwrap()).unwrap();
+    checker::check(&prog_fs).unwrap();
+    let c_fs = codegen_c::emit_c(&prog_fs).unwrap();
+    assert!(c_fs.contains("w_fs_read(\"a.txt\")"));
+    assert!(c_fs.contains("w_concat(wv_d"));
+
+    // A path outside the declared capability must be rejected at build time.
+    let bad_fs = "allow fs.read(\"a.txt\")\nlet d = fs.read(\"secret.txt\")\n";
+    let prog_bad = parser::parse(lexer::tokenize(bad_fs).unwrap()).unwrap();
+    assert!(codegen_c::emit_c(&prog_bad).is_err());
 
     let chained =
         "fn a() { return b() }\nfn b() { return c() }\nfn c() { return 42 }\nprint(a())\n";

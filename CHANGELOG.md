@@ -1,6 +1,18 @@
 # Changelog
 
-## 0.7.0 — 2027-01-01
+## Unreleased — roadmap tooling, AOT, and benchmarks
+- Added `--max-steps <n>` VM step-budget override (default remains 5,000,000; hard cap 5,000,000,000) threaded through VM, REPL, `par.*`, and AOT-independent execution paths.
+- Added `ward typecheck <script.ward>` (`src/typecheck.rs`): gradual type checker with struct/field/list/map/function inference, constant bounds checks for list/string indexing of literals and immutable bindings, constant division-by-zero and `i64::MIN / -1` overflow checks, and type-aware builtin/method checks.
+- Added `ward test` (`src/testing.rs`): discovers `fn test_*` unit tests and `fn prop_*` generated property tests, runs in isolated fresh globals with automatic effect mocking (`Effects::mock_all`, no real I/O), supports `--filter`, `--jobs`, `--prop-cases`, `--seed`, `--max-steps`, and exits non-zero on failures. Added `assert`, `assert_eq`, `assert_ne` builtins.
+- Extended `ward lsp` (`src/lsp.rs`): publishes all syntax/capability/type/compile diagnostics, adds `textDocument/definition`, `references`, `rename`, struct-field and type-aware method completion, and inferred-type hover.
+- Added `ward pkg` versioned local package registry + lockfile support (`src/registry.rs`): `init`, `add`, `install`, `verify`, `list`; semver requirements (`^`, `~`, exact, `*`), transitive resolution, cycle/conflict detection, deterministic SHA-256 content checksums, vendoring under `.ward/packages/`, and `import "<pkg>"` resolution via `ward.lock` (`src/modules.rs`).
+- Extended `ward build` AOT C backend (`src/codegen_c.rs`): `fs.read`/`fs.write`/`fs.append`/`fs.exists` with capability-checked literal paths, runtime string concatenation, and `crypto.sha256` (still rejects unsupported capabilities, `assert*`, lists/maps/structs/closures/JSON/regex/`par.*`).
+- Added `--unix-sandbox` opt-in for macOS Seatbelt / Linux bubblewrap child wrapping (`src/effects.rs`, `src/unix_sandbox.rs`).
+- Added `uslbs/heavy_bench.py` heavy benchmark suite (CPU-02 fib(38), RTM-02 10M loop, FS-02 8 MiB I/O + SHA-256, JSN-02 100k-record JSON, CON-02 8×25ms parallel fan-out) with 30-rep raw sample output in `uslbs/results_heavy/`. Blood comparison remains unavailable locally (toolchain not installed).
+- Added `tests/tooling_roadmap.rs` integration coverage for `--max-steps`, `typecheck`, `ward test`, LSP navigation/rename/completion, and package registry/lockfile verification.
+- Known gaps unchanged: TLS/HTTPS, SQL/SQLite, full AOT coverage, Wasm target, external security audit, and production-user validation are not included.
+
+## 0.7.0 - 2027-01-01
 - Adopted `MIT` license (`LICENSE`, `Cargo.toml`).
 - Added floating-point literals and exact int/float comparisons (`src/json.rs`, RFC 8259 leading-zero rejection).
 - Added native zero-dependency regex builtins: `regex.match`, `regex.find`, `regex.find_all`, `regex.replace` (with `MAX_STRING_BYTES` replace limit).

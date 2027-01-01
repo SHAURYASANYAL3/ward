@@ -166,11 +166,16 @@ ward repl                     # start interactive REPL
 ward version | help           # print version or usage
 ward caps <script.ward>       # print declared capabilities
 ward check <script.ward>      # lex, parse, and statically verify
+ward typecheck <script.ward>  # gradual type checker + constant bounds/div-by-zero
+ward test [paths...]          # built-in test & property runner (auto-mocks effects)
+ward lsp                      # JSON-RPC LSP over stdio (diagnostics, hover, completion, definition, references, rename)
+ward build [-o <bin>] <script.ward>   # AOT compile to a native binary via C backend
+ward pkg init|add|install|verify|list  # versioned local registry + SHA-256 lockfile
 ward eval [flags] <code> [-- <args>...]
 ward run  [flags] <script.ward> [-- <args>...]
 ```
 
-Flags for `run` / `eval`: `--dry-run`, `--allow-all`, `--time`, `--exec-timeout-ms <ms>`, `--allow-fs-read <path>`, `--allow-fs-write <path>`, `--allow-env <key>`, `--allow-env-pass <key>`, `--allow-net <host>`, `--allow-exec <bin>`.
+Flags for `run` / `eval`: `--dry-run`, `--allow-all`, `--time`, `--exec-timeout-ms <ms>`, `--max-steps <n>` (default 5,000,000; hard cap 5,000,000,000), `--appcontainer`, `--unix-sandbox`, `--allow-fs-read <path>`, `--allow-fs-write <path>`, `--allow-env <key>`, `--allow-env-pass <key>`, `--allow-net <host>`, `--allow-exec <bin>`.
 
 ---
 

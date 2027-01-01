@@ -3,6 +3,12 @@ use std::collections::HashMap;
 use crate::ast::{Cap, Expr, Program, Span, Stmt, WardError};
 
 pub fn check(program: &Program) -> Result<(), WardError> {
+    check_with_mode(program, false)
+}
+
+/// Checks a program. When `test_mode` is true, capabilities and `uses [...]`
+/// effect lists are not enforced so `ward test` can mock all effects automatically.
+pub fn check_with_mode(program: &Program, test_mode: bool) -> Result<(), WardError> {
     let mut has_fs_read = false;
     let mut has_fs_write = false;
     let mut has_env_read = false;
@@ -11,6 +17,17 @@ pub fn check(program: &Program) -> Result<(), WardError> {
     let mut has_proc_read = false;
     let mut has_proc_kill = false;
     let mut allowed_exec: Vec<&str> = Vec::new();
+
+    if test_mode {
+        has_fs_read = true;
+        has_fs_write = true;
+        has_env_read = true;
+        has_net_get = true;
+        has_net_serve = true;
+        has_proc_read = true;
+        has_proc_kill = true;
+        allowed_exec.push("*");
+    }
 
     for decl in &program.caps {
         match &decl.cap {
@@ -72,6 +89,7 @@ pub fn check(program: &Program) -> Result<(), WardError> {
         fn_effects,
         closure_vars,
         active_effects: None,
+        mock_effects: test_mode,
         in_fn: false,
         in_loop: false,
     };
@@ -95,6 +113,7 @@ struct CheckCtx<'a> {
     fn_effects: HashMap<&'a str, Vec<&'a str>>,
     closure_vars: HashMap<String, usize>,
     active_effects: Option<Vec<&'a str>>,
+    mock_effects: bool,
     in_fn: bool,
     in_loop: bool,
 }
@@ -123,12 +142,16 @@ impl<'a> CheckCtx<'a> {
             fn_effects: self.fn_effects.clone(),
             closure_vars: self.closure_vars.clone(),
             active_effects,
+            mock_effects: self.mock_effects,
             in_fn,
             in_loop,
         }
     }
 
     fn require_effect(&self, effect: &str, callee: &str, span: Span) -> Result<(), WardError> {
+        if self.mock_effects {
+            return Ok(());
+        }
         if let Some(ref allowed) = self.active_effects {
             if !allowed.contains(&effect) {
                 return Err(WardError::new(
@@ -526,6 +549,30 @@ impl<'a> CheckCtx<'a> {
                         }
                         Ok(())
                     }
+                    "assert" => {
+                        if args.is_empty() || args.len() > 2 {
+                            return Err(WardError::new(
+                                *span,
+                                "check",
+                                format!("'assert' expects 1 or 2 argument(s), got {}", args.len()),
+                            ));
+                        }
+                        Ok(())
+                    }
+                    "assert_eq" | "assert_ne" => {
+                        if args.len() < 2 || args.len() > 3 {
+                            return Err(WardError::new(
+                                *span,
+                                "check",
+                                format!(
+                                    "'{}' expects 2 or 3 argument(s), got {}",
+                                    callee,
+                                    args.len()
+                                ),
+                            ));
+                        }
+                        Ok(())
+                    }
                     "par.map" | "par.filter" => self.require_arity(callee, args.len(), 2, *span),
                     "par.map_limit" | "par.map_timeout" => {
                         self.require_arity(callee, args.len(), 3, *span)
@@ -533,7 +580,7 @@ impl<'a> CheckCtx<'a> {
                     "par.exec" => {
                         self.require_arity(callee, args.len(), 1, *span)?;
                         self.require_effect("exec", callee, *span)?;
-                        if self.allowed_exec.is_empty() {
+                        if !self.mock_effects && self.allowed_exec.is_empty() {
                             return Err(WardError::new(
                                 *span,
                                 "cap",
@@ -545,7 +592,7 @@ impl<'a> CheckCtx<'a> {
                     "exec_timeout" => {
                         self.require_arity(callee, args.len(), 3, *span)?;
                         self.require_effect("exec", callee, *span)?;
-                        if self.allowed_exec.is_empty() {
+                        if !self.mock_effects && self.allowed_exec.is_empty() {
                             return Err(WardError::new(
                                 *span,
                                 "cap",
@@ -553,7 +600,7 @@ impl<'a> CheckCtx<'a> {
                             ));
                         }
                         if let Some(Expr::Str(bin, bin_span)) = args.first() {
-                            if !self.allowed_exec.contains(&bin.as_str()) {
+                            if !self.mock_effects && !self.allowed_exec.contains(&bin.as_str()) {
                                 return Err(WardError::new(
                                     *bin_span,
                                     "cap",
@@ -569,7 +616,7 @@ impl<'a> CheckCtx<'a> {
                     "exec" => {
                         self.require_arity(callee, args.len(), 2, *span)?;
                         self.require_effect("exec", callee, *span)?;
-                        if self.allowed_exec.is_empty() {
+                        if !self.mock_effects && self.allowed_exec.is_empty() {
                             return Err(WardError::new(
                                 *span,
                                 "cap",
@@ -577,7 +624,7 @@ impl<'a> CheckCtx<'a> {
                             ));
                         }
                         if let Some(Expr::Str(bin, bin_span)) = args.first() {
-                            if !self.allowed_exec.contains(&bin.as_str()) {
+                            if !self.mock_effects && !self.allowed_exec.contains(&bin.as_str()) {
                                 return Err(WardError::new(
                                     *bin_span,
                                     "cap",

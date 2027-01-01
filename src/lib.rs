@@ -15,9 +15,12 @@ pub mod parser;
 pub mod regex;
 pub mod sandbox;
 pub mod shell;
+pub mod testing;
 pub mod unix_sandbox;
 pub mod vm;
 pub mod win_os;
 pub mod win_sandbox;
 
 pub use embed::{eval_with_policy, EvalReport, Policy};
+pub mod registry;
+pub mod typecheck;

@@ -43,7 +43,12 @@ pub struct Effects {
     max_file_read_bytes: u64,
     max_exec_output_bytes: u64,
     appcontainer: bool,
+    unix_sandbox: bool,
     pub dry_run: bool,
+    /// Suppresses `[dry-run]` log lines (used by `ward test` automatic effect mocking).
+    pub silent_mock: bool,
+    /// When set (with dry_run), every capability gate is open (used by ward test mocks).
+    mock_all: bool,
 }
 
 impl Effects {
@@ -119,13 +124,63 @@ impl Effects {
             max_file_read_bytes: max_file_read_bytes.max(1),
             max_exec_output_bytes: max_exec_output_bytes.max(1),
             appcontainer: false,
+            unix_sandbox: false,
             dry_run,
+            silent_mock: false,
+            mock_all: false,
         })
+    }
+
+    /// Builds an all-permissive mock effect set for ward test (no real effects run).
+    pub fn mock_all(dry_run: bool) -> Self {
+        Self {
+            fs_read: Vec::new(),
+            fs_write: Vec::new(),
+            env_read: HashSet::new(),
+            env_pass: HashSet::new(),
+            net_get: HashSet::new(),
+            net_serve: HashSet::new(),
+            proc_read: false,
+            proc_kill: false,
+            exec_bins: HashSet::new(),
+            exec_timeout: Duration::from_millis(30_000),
+            max_file_read_bytes: DEFAULT_MAX_FILE_READ_BYTES,
+            max_exec_output_bytes: DEFAULT_MAX_EXEC_OUTPUT_BYTES,
+            appcontainer: false,
+            unix_sandbox: false,
+            dry_run,
+            silent_mock: true,
+            mock_all: true,
+        }
+    }
+
+    fn path_allowed(
+        &self,
+        allowed: &[PathBuf],
+        raw: &str,
+        cap_name: &str,
+    ) -> Result<PathBuf, WardError> {
+        if self.mock_all && self.dry_run {
+            return normalize_for_policy(Path::new(raw));
+        }
+        Self::check_path_allowed(allowed, raw, cap_name)
     }
 
     /// Enables Windows AppContainer isolation for child processes spawned via `exec`.
     pub fn set_appcontainer(&mut self, enabled: bool) {
         self.appcontainer = enabled;
+    }
+
+    /// Enables macOS Seatbelt / Linux bubblewrap wrapping for `exec` children.
+    /// Falls back to an unwrapped child (reported by `ward sandbox`) when the
+    /// platform backend is not installed.
+    pub fn set_unix_sandbox(&mut self, enabled: bool) {
+        self.unix_sandbox = enabled;
+    }
+
+    /// Silences dry-run tracing while keeping mock (no-op) effect semantics.
+    pub fn set_silent_mock(&mut self, enabled: bool) {
+        self.silent_mock = enabled;
     }
 
     fn check_path_allowed(
@@ -151,9 +206,11 @@ impl Effects {
     }
 
     pub fn fs_read(&self, raw: &str) -> Result<String, WardError> {
-        let target = Self::check_path_allowed(&self.fs_read, raw, "fs.read")?;
+        let target = self.path_allowed(&self.fs_read, raw, "fs.read")?;
         if self.dry_run {
-            println!("[dry-run] fs.read(\"{}\")", raw);
+            if !self.silent_mock {
+                println!("[dry-run] fs.read(\"{}\")", raw);
+            }
             return Ok(String::new());
         }
         let f = fs::File::open(&target)
@@ -175,7 +232,7 @@ impl Effects {
     }
 
     pub fn fs_read_chunk(&self, raw: &str, offset: i64, length: i64) -> Result<Vec<u8>, WardError> {
-        let target = Self::check_path_allowed(&self.fs_read, raw, "fs.read")?;
+        let target = self.path_allowed(&self.fs_read, raw, "fs.read")?;
         if offset < 0 {
             return Err(WardError::runtime(
                 "value",
@@ -219,7 +276,7 @@ impl Effects {
     }
 
     pub fn fs_write_bytes(&self, raw: &str, data: &[u8]) -> Result<(), WardError> {
-        let target = Self::check_path_allowed(&self.fs_write, raw, "fs.write")?;
+        let target = self.path_allowed(&self.fs_write, raw, "fs.write")?;
         if self.dry_run {
             println!(
                 "[dry-run] fs.write_bytes(\"{}\", {} bytes)",
@@ -244,18 +301,22 @@ impl Effects {
     }
 
     pub fn fs_exists(&self, raw: &str) -> Result<bool, WardError> {
-        let target = Self::check_path_allowed(&self.fs_read, raw, "fs.read")?;
+        let target = self.path_allowed(&self.fs_read, raw, "fs.read")?;
         if self.dry_run {
-            println!("[dry-run] fs.exists(\"{}\")", raw);
+            if !self.silent_mock {
+                println!("[dry-run] fs.exists(\"{}\")", raw);
+            }
             return Ok(false);
         }
         Ok(target.exists())
     }
 
     pub fn fs_list(&self, raw: &str) -> Result<Vec<String>, WardError> {
-        let target = Self::check_path_allowed(&self.fs_read, raw, "fs.read")?;
+        let target = self.path_allowed(&self.fs_read, raw, "fs.read")?;
         if self.dry_run {
-            println!("[dry-run] fs.list(\"{}\")", raw);
+            if !self.silent_mock {
+                println!("[dry-run] fs.list(\"{}\")", raw);
+            }
             return Ok(Vec::new());
         }
         let entries = fs::read_dir(&target)
@@ -272,9 +333,11 @@ impl Effects {
     }
 
     pub fn fs_write(&self, raw: &str, content: &str) -> Result<(), WardError> {
-        let target = Self::check_path_allowed(&self.fs_write, raw, "fs.write")?;
+        let target = self.path_allowed(&self.fs_write, raw, "fs.write")?;
         if self.dry_run {
-            println!("[dry-run] fs.write(\"{}\", {} bytes)", raw, content.len());
+            if !self.silent_mock {
+                println!("[dry-run] fs.write(\"{}\", {} bytes)", raw, content.len());
+            }
             return Ok(());
         }
         if let Some(parent) = target.parent() {
@@ -289,9 +352,11 @@ impl Effects {
     }
 
     pub fn fs_mkdir(&self, raw: &str) -> Result<(), WardError> {
-        let target = Self::check_path_allowed(&self.fs_write, raw, "fs.write")?;
+        let target = self.path_allowed(&self.fs_write, raw, "fs.write")?;
         if self.dry_run {
-            println!("[dry-run] fs.mkdir(\"{}\")", raw);
+            if !self.silent_mock {
+                println!("[dry-run] fs.mkdir(\"{}\")", raw);
+            }
             return Ok(());
         }
         fs::create_dir_all(&target)
@@ -299,10 +364,12 @@ impl Effects {
     }
 
     pub fn fs_copy(&self, src_raw: &str, dst_raw: &str) -> Result<(), WardError> {
-        let src = Self::check_path_allowed(&self.fs_read, src_raw, "fs.read")?;
-        let dst = Self::check_path_allowed(&self.fs_write, dst_raw, "fs.write")?;
+        let src = self.path_allowed(&self.fs_read, src_raw, "fs.read")?;
+        let dst = self.path_allowed(&self.fs_write, dst_raw, "fs.write")?;
         if self.dry_run {
-            println!("[dry-run] fs.copy(\"{}\", \"{}\")", src_raw, dst_raw);
+            if !self.silent_mock {
+                println!("[dry-run] fs.copy(\"{}\", \"{}\")", src_raw, dst_raw);
+            }
             return Ok(());
         }
         if !src.exists() {
@@ -330,10 +397,12 @@ impl Effects {
     }
 
     pub fn fs_move(&self, src_raw: &str, dst_raw: &str) -> Result<(), WardError> {
-        let src = Self::check_path_allowed(&self.fs_write, src_raw, "fs.write")?;
-        let dst = Self::check_path_allowed(&self.fs_write, dst_raw, "fs.write")?;
+        let src = self.path_allowed(&self.fs_write, src_raw, "fs.write")?;
+        let dst = self.path_allowed(&self.fs_write, dst_raw, "fs.write")?;
         if self.dry_run {
-            println!("[dry-run] fs.move(\"{}\", \"{}\")", src_raw, dst_raw);
+            if !self.silent_mock {
+                println!("[dry-run] fs.move(\"{}\", \"{}\")", src_raw, dst_raw);
+            }
             return Ok(());
         }
         if let Some(parent) = dst.parent() {
@@ -352,9 +421,11 @@ impl Effects {
     }
 
     pub fn fs_delete(&self, raw: &str) -> Result<(), WardError> {
-        let target = Self::check_path_allowed(&self.fs_write, raw, "fs.write")?;
+        let target = self.path_allowed(&self.fs_write, raw, "fs.write")?;
         if self.dry_run {
-            println!("[dry-run] fs.delete(\"{}\")", raw);
+            if !self.silent_mock {
+                println!("[dry-run] fs.delete(\"{}\")", raw);
+            }
             return Ok(());
         }
         let meta = fs::symlink_metadata(&target)
@@ -368,9 +439,11 @@ impl Effects {
     }
 
     pub fn fs_append(&self, raw: &str, content: &str) -> Result<(), WardError> {
-        let target = Self::check_path_allowed(&self.fs_write, raw, "fs.write")?;
+        let target = self.path_allowed(&self.fs_write, raw, "fs.write")?;
         if self.dry_run {
-            println!("[dry-run] fs.append(\"{}\", {} bytes)", raw, content.len());
+            if !self.silent_mock {
+                println!("[dry-run] fs.append(\"{}\", {} bytes)", raw, content.len());
+            }
             return Ok(());
         }
         if let Some(parent) = target.parent() {
@@ -391,9 +464,11 @@ impl Effects {
     }
 
     pub fn fs_stat(&self, raw: &str) -> Result<FileStat, WardError> {
-        let target = Self::check_path_allowed(&self.fs_read, raw, "fs.read")?;
+        let target = self.path_allowed(&self.fs_read, raw, "fs.read")?;
         if self.dry_run {
-            println!("[dry-run] fs.stat(\"{}\")", raw);
+            if !self.silent_mock {
+                println!("[dry-run] fs.stat(\"{}\")", raw);
+            }
             return Ok(FileStat {
                 is_file: false,
                 is_dir: false,
@@ -410,9 +485,11 @@ impl Effects {
     }
 
     pub fn fs_glob(&self, dir_raw: &str, pattern: &str) -> Result<Vec<String>, WardError> {
-        let root = Self::check_path_allowed(&self.fs_read, dir_raw, "fs.read")?;
+        let root = self.path_allowed(&self.fs_read, dir_raw, "fs.read")?;
         if self.dry_run {
-            println!("[dry-run] fs.glob(\"{}\", \"{}\")", dir_raw, pattern);
+            if !self.silent_mock {
+                println!("[dry-run] fs.glob(\"{}\", \"{}\")", dir_raw, pattern);
+            }
             return Ok(Vec::new());
         }
         let mut out = Vec::new();
@@ -422,14 +499,16 @@ impl Effects {
     }
 
     pub fn env_get(&self, key: &str) -> Result<Option<String>, WardError> {
-        if !self.env_read.contains(key) {
+        if !self.mock_all && !self.env_read.contains(key) {
             return Err(WardError::runtime(
                 "cap",
                 format!("env.read denied for key '{}'", key),
             ));
         }
         if self.dry_run {
-            println!("[dry-run] env.get(\"{}\")", key);
+            if !self.silent_mock {
+                println!("[dry-run] env.get(\"{}\")", key);
+            }
             return Ok(None);
         }
         Ok(env::var(key).ok())
@@ -526,14 +605,16 @@ impl Effects {
             }
         };
         let host_lc = host.to_ascii_lowercase();
-        if !self.net_get.contains(&host_lc) {
+        if !self.mock_all && !self.net_get.contains(&host_lc) {
             return Err(WardError::runtime(
                 "cap",
                 format!("net.get denied for host '{}'", host),
             ));
         }
         if self.dry_run {
-            println!("[dry-run] http.get(\"{}\")", url);
+            if !self.silent_mock {
+                println!("[dry-run] http.get(\"{}\")", url);
+            }
             return Ok(ExecOutput {
                 ok: true,
                 code: 200,
@@ -650,8 +731,8 @@ impl Effects {
 
     /// Loopback-only static file server guarded by allow fs.read(dir) and allow net.serve(port).
     pub fn http_serve(&self, raw_dir: &str, port: u16) -> Result<(), WardError> {
-        let root = Self::check_path_allowed(&self.fs_read, raw_dir, "fs.read")?;
-        if !self.net_serve.contains(&port) {
+        let root = self.path_allowed(&self.fs_read, raw_dir, "fs.read")?;
+        if !self.mock_all && !self.net_serve.contains(&port) {
             return Err(WardError::runtime(
                 "cap",
                 format!("net.serve denied for port '{}'", port),
@@ -759,11 +840,13 @@ impl Effects {
     }
 
     pub fn proc_list(&self) -> Result<Vec<(i64, String)>, WardError> {
-        if !self.proc_read {
+        if !self.mock_all && !self.proc_read {
             return Err(WardError::runtime("cap", "proc.list denied"));
         }
         if self.dry_run {
-            println!("[dry-run] proc.list()");
+            if !self.silent_mock {
+                println!("[dry-run] proc.list()");
+            }
             return Ok(Vec::new());
         }
         #[cfg(windows)]
@@ -818,7 +901,7 @@ impl Effects {
     }
 
     pub fn proc_kill(&self, pid: i64) -> Result<bool, WardError> {
-        if !self.proc_kill {
+        if !self.mock_all && !self.proc_kill {
             return Err(WardError::runtime("cap", "proc.kill denied"));
         }
         if pid <= 0 {
@@ -828,7 +911,9 @@ impl Effects {
             ));
         }
         if self.dry_run {
-            println!("[dry-run] proc.kill({})", pid);
+            if !self.silent_mock {
+                println!("[dry-run] proc.kill({})", pid);
+            }
             return Ok(true);
         }
         #[cfg(windows)]
@@ -865,14 +950,16 @@ impl Effects {
                 "exec binary name must be non-empty and valid",
             ));
         }
-        if !self.exec_bins.contains(bin) {
+        if !self.mock_all && !self.exec_bins.contains(bin) {
             return Err(WardError::runtime(
                 "cap",
                 format!("exec denied for binary '{}'", bin),
             ));
         }
         if self.dry_run {
-            println!("[dry-run] exec(\"{}\", {:?})", bin, args);
+            if !self.silent_mock {
+                println!("[dry-run] exec(\"{}\", {:?})", bin, args);
+            }
             return Ok(ExecOutput {
                 ok: true,
                 code: 0,
@@ -886,8 +973,28 @@ impl Effects {
             return self.exec_appcontainer(bin, args, None, None, timeout);
         }
 
-        let mut cmd = Command::new(bin);
-        cmd.args(args).stdout(Stdio::piped()).stderr(Stdio::piped());
+        let allow_net = !self.net_get.is_empty() || !self.net_serve.is_empty();
+        let mut cmd = if self.unix_sandbox {
+            match crate::unix_sandbox::wrap_command(
+                bin,
+                args,
+                &self.fs_read,
+                &self.fs_write,
+                allow_net,
+            ) {
+                Some(c) => c,
+                None => {
+                    let mut c = Command::new(bin);
+                    c.args(args);
+                    c
+                }
+            }
+        } else {
+            let mut c = Command::new(bin);
+            c.args(args);
+            c
+        };
+        cmd.stdout(Stdio::piped()).stderr(Stdio::piped());
         cmd.env_clear();
         for key in minimal_os_env_keys() {
             if let Ok(val) = env::var(key) {

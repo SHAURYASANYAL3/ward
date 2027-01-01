@@ -11,7 +11,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
-use crate::ast::{BinOp, Expr, Program, Stmt, UnOp, WardError};
+use crate::ast::{BinOp, Cap, Expr, Program, Stmt, UnOp, WardError};
 
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 enum CTy {
@@ -44,9 +44,126 @@ struct Emitter {
     indent: usize,
     fn_sigs: HashMap<String, FnSig>,
     scopes: Vec<HashMap<String, CTy>>,
+    fs_read_caps: Vec<PathBuf>,
+    fs_write_caps: Vec<PathBuf>,
 }
 
 impl Emitter {
+    fn validate_fs_path(
+        &self,
+        raw: &str,
+        span: crate::ast::Span,
+        write: bool,
+    ) -> Result<(), WardError> {
+        let target = crate::effects::normalize_for_policy(Path::new(raw))?;
+        let caps = if write {
+            &self.fs_write_caps
+        } else {
+            &self.fs_read_caps
+        };
+        if caps.iter().any(|c| target.starts_with(c)) {
+            Ok(())
+        } else {
+            Err(WardError::new(
+                span,
+                "build",
+                format!(
+                    "ward build: path '{}' is not covered by any 'allow {}' capability",
+                    raw,
+                    if write { "fs.write" } else { "fs.read" }
+                ),
+            ))
+        }
+    }
+
+    fn emit_fs_call(
+        &self,
+        callee: &str,
+        args: &[Expr],
+        span: crate::ast::Span,
+    ) -> Result<(String, CTy), WardError> {
+        match callee {
+            "fs.read" => {
+                if args.len() != 1 {
+                    return Err(WardError::new(
+                        span,
+                        "build",
+                        "fs.read() expects 1 argument",
+                    ));
+                }
+                let Expr::Str(path, pspan) = &args[0] else {
+                    return Err(WardError::new(
+                        span,
+                        "build",
+                        "ward build fs.read() requires a string literal path",
+                    ));
+                };
+                self.validate_fs_path(path, *pspan, false)?;
+                Ok((format!("w_fs_read({})", escape_c_str(path)), CTy::Str))
+            }
+            "fs.write" | "fs.append" => {
+                if args.len() != 2 {
+                    return Err(WardError::new(
+                        span,
+                        "build",
+                        format!("{}() expects 2 arguments", callee),
+                    ));
+                }
+                let Expr::Str(path, pspan) = &args[0] else {
+                    return Err(WardError::new(
+                        span,
+                        "build",
+                        format!("ward build {}() requires a string literal path", callee),
+                    ));
+                };
+                self.validate_fs_path(path, *pspan, true)?;
+                let (content, cty) = self.emit_expr(&args[1])?;
+                if cty != CTy::Str {
+                    return Err(WardError::new(
+                        span,
+                        "build",
+                        format!(
+                            "ward build {}() expects a string as second argument",
+                            callee
+                        ),
+                    ));
+                }
+                let func = if callee == "fs.write" {
+                    "w_fs_write"
+                } else {
+                    "w_fs_append"
+                };
+                Ok((
+                    format!("{}({}, {})", func, escape_c_str(path), content),
+                    CTy::Void,
+                ))
+            }
+            "fs.exists" => {
+                if args.len() != 1 {
+                    return Err(WardError::new(
+                        span,
+                        "build",
+                        "fs.exists() expects 1 argument",
+                    ));
+                }
+                let Expr::Str(path, pspan) = &args[0] else {
+                    return Err(WardError::new(
+                        span,
+                        "build",
+                        "ward build fs.exists() requires a string literal path",
+                    ));
+                };
+                self.validate_fs_path(path, *pspan, false)?;
+                Ok((format!("w_fs_exists({})", escape_c_str(path)), CTy::Bool))
+            }
+            _ => Err(WardError::new(
+                span,
+                "build",
+                format!("ward build does not support '{}'", callee),
+            )),
+        }
+    }
+
     fn push_indent(&mut self) {
         for _ in 0..self.indent {
             self.out.push_str("    ");
@@ -100,10 +217,7 @@ impl Emitter {
                     if lt == CTy::Float || rt == CTy::Float {
                         Ok(CTy::Float)
                     } else if lt == CTy::Str && rt == CTy::Str && *op == BinOp::Add {
-                        Err(WardError::runtime(
-                            "build",
-                            "ward build does not yet support runtime string concatenation",
-                        ))
+                        Ok(CTy::Str)
                     } else {
                         Ok(CTy::Int)
                     }
@@ -129,6 +243,26 @@ impl Emitter {
                         ));
                     }
                     Ok(CTy::Int)
+                }
+                "fs.read" => Ok(CTy::Str),
+                "fs.write" | "fs.append" => Ok(CTy::Void),
+                "fs.exists" => Ok(CTy::Bool),
+                "crypto.sha256" => {
+                    if args.len() != 1 {
+                        return Err(WardError::new(
+                            *span,
+                            "build",
+                            "crypto.sha256() expects 1 argument",
+                        ));
+                    }
+                    if self.infer_expr(&args[0])? != CTy::Str {
+                        return Err(WardError::new(
+                            *span,
+                            "build",
+                            "crypto.sha256() expects a string",
+                        ));
+                    }
+                    Ok(CTy::Str)
                 }
                 other => {
                     if let Some(sig) = self.fn_sigs.get(other) {
@@ -228,10 +362,7 @@ impl Emitter {
                     _ => CTy::Int,
                 };
                 if *op == BinOp::Add && lt == CTy::Str && rt == CTy::Str {
-                    return Err(WardError::runtime(
-                        "build",
-                        "ward build does not yet support runtime string concatenation",
-                    ));
+                    return Ok((format!("w_concat({}, {})", l, r), CTy::Str));
                 }
                 Ok((format!("({} {} {})", l, c_op, r), ty))
             }
@@ -256,6 +387,27 @@ impl Emitter {
                     }
                     let (a, _) = self.emit_expr(&args[0])?;
                     Ok((format!("exit((int)({}))", a), CTy::Void))
+                }
+                "fs.read" | "fs.write" | "fs.append" | "fs.exists" => {
+                    self.emit_fs_call(callee, args, *span)
+                }
+                "crypto.sha256" => {
+                    if args.len() != 1 {
+                        return Err(WardError::new(
+                            *span,
+                            "build",
+                            "crypto.sha256() expects 1 argument",
+                        ));
+                    }
+                    let (a, ty) = self.emit_expr(&args[0])?;
+                    if ty != CTy::Str {
+                        return Err(WardError::new(
+                            *span,
+                            "build",
+                            "crypto.sha256() expects a string",
+                        ));
+                    }
+                    Ok((format!("w_sha256({})", a), CTy::Str))
                 }
                 other => {
                     let sig = self.fn_sigs.get(other).ok_or_else(|| {
@@ -529,13 +681,127 @@ fn collect_return_types(stmts: &[Stmt], em: &Emitter, out: &mut Vec<CTy>) {
     }
 }
 
+const C_RUNTIME: &str = r#"
+static void w_die(const char *msg, const char *arg) {
+    fprintf(stderr, "runtime error: %s%s\n", msg, arg ? arg : "");
+    exit(1);
+}
+static char *w_concat(const char *a, const char *b) {
+    size_t la = strlen(a), lb = strlen(b);
+    char *out = (char *)malloc(la + lb + 1);
+    if (!out) w_die("out of memory", NULL);
+    memcpy(out, a, la);
+    memcpy(out + la, b, lb + 1);
+    return out;
+}
+static char *w_fs_read(const char *path) {
+    FILE *f = fopen(path, "rb");
+    if (!f) w_die("cannot open file: ", path);
+    if (fseek(f, 0, SEEK_END) != 0) w_die("cannot seek file: ", path);
+    long n = ftell(f);
+    if (n < 0) w_die("cannot size file: ", path);
+    rewind(f);
+    char *buf = (char *)malloc((size_t)n + 1);
+    if (!buf) w_die("out of memory", NULL);
+    if (n > 0 && fread(buf, 1, (size_t)n, f) != (size_t)n) w_die("read failed: ", path);
+    buf[n] = 0;
+    fclose(f);
+    return buf;
+}
+static void w_fs_write(const char *path, const char *content) {
+    FILE *f = fopen(path, "wb");
+    if (!f) w_die("cannot open file for writing: ", path);
+    size_t n = strlen(content);
+    if (n > 0 && fwrite(content, 1, n, f) != n) w_die("write failed: ", path);
+    fclose(f);
+}
+static void w_fs_append(const char *path, const char *content) {
+    FILE *f = fopen(path, "ab");
+    if (!f) w_die("cannot open file for appending: ", path);
+    size_t n = strlen(content);
+    if (n > 0 && fwrite(content, 1, n, f) != n) w_die("append failed: ", path);
+    fclose(f);
+}
+static bool w_fs_exists(const char *path) {
+    FILE *f = fopen(path, "rb");
+    if (f) { fclose(f); return true; }
+    return false;
+}
+static uint32_t w_rotr(uint32_t x, uint32_t n) { return (x >> n) | (x << (32 - n)); }
+static const uint32_t W_K[64] = {
+    0x428a2f98u,0x71374491u,0xb5c0fbcfu,0xe9b5dba5u,0x3956c25bu,0x59f111f1u,0x923f82a4u,0xab1c5ed5u,
+    0xd807aa98u,0x12835b01u,0x243185beu,0x550c7dc3u,0x72be5d74u,0x80deb1feu,0x9bdc06a7u,0xc19bf174u,
+    0xe49b69c1u,0xefbe4786u,0x0fc19dc6u,0x240ca1ccu,0x2de92c6fu,0x4a7484aau,0x5cb0a9dcu,0x76f988dau,
+    0x983e5152u,0xa831c66du,0xb00327c8u,0xbf597fc7u,0xc6e00bf3u,0xd5a79147u,0x06ca6351u,0x14292967u,
+    0x27b70a85u,0x2e1b2138u,0x4d2c6dfcu,0x53380d13u,0x650a7354u,0x766a0abbu,0x81c2c92eu,0x92722c85u,
+    0xa2bfe8a1u,0xa81a664bu,0xc24b8b70u,0xc76c51a3u,0xd192e819u,0xd6990624u,0xf40e3585u,0x106aa070u,
+    0x19a4c116u,0x1e376c08u,0x2748774cu,0x34b0bcb5u,0x391c0cb3u,0x4ed8aa4au,0x5b9cca4fu,0x682e6ff3u,
+    0x748f82eeu,0x78a5636fu,0x84c87814u,0x8cc70208u,0x90befffau,0xa4506cebu,0xbef9a3f7u,0xc67178f2u
+};
+static void w_sha256_block(uint32_t h[8], const uint8_t *p) {
+    uint32_t w[64];
+    for (int i = 0; i < 16; i++) {
+        w[i] = ((uint32_t)p[i*4] << 24) | ((uint32_t)p[i*4+1] << 16) | ((uint32_t)p[i*4+2] << 8) | (uint32_t)p[i*4+3];
+    }
+    for (int i = 16; i < 64; i++) {
+        uint32_t s0 = w_rotr(w[i-15], 7) ^ w_rotr(w[i-15], 18) ^ (w[i-15] >> 3);
+        uint32_t s1 = w_rotr(w[i-2], 17) ^ w_rotr(w[i-2], 19) ^ (w[i-2] >> 10);
+        w[i] = w[i-16] + s0 + w[i-7] + s1;
+    }
+    uint32_t a=h[0],b=h[1],c=h[2],d=h[3],e=h[4],f=h[5],g=h[6],hh=h[7];
+    for (int i = 0; i < 64; i++) {
+        uint32_t S1 = w_rotr(e, 6) ^ w_rotr(e, 11) ^ w_rotr(e, 25);
+        uint32_t ch = (e & f) ^ ((~e) & g);
+        uint32_t t1 = hh + S1 + ch + W_K[i] + w[i];
+        uint32_t S0 = w_rotr(a, 2) ^ w_rotr(a, 13) ^ w_rotr(a, 22);
+        uint32_t maj = (a & b) ^ (a & c) ^ (b & c);
+        uint32_t t2 = S0 + maj;
+        hh = g; g = f; f = e; e = d + t1; d = c; c = b; b = a; a = t1 + t2;
+    }
+    h[0] += a; h[1] += b; h[2] += c; h[3] += d; h[4] += e; h[5] += f; h[6] += g; h[7] += hh;
+}
+static char *w_sha256(const char *data) {
+    uint32_t h[8] = {0x6a09e667u,0xbb67ae85u,0x3c6ef372u,0xa54ff53au,0x510e527fu,0x9b05688cu,0x1f83d9abu,0x5be0cd19u};
+    size_t len = strlen(data);
+    size_t padded = ((len + 9 + 63) / 64) * 64;
+    uint8_t *buf = (uint8_t *)calloc(padded, 1);
+    if (!buf) w_die("out of memory", NULL);
+    memcpy(buf, data, len);
+    buf[len] = 0x80;
+    uint64_t bits = (uint64_t)len * 8;
+    for (int i = 0; i < 8; i++) buf[padded - 1 - i] = (uint8_t)(bits >> (8 * i));
+    for (size_t off = 0; off < padded; off += 64) w_sha256_block(h, buf + off);
+    free(buf);
+    char *hex = (char *)malloc(65);
+    if (!hex) w_die("out of memory", NULL);
+    for (int i = 0; i < 8; i++) sprintf(hex + i * 8, "%08x", h[i]);
+    hex[64] = 0;
+    return hex;
+}
+"#;
+
 /// Generates clean C99 source code from a pure Ward `Program`.
 pub fn emit_c(program: &Program) -> Result<String, WardError> {
-    if !program.caps.is_empty() {
-        return Err(WardError::runtime(
-            "build",
-            "ward build does not yet support scripts with capability declarations ('allow ...'); run with 'ward run'",
-        ));
+    let mut fs_read_caps = Vec::new();
+    let mut fs_write_caps = Vec::new();
+    for decl in &program.caps {
+        match &decl.cap {
+            Cap::FsRead(p) => {
+                fs_read_caps.push(crate::effects::normalize_for_policy(Path::new(p))?);
+            }
+            Cap::FsWrite(p) => {
+                fs_write_caps.push(crate::effects::normalize_for_policy(Path::new(p))?);
+            }
+            other => {
+                return Err(WardError::runtime(
+                    "build",
+                    format!(
+                        "ward build does not yet support capability '{}'; only fs.read/fs.write are supported",
+                        other
+                    ),
+                ));
+            }
+        }
     }
 
     let mut fn_sigs: HashMap<String, FnSig> = HashMap::new();
@@ -590,6 +856,8 @@ pub fn emit_c(program: &Program) -> Result<String, WardError> {
                     .iter()
                     .map(|p| (p.clone(), CTy::Int))
                     .collect::<HashMap<_, _>>()],
+                fs_read_caps: fs_read_caps.clone(),
+                fs_write_caps: fs_write_caps.clone(),
             };
             for s in *body {
                 if let Stmt::Let { name: vn, expr, .. } = s {
@@ -628,6 +896,8 @@ pub fn emit_c(program: &Program) -> Result<String, WardError> {
         indent: 0,
         fn_sigs,
         scopes: Vec::new(),
+        fs_read_caps,
+        fs_write_caps,
     };
 
     em.out.push_str(
@@ -637,8 +907,10 @@ pub fn emit_c(program: &Program) -> Result<String, WardError> {
          #include <stdint.h>\n\
          #include <stdio.h>\n\
          #include <stdlib.h>\n\
-         #include <string.h>\n\n",
+         #include <string.h>\n",
     );
+    em.out.push_str(C_RUNTIME);
+    em.out.push('\n');
 
     // Forward declarations so mutually recursive or out-of-order functions work.
     for (name, params, _) in &fn_defs {

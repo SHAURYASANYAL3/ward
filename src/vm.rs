@@ -13,7 +13,9 @@ use crate::effects::Effects;
 use crate::json;
 use crate::regex;
 
-const MAX_STEPS: u64 = 5_000_000;
+pub const DEFAULT_MAX_STEPS: u64 = 5_000_000;
+/// Upper bound on configurable step limit (`--max-steps`) to keep runs bounded.
+pub const HARD_MAX_STEPS: u64 = 5_000_000_000;
 const MAX_CALL_DEPTH: usize = 64;
 const MAX_RANGE_LEN: i64 = 1_000_000;
 const MAX_SLEEP_MS: i64 = 60_000;
@@ -258,6 +260,9 @@ pub(crate) enum Builtin {
     MethodHas,
     MethodFilter,
     MethodMap,
+    Assert,
+    AssertEq,
+    AssertNe,
 }
 
 impl Builtin {
@@ -337,6 +342,9 @@ impl Builtin {
             x if x == Self::MethodHas as u8 => Self::MethodHas,
             x if x == Self::MethodFilter as u8 => Self::MethodFilter,
             x if x == Self::MethodMap as u8 => Self::MethodMap,
+            x if x == Self::Assert as u8 => Self::Assert,
+            x if x == Self::AssertEq as u8 => Self::AssertEq,
+            x if x == Self::AssertNe as u8 => Self::AssertNe,
             _ => return None,
         })
     }
@@ -1147,6 +1155,9 @@ impl<'c> FnBuilder<'c> {
                     "par.exec" => Some(Builtin::ParExec),
                     "exec_timeout" => Some(Builtin::ExecTimeout),
                     "exec" => Some(Builtin::Exec),
+                    "assert" => Some(Builtin::Assert),
+                    "assert_eq" => Some(Builtin::AssertEq),
+                    "assert_ne" => Some(Builtin::AssertNe),
                     _ => None,
                 };
                 if let Some(builtin) = b {
@@ -1360,6 +1371,16 @@ pub fn eval_compiled(
     effects: &Effects,
     script_args: &[String],
 ) -> Result<(), WardError> {
+    eval_compiled_with_steps(compiled, effects, script_args, DEFAULT_MAX_STEPS)
+}
+
+/// Evaluates compiled bytecode with an explicit per-run step budget.
+pub fn eval_compiled_with_steps(
+    compiled: &CompiledProgram,
+    effects: &Effects,
+    script_args: &[String],
+    max_steps: u64,
+) -> Result<(), WardError> {
     let mut globals = vec![Value::Null; compiled.num_globals];
     if !globals.is_empty() {
         globals[0] = Value::List(script_args.iter().cloned().map(Value::Str).collect());
@@ -1373,8 +1394,49 @@ pub fn eval_compiled(
         Vec::new(),
         &cancel,
         None,
+        max_steps,
     )?;
     Ok(())
+}
+
+/// Calls a top-level function by name after running the implicit top-level
+/// initializer, returning its value. Used by `ward test` and embedding APIs.
+pub fn call_function_with_steps(
+    compiled: &CompiledProgram,
+    effects: &Effects,
+    fn_name: &str,
+    args: Vec<Value>,
+    max_steps: u64,
+) -> Result<Value, WardError> {
+    let &fidx = compiled
+        .fn_indices
+        .get(fn_name)
+        .ok_or_else(|| WardError::runtime("check", format!("unknown function '{}'", fn_name)))?;
+    let mut globals = vec![Value::Null; compiled.num_globals];
+    if !globals.is_empty() {
+        globals[0] = Value::List(Vec::new());
+    }
+    let cancel = AtomicBool::new(false);
+    let _ = run_vm(
+        compiled,
+        effects,
+        &mut globals,
+        0,
+        Vec::new(),
+        &cancel,
+        None,
+        max_steps,
+    )?;
+    run_vm(
+        compiled,
+        effects,
+        &mut globals,
+        fidx,
+        args,
+        &cancel,
+        None,
+        max_steps,
+    )
 }
 
 pub fn eval_program(
@@ -1384,6 +1446,17 @@ pub fn eval_program(
 ) -> Result<(), WardError> {
     let compiled = compile_to_bytecode(program)?;
     eval_compiled(&compiled, effects, script_args)
+}
+
+/// Evaluates a program with an explicit step budget.
+pub fn eval_program_with_steps(
+    program: &Program,
+    effects: &Effects,
+    script_args: &[String],
+    max_steps: u64,
+) -> Result<(), WardError> {
+    let compiled = compile_to_bytecode(program)?;
+    eval_compiled_with_steps(&compiled, effects, script_args, max_steps)
 }
 
 fn default_workers() -> usize {
@@ -1400,6 +1473,7 @@ fn clamp_workers(n: i64) -> Result<usize, WardError> {
     Ok((n as usize).min(MAX_WORKERS_CAP))
 }
 
+#[allow(clippy::too_many_arguments)]
 fn par_run_map(
     items: Vec<Value>,
     fn_name: &str,
@@ -1408,6 +1482,7 @@ fn par_run_map(
     compiled: &CompiledProgram,
     effects: &Effects,
     globals_snap: &[Value],
+    max_steps: u64,
 ) -> Result<Vec<Value>, WardError> {
     if items.is_empty() {
         return Ok(Vec::new());
@@ -1482,6 +1557,7 @@ fn par_run_map(
                     vec![items_ref[idx].clone()],
                     cancel_ref,
                     deadline,
+                    max_steps,
                 ) {
                     Ok(val) => {
                         out_ref.lock().unwrap()[idx] = Some(val);
@@ -1639,6 +1715,7 @@ fn par_run_exec(cmds_val: Value, effects: &Effects) -> Result<Vec<Value>, WardEr
         .collect())
 }
 
+#[allow(clippy::too_many_arguments)]
 fn run_vm(
     compiled: &CompiledProgram,
     effects: &Effects,
@@ -1647,6 +1724,7 @@ fn run_vm(
     init_args: Vec<Value>,
     cancel: &AtomicBool,
     deadline: Option<Instant>,
+    max_steps: u64,
 ) -> Result<Value, WardError> {
     let mut stack: Vec<Value> = Vec::with_capacity(256);
     let init_locals = compiled.fns[start_fn].num_locals;
@@ -1693,10 +1771,10 @@ fn run_vm(
 
     loop {
         steps += 1;
-        if steps > MAX_STEPS {
+        if steps > max_steps {
             return Err(WardError::runtime(
                 "limit",
-                format!("execution step limit ({}) exceeded", MAX_STEPS),
+                format!("execution step limit ({}) exceeded", max_steps),
             ));
         }
         if steps & 1023 == 0 {
@@ -2250,6 +2328,7 @@ fn run_vm(
                             compiled,
                             effects,
                             globals,
+                            max_steps,
                         ));
                         Value::List(res)
                     }
@@ -2264,7 +2343,7 @@ fn run_vm(
                         let fn_name = vm_try!(expect_str(&args[1]));
                         let limit = vm_try!(clamp_workers(vm_try!(expect_int(&args[2]))));
                         let res = vm_try!(par_run_map(
-                            items, fn_name, limit, None, compiled, effects, globals
+                            items, fn_name, limit, None, compiled, effects, globals, max_steps
                         ));
                         Value::List(res)
                     }
@@ -2295,6 +2374,7 @@ fn run_vm(
                             compiled,
                             effects,
                             globals,
+                            max_steps,
                         ));
                         Value::List(res)
                     }
@@ -2315,6 +2395,7 @@ fn run_vm(
                             compiled,
                             effects,
                             globals,
+                            max_steps,
                         ));
                         let mut kept = Vec::new();
                         for (item, pred) in items.into_iter().zip(preds) {
@@ -2400,6 +2481,7 @@ fn run_vm(
                             call_args.extend(caps.iter().cloned());
                             let res = vm_try!(run_vm(
                                 compiled, effects, globals, fidx, call_args, cancel, deadline,
+                                max_steps
                             ));
                             if !matches!(res, Value::Bool(false) | Value::Null) {
                                 out.push(item);
@@ -2441,6 +2523,7 @@ fn run_vm(
                             call_args.extend(caps.iter().cloned());
                             let res = vm_try!(run_vm(
                                 compiled, effects, globals, fidx, call_args, cancel, deadline,
+                                max_steps
                             ));
                             out.push(res);
                         }
@@ -3034,6 +3117,46 @@ fn call_builtin(b: Builtin, args: Vec<Value>, effects: &Effects) -> Result<Value
                 stdout: res.stdout,
                 stderr: res.stderr,
             })
+        }
+        Builtin::Assert => {
+            let ok = match &args[0] {
+                Value::Bool(b) => *b,
+                other => {
+                    return Err(WardError::runtime(
+                        "type",
+                        format!("assert() expects bool, got {}", other.type_name()),
+                    ));
+                }
+            };
+            if ok {
+                Ok(Value::Null)
+            } else {
+                let msg = match args.get(1) {
+                    Some(Value::Str(s)) => s.clone(),
+                    Some(other) => other.to_string(),
+                    None => "assertion failed".to_string(),
+                };
+                Err(WardError::runtime("assert", msg))
+            }
+        }
+        Builtin::AssertEq | Builtin::AssertNe => {
+            let want_eq = matches!(b, Builtin::AssertEq);
+            if args[0].eq_val(&args[1]) == want_eq {
+                Ok(Value::Null)
+            } else {
+                let op = if want_eq { "==" } else { "!=" };
+                let label = match args.get(2) {
+                    Some(Value::Str(s)) if !s.is_empty() => format!("{}: ", s),
+                    _ => String::new(),
+                };
+                Err(WardError::runtime(
+                    "assert",
+                    format!(
+                        "{}assertion failed: left {} right ({} {} {})",
+                        label, op, args[0], op, args[1]
+                    ),
+                ))
+            }
         }
         Builtin::ParMap
         | Builtin::ParMapLimit

@@ -28,6 +28,7 @@ pub fn load_with_imports_from_source(path: &Path, entry_raw: &str) -> Result<Str
     if !raw.lines().any(|l| parse_import_line(l.trim()).is_some()) {
         return Ok(raw.to_string());
     }
+    let project_root = crate::registry::find_lock_root(path);
     let mut visiting = HashSet::new();
     let mut loaded = HashSet::new();
     let mut allows = Vec::new();
@@ -36,6 +37,7 @@ pub fn load_with_imports_from_source(path: &Path, entry_raw: &str) -> Result<Str
         path,
         0,
         Some(raw),
+        project_root.as_deref(),
         &mut visiting,
         &mut loaded,
         &mut allows,
@@ -54,10 +56,12 @@ pub fn load_with_imports_from_source(path: &Path, entry_raw: &str) -> Result<Str
     Ok(out)
 }
 
+#[allow(clippy::too_many_arguments)]
 fn load_file(
     path: &Path,
     depth: usize,
     entry_override: Option<&str>,
+    project_root: Option<&Path>,
     visiting: &mut HashSet<PathBuf>,
     loaded: &mut HashSet<PathBuf>,
     allows: &mut Vec<String>,
@@ -101,13 +105,37 @@ fn load_file(
         let trimmed = raw_line.trim();
         if let Some(target) = parse_import_line(trimmed) {
             let mut next = PathBuf::from(target);
-            if !next.is_absolute() {
-                next = base_dir.join(next);
+            if crate::registry::is_package_name(target) {
+                if let Some(pkg_dir) =
+                    project_root.and_then(|root| crate::registry::resolve_locked(root, target))
+                {
+                    next = crate::registry::package_entry(&pkg_dir, target)?;
+                } else {
+                    if !next.is_absolute() {
+                        next = base_dir.join(next);
+                    }
+                    if next.extension().is_none() {
+                        next.set_extension("ward");
+                    }
+                }
+            } else {
+                if !next.is_absolute() {
+                    next = base_dir.join(next);
+                }
+                if next.extension().is_none() {
+                    next.set_extension("ward");
+                }
             }
-            if next.extension().is_none() {
-                next.set_extension("ward");
-            }
-            load_file(&next, depth + 1, None, visiting, loaded, allows, body)?;
+            load_file(
+                &next,
+                depth + 1,
+                None,
+                project_root,
+                visiting,
+                loaded,
+                allows,
+                body,
+            )?;
         } else if (depth > 0 || !seen_code) && trimmed.starts_with("allow ") {
             if !allows.iter().any(|a| a == trimmed) {
                 allows.push(trimmed.to_string());
