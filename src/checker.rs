@@ -45,16 +45,9 @@ pub fn check_with_mode(program: &Program, test_mode: bool) -> Result<(), WardErr
 
     let mut user_fns: HashMap<&str, usize> = HashMap::new();
     let mut fn_effects: HashMap<&str, Vec<&str>> = HashMap::new();
-    let mut closure_vars: HashMap<String, usize> = HashMap::new();
+    let mut closure_vars: HashMap<String, Option<usize>> = HashMap::new();
     for stmt in &program.stmts {
-        if let Stmt::Let {
-            name,
-            expr: Expr::Lambda { params, .. },
-            ..
-        } = stmt
-        {
-            closure_vars.insert(name.clone(), params.len());
-        }
+        collect_callable_bindings(stmt, &mut closure_vars);
         if let Stmt::Fn {
             name,
             params,
@@ -100,6 +93,122 @@ pub fn check_with_mode(program: &Program, test_mode: bool) -> Result<(), WardErr
     Ok(())
 }
 
+fn collect_callable_bindings(stmt: &Stmt, out: &mut HashMap<String, Option<usize>>) {
+    match stmt {
+        Stmt::Let { name, expr, .. } => {
+            let arity = match expr {
+                Expr::Lambda { params, .. } => Some(params.len()),
+                _ => None,
+            };
+            out.insert(name.clone(), arity);
+            collect_callable_bindings_expr(expr, out);
+        }
+        Stmt::Assign { expr, .. }
+        | Stmt::Expr(expr)
+        | Stmt::Return {
+            expr: Some(expr), ..
+        } => {
+            collect_callable_bindings_expr(expr, out);
+        }
+        Stmt::If {
+            cond,
+            then_body,
+            else_body,
+        } => {
+            collect_callable_bindings_expr(cond, out);
+            for s in then_body {
+                collect_callable_bindings(s, out);
+            }
+            if let Some(eb) = else_body {
+                for s in eb {
+                    collect_callable_bindings(s, out);
+                }
+            }
+        }
+        Stmt::For { iter, body, .. } => {
+            collect_callable_bindings_expr(iter, out);
+            for s in body {
+                collect_callable_bindings(s, out);
+            }
+        }
+        Stmt::While { cond, body } => {
+            collect_callable_bindings_expr(cond, out);
+            for s in body {
+                collect_callable_bindings(s, out);
+            }
+        }
+        Stmt::Try {
+            try_body,
+            catch_body,
+            ..
+        } => {
+            for s in try_body {
+                collect_callable_bindings(s, out);
+            }
+            for s in catch_body {
+                collect_callable_bindings(s, out);
+            }
+        }
+        Stmt::Fn { body, .. } => {
+            for s in body {
+                collect_callable_bindings(s, out);
+            }
+        }
+        Stmt::Return { expr: None, .. }
+        | Stmt::Break(_)
+        | Stmt::Continue(_)
+        | Stmt::Struct { .. } => {}
+    }
+}
+
+fn collect_callable_bindings_expr(expr: &Expr, out: &mut HashMap<String, Option<usize>>) {
+    match expr {
+        Expr::Lambda { body, .. } => {
+            for s in body {
+                collect_callable_bindings(s, out);
+            }
+        }
+        Expr::List(items, _) => {
+            for e in items {
+                collect_callable_bindings_expr(e, out);
+            }
+        }
+        Expr::StructInit { fields, .. } => {
+            for (_, e) in fields {
+                collect_callable_bindings_expr(e, out);
+            }
+        }
+        Expr::Call { args, .. } => {
+            for e in args {
+                collect_callable_bindings_expr(e, out);
+            }
+        }
+        Expr::MethodCall { target, args, .. } => {
+            collect_callable_bindings_expr(target, out);
+            for e in args {
+                collect_callable_bindings_expr(e, out);
+            }
+        }
+        Expr::Field { target, .. } | Expr::Unary { expr: target, .. } => {
+            collect_callable_bindings_expr(target, out);
+        }
+        Expr::Index { target, index, .. } => {
+            collect_callable_bindings_expr(target, out);
+            collect_callable_bindings_expr(index, out);
+        }
+        Expr::Binary { left, right, .. } => {
+            collect_callable_bindings_expr(left, out);
+            collect_callable_bindings_expr(right, out);
+        }
+        Expr::Int(_, _)
+        | Expr::Float(_, _)
+        | Expr::Bool(_, _)
+        | Expr::Str(_, _)
+        | Expr::Null(_)
+        | Expr::Var(_, _) => {}
+    }
+}
+
 struct CheckCtx<'a> {
     has_fs_read: bool,
     has_fs_write: bool,
@@ -111,7 +220,7 @@ struct CheckCtx<'a> {
     allowed_exec: Vec<&'a str>,
     user_fns: HashMap<&'a str, usize>,
     fn_effects: HashMap<&'a str, Vec<&'a str>>,
-    closure_vars: HashMap<String, usize>,
+    closure_vars: HashMap<String, Option<usize>>,
     active_effects: Option<Vec<&'a str>>,
     mock_effects: bool,
     in_fn: bool,
@@ -235,11 +344,19 @@ impl<'a> CheckCtx<'a> {
                 }
                 Ok(())
             }
-            Stmt::Fn { effects, body, .. } => {
+            Stmt::Fn {
+                effects,
+                params,
+                body,
+                ..
+            } => {
                 let eff_override = effects
                     .as_ref()
                     .map(|v| v.iter().map(|s| s.as_str()).collect::<Vec<_>>());
-                let inner = self.child_with_effects(true, false, eff_override);
+                let mut inner = self.child_with_effects(true, false, eff_override);
+                for p in params {
+                    inner.closure_vars.insert(p.clone(), None);
+                }
                 for s in body {
                     inner.check_stmt(s)?;
                 }
@@ -294,8 +411,11 @@ impl<'a> CheckCtx<'a> {
                 }
                 Ok(())
             }
-            Expr::Lambda { body, .. } => {
-                let inner = self.child(true, false);
+            Expr::Lambda { params, body, .. } => {
+                let mut inner = self.child(true, false);
+                for p in params {
+                    inner.closure_vars.insert(p.clone(), None);
+                }
                 for s in body {
                     inner.check_stmt(s)?;
                 }
@@ -643,8 +763,11 @@ impl<'a> CheckCtx<'a> {
                                 }
                             }
                             Ok(())
-                        } else if let Some(&want) = self.closure_vars.get(other) {
-                            self.require_arity(other, args.len(), want, *span)
+                        } else if let Some(want) = self.closure_vars.get(other) {
+                            match want {
+                                Some(w) => self.require_arity(other, args.len(), *w, *span),
+                                None => Ok(()),
+                            }
                         } else {
                             Err(WardError::new(
                                 *span,

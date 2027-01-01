@@ -10,7 +10,7 @@
 use std::collections::BTreeMap;
 use std::env;
 use std::fs;
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 
 use crate::ast::WardError;
 use crate::crypto;
@@ -396,8 +396,36 @@ pub fn parse_lockfile(src: &str) -> Result<Lockfile, WardError> {
                 name, LOCK_FILE
             )));
         }
+        if pkg.sha256.len() != 64 || !pkg.sha256.bytes().all(|b| b.is_ascii_hexdigit()) {
+            return Err(perr(format!(
+                "invalid sha256 for package '{}' in {}",
+                name, LOCK_FILE
+            )));
+        }
+        if !is_safe_relative_path(&pkg.path) {
+            return Err(perr(format!(
+                "unsafe package path '{}' for '{}' in {} (must stay inside project root)",
+                pkg.path, name, LOCK_FILE
+            )));
+        }
     }
     Ok(lock)
+}
+
+fn is_safe_relative_path(p: &str) -> bool {
+    let path = Path::new(p);
+    if path.is_absolute() || p.is_empty() {
+        return false;
+    }
+    let mut saw_normal = false;
+    for comp in path.components() {
+        match comp {
+            Component::Normal(_) => saw_normal = true,
+            Component::CurDir => {}
+            _ => return false,
+        }
+    }
+    saw_normal
 }
 
 // ---------------------------------------------------------------- discovery
@@ -433,29 +461,112 @@ pub fn is_package_name(target: &str) -> bool {
             .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-')
 }
 
-/// Looks up a package in the lockfile rooted at `root` and returns its
-/// vendored directory.
-pub fn resolve_locked(root: &Path, name: &str) -> Option<PathBuf> {
-    let src = fs::read_to_string(root.join(LOCK_FILE)).ok()?;
-    let lock = parse_lockfile(&src).ok()?;
-    let pkg = lock.packages.get(name)?;
-    let dir = root.join(&pkg.path);
-    if dir.is_dir() {
-        Some(dir)
-    } else {
-        None
+/// Looks up a package in the lockfile rooted at `root`, verifies that its
+/// vendored directory stays inside the project root (no `..`, absolute paths
+/// or symlink escapes), and verifies the recorded SHA-256 checksum before it
+/// can be imported. Missing lockfile or package returns `Ok(None)`; tampering
+/// or checksum mismatch returns an explicit error (fail closed).
+pub fn resolve_locked(root: &Path, name: &str) -> Result<Option<PathBuf>, WardError> {
+    let lock_path = root.join(LOCK_FILE);
+    let src = match fs::read_to_string(&lock_path) {
+        Ok(s) => s,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => {
+            return Err(perr(format!(
+                "cannot read '{}': {}",
+                lock_path.display(),
+                e
+            )))
+        }
+    };
+    let lock = parse_lockfile(&src)?;
+    let Some(pkg) = lock.packages.get(name) else {
+        return Ok(None);
+    };
+    let root_canon = fs::canonicalize(root).map_err(|e| {
+        perr(format!(
+            "cannot canonicalize project root '{}': {}",
+            root.display(),
+            e
+        ))
+    })?;
+    let candidate = root.join(&pkg.path);
+    let dir = fs::canonicalize(&candidate).map_err(|e| {
+        perr(format!(
+            "locked package '{}' is missing or unreadable at '{}': {}",
+            name,
+            candidate.display(),
+            e
+        ))
+    })?;
+    if !dir.starts_with(&root_canon) {
+        return Err(perr(format!(
+            "locked package '{}' path '{}' escapes project root",
+            name, pkg.path
+        )));
     }
+    if !dir.is_dir() {
+        return Err(perr(format!(
+            "locked package '{}' path '{}' is not a directory",
+            name, pkg.path
+        )));
+    }
+    let actual = dir_checksum(&dir)?;
+    if actual != pkg.sha256 {
+        return Err(perr(format!(
+            "checksum mismatch for imported package '{}@{}': lockfile {}, vendored {}",
+            pkg.name, pkg.version, pkg.sha256, actual
+        )));
+    }
+    Ok(Some(dir))
 }
 
-/// Resolves the entry module of a vendored package.
+/// Resolves the entry module of a vendored package, rejecting entries that
+/// escape the vendored package directory.
 pub fn package_entry(pkg_dir: &Path, name: &str) -> Result<PathBuf, WardError> {
+    let pkg_canon = fs::canonicalize(pkg_dir).map_err(|e| {
+        perr(format!(
+            "cannot canonicalize package '{}' directory '{}': {}",
+            name,
+            pkg_dir.display(),
+            e
+        ))
+    })?;
     let manifest_path = pkg_dir.join(MANIFEST_FILE);
     if let Ok(src) = fs::read_to_string(&manifest_path) {
         if let Ok(m) = parse_manifest(&src) {
             if let Some(entry) = m.entry {
-                let p = pkg_dir.join(entry);
+                let entry_path = Path::new(&entry);
+                if entry_path.is_absolute()
+                    || entry_path.components().any(|c| {
+                        matches!(
+                            c,
+                            Component::ParentDir | Component::RootDir | Component::Prefix(_)
+                        )
+                    })
+                {
+                    return Err(perr(format!(
+                        "package '{}' entry '{}' escapes the package directory",
+                        name, entry
+                    )));
+                }
+                let p = pkg_dir.join(entry_path);
                 if p.is_file() {
-                    return Ok(p);
+                    let canon = fs::canonicalize(&p).map_err(|e| {
+                        perr(format!(
+                            "cannot canonicalize entry '{}' of package '{}': {}",
+                            p.display(),
+                            name,
+                            e
+                        ))
+                    })?;
+                    if !canon.starts_with(&pkg_canon) {
+                        return Err(perr(format!(
+                            "package '{}' entry '{}' escapes the package directory",
+                            name, entry
+                        )));
+                    }
+                    return Ok(canon);
                 }
             }
         }
@@ -468,7 +579,21 @@ pub fn package_entry(pkg_dir: &Path, name: &str) -> Result<PathBuf, WardError> {
     ];
     for c in &candidates {
         if c.is_file() {
-            return Ok(c.clone());
+            let canon = fs::canonicalize(c).map_err(|e| {
+                perr(format!(
+                    "cannot canonicalize entry '{}' of package '{}': {}",
+                    c.display(),
+                    name,
+                    e
+                ))
+            })?;
+            if !canon.starts_with(&pkg_canon) {
+                return Err(perr(format!(
+                    "package '{}' entry escapes the package directory",
+                    name
+                )));
+            }
+            return Ok(canon);
         }
     }
     Err(perr(format!(
@@ -639,9 +764,17 @@ fn collect_files(
         if name.starts_with('.') {
             continue;
         }
-        if p.is_dir() {
+        let meta = fs::symlink_metadata(&p)
+            .map_err(|e| perr(format!("cannot stat '{}': {}", p.display(), e)))?;
+        if meta.file_type().is_symlink() {
+            return Err(perr(format!(
+                "symlinks are not allowed in packages: '{}'",
+                p.display()
+            )));
+        }
+        if meta.is_dir() {
             collect_files(&p, base, out)?;
-        } else if p.is_file() {
+        } else if meta.is_file() {
             let rel = p
                 .strip_prefix(base)
                 .unwrap_or(&p)
@@ -684,7 +817,15 @@ fn copy_dir(src: &Path, dst: &Path) -> Result<(), WardError> {
         }
         let from = entry.path();
         let to = dst.join(&name);
-        if from.is_dir() {
+        let meta = fs::symlink_metadata(&from)
+            .map_err(|e| perr(format!("cannot stat '{}': {}", from.display(), e)))?;
+        if meta.file_type().is_symlink() {
+            return Err(perr(format!(
+                "symlinks are not allowed in packages: '{}'",
+                from.display()
+            )));
+        }
+        if meta.is_dir() {
             copy_dir(&from, &to)?;
         } else {
             fs::copy(&from, &to)

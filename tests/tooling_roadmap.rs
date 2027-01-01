@@ -91,7 +91,11 @@ fn typecheck_reports_types_bounds_and_accepts_valid_programs() {
         "stderr: {}",
         String::from_utf8_lossy(&out.stderr)
     );
-    assert_eq!(String::from_utf8_lossy(&out.stdout).trim(), "ok");
+    let tc_stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(
+        tc_stdout.trim().starts_with("ok (gradual typecheck:"),
+        "typecheck output should be honest about gradual checking: {tc_stdout}"
+    );
 
     let bad = dir.join("bad.ward");
     write(

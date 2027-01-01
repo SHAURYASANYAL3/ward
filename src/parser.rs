@@ -1,14 +1,24 @@
 use crate::ast::{BinOp, Cap, CapDecl, Expr, Program, Span, Stmt, UnOp, WardError};
 use crate::lexer::{Token, TokenKind};
 
+/// Hard cap on nested expressions / statements in the hand-written parser so
+/// pathological input returns a `[limit]` error instead of overflowing the
+/// native stack.
+const MAX_PARSE_DEPTH: usize = 128;
+
 pub fn parse(tokens: Vec<Token>) -> Result<Program, WardError> {
-    let mut p = Parser { tokens, pos: 0 };
+    let mut p = Parser {
+        tokens,
+        pos: 0,
+        depth: 0,
+    };
     p.parse_program()
 }
 
 struct Parser {
     tokens: Vec<Token>,
     pos: usize,
+    depth: usize,
 }
 
 impl Parser {
@@ -101,6 +111,19 @@ impl Parser {
             }
             stmts.push(self.parse_stmt()?);
         }
+        let mut struct_names: Vec<(String, crate::ast::Span)> = Vec::new();
+        for stmt in &stmts {
+            if let Stmt::Struct { name, span, .. } = stmt {
+                if struct_names.iter().any(|(n, _)| n == name) {
+                    return Err(WardError::new(
+                        *span,
+                        "parse",
+                        format!("duplicate struct definition '{}'", name),
+                    ));
+                }
+                struct_names.push((name.clone(), *span));
+            }
+        }
         Ok(Program { caps, stmts })
     }
 
@@ -181,6 +204,20 @@ impl Parser {
     }
 
     fn parse_block(&mut self) -> Result<Vec<Stmt>, WardError> {
+        if self.depth >= MAX_PARSE_DEPTH {
+            return Err(WardError::new(
+                self.peek().span,
+                "limit",
+                format!("parse nesting depth limit ({}) exceeded", MAX_PARSE_DEPTH),
+            ));
+        }
+        self.depth += 1;
+        let result = self.parse_block_inner();
+        self.depth -= 1;
+        result
+    }
+
+    fn parse_block_inner(&mut self) -> Result<Vec<Stmt>, WardError> {
         self.expect(&TokenKind::LBrace, "'{'")?;
         let mut stmts = Vec::new();
         while !self.check(&TokenKind::RBrace) && !self.check(&TokenKind::Eof) {
@@ -210,9 +247,16 @@ impl Parser {
                 let kw = self.advance();
                 let (name, _) = self.expect_ident("struct name")?;
                 self.expect(&TokenKind::LBrace, "'{'")?;
-                let mut fields = Vec::new();
+                let mut fields: Vec<(String, String)> = Vec::new();
                 while !self.check(&TokenKind::RBrace) && !self.check(&TokenKind::Eof) {
-                    let (fname, _) = self.expect_ident("field name")?;
+                    let (fname, fsp) = self.expect_ident("field name")?;
+                    if fields.iter().any(|(existing, _)| existing == &fname) {
+                        return Err(WardError::new(
+                            fsp,
+                            "parse",
+                            format!("duplicate field '{}' in struct '{}'", fname, name),
+                        ));
+                    }
                     self.expect(&TokenKind::Colon, "':'")?;
                     let (ftype, _) = self.expect_ident("field type")?;
                     fields.push((fname, ftype));
@@ -359,7 +403,17 @@ impl Parser {
     }
 
     fn parse_expr(&mut self) -> Result<Expr, WardError> {
-        self.parse_coalesce()
+        if self.depth >= MAX_PARSE_DEPTH {
+            return Err(WardError::new(
+                self.peek().span,
+                "limit",
+                format!("parse nesting depth limit ({}) exceeded", MAX_PARSE_DEPTH),
+            ));
+        }
+        self.depth += 1;
+        let result = self.parse_coalesce();
+        self.depth -= 1;
+        result
     }
 
     fn parse_coalesce(&mut self) -> Result<Expr, WardError> {
@@ -494,27 +548,41 @@ impl Parser {
     }
 
     fn parse_unary(&mut self) -> Result<Expr, WardError> {
-        match self.peek().kind {
+        if self.depth >= MAX_PARSE_DEPTH {
+            return Err(WardError::new(
+                self.peek().span,
+                "limit",
+                format!("parse nesting depth limit ({}) exceeded", MAX_PARSE_DEPTH),
+            ));
+        }
+        self.depth += 1;
+        let result = match self.peek().kind {
             TokenKind::Bang => {
                 let tok = self.advance();
-                let expr = self.parse_unary()?;
-                Ok(Expr::Unary {
-                    op: UnOp::Not,
-                    expr: Box::new(expr),
-                    span: tok.span,
-                })
+                match self.parse_unary() {
+                    Ok(expr) => Ok(Expr::Unary {
+                        op: UnOp::Not,
+                        expr: Box::new(expr),
+                        span: tok.span,
+                    }),
+                    Err(e) => Err(e),
+                }
             }
             TokenKind::Minus => {
                 let tok = self.advance();
-                let expr = self.parse_unary()?;
-                Ok(Expr::Unary {
-                    op: UnOp::Neg,
-                    expr: Box::new(expr),
-                    span: tok.span,
-                })
+                match self.parse_unary() {
+                    Ok(expr) => Ok(Expr::Unary {
+                        op: UnOp::Neg,
+                        expr: Box::new(expr),
+                        span: tok.span,
+                    }),
+                    Err(e) => Err(e),
+                }
             }
             _ => self.parse_postfix(),
-        }
+        };
+        self.depth -= 1;
+        result
     }
 
     fn parse_args(&mut self) -> Result<Vec<Expr>, WardError> {
@@ -639,7 +707,14 @@ impl Parser {
                     self.advance(); // '{'
                     let mut fields = Vec::new();
                     while !self.check(&TokenKind::RBrace) && !self.check(&TokenKind::Eof) {
-                        let (fname, _) = self.expect_ident("struct field name")?;
+                        let (fname, fsp) = self.expect_ident("struct field name")?;
+                        if fields.iter().any(|(existing, _)| existing == &fname) {
+                            return Err(WardError::new(
+                                fsp,
+                                "parse",
+                                format!("duplicate field '{}' in struct initializer", fname),
+                            ));
+                        }
                         self.expect(&TokenKind::Colon, "':'")?;
                         let val = self.parse_expr()?;
                         fields.push((fname, val));

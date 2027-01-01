@@ -193,6 +193,23 @@ def stats(samples: list[float]) -> dict[str, float]:
     }
 
 
+def run_cold(
+    cmd: list[str], cwd: pathlib.Path, timeout: float
+) -> tuple[subprocess.CompletedProcess, float] | tuple[None, None]:
+    """Run one invocation with a fresh empty WARD_CACHE_DIR (cold cache)."""
+    with tempfile.TemporaryDirectory(prefix="ward_bench_cache_") as cache_dir:
+        env = os.environ.copy()
+        env["WARD_CACHE_DIR"] = cache_dir
+        t0 = time.perf_counter()
+        try:
+            p = subprocess.run(
+                cmd, cwd=cwd, capture_output=True, text=True, timeout=timeout, env=env
+            )
+        except subprocess.TimeoutExpired:
+            return None, None
+        return p, (time.perf_counter() - t0) * 1000.0
+
+
 def run_case(
     engine: str,
     cmd: list[str],
@@ -203,9 +220,8 @@ def run_case(
     timeout: float,
 ) -> dict:
     for _ in range(warmups):
-        try:
-            p = subprocess.run(cmd, cwd=cwd, capture_output=True, text=True, timeout=timeout)
-        except subprocess.TimeoutExpired:
+        p, _ms = run_cold(cmd, cwd, timeout)
+        if p is None:
             return {"engine": engine, "status": "timeout", "samples": []}
         if p.returncode != 0 or not validate(p.stdout):
             return {
@@ -216,12 +232,9 @@ def run_case(
             }
     samples: list[float] = []
     for _ in range(reps):
-        t0 = time.perf_counter()
-        try:
-            p = subprocess.run(cmd, cwd=cwd, capture_output=True, text=True, timeout=timeout)
-        except subprocess.TimeoutExpired:
+        p, ms = run_cold(cmd, cwd, timeout)
+        if p is None:
             return {"engine": engine, "status": "timeout", "samples": []}
-        ms = (time.perf_counter() - t0) * 1000.0
         if p.returncode != 0 or not validate(p.stdout):
             return {
                 "engine": engine,

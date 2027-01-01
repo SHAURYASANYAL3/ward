@@ -1,8 +1,9 @@
-use std::collections::{BTreeMap, HashMap};
+use std::cell::Cell;
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::env;
 use std::fmt;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::Mutex;
 use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -16,7 +17,12 @@ use crate::regex;
 pub const DEFAULT_MAX_STEPS: u64 = 5_000_000;
 /// Upper bound on configurable step limit (`--max-steps`) to keep runs bounded.
 pub const HARD_MAX_STEPS: u64 = 5_000_000_000;
+/// Default wall-clock budget for one Ward evaluation (`--max-wall-ms` overrides).
+pub const DEFAULT_MAX_WALL_MS: u64 = 60_000;
+pub const HARD_MAX_WALL_MS: u64 = 86_400_000;
 const MAX_CALL_DEPTH: usize = 64;
+const MAX_VALUE_DEPTH: usize = 128;
+const MAX_PAR_ACTIVE_WORKERS: usize = 64;
 const MAX_RANGE_LEN: i64 = 1_000_000;
 const MAX_SLEEP_MS: i64 = 60_000;
 const MAX_TIMEOUT_MS: i64 = 600_000;
@@ -47,13 +53,23 @@ pub enum Value {
 
 impl fmt::Display for Value {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        self.fmt_limited(f, 0)
+    }
+}
+
+impl Value {
+    fn fmt_limited(&self, f: &mut fmt::Formatter<'_>, depth: usize) -> fmt::Result {
+        if depth > MAX_VALUE_DEPTH {
+            return write!(f, "...");
+        }
         match self {
             Value::Int(n) => write!(f, "{}", n),
-            Value::Float(n) => write!(f, "{}", n),
+            Value::Float(n) => write!(f, "{:?}", n),
             Value::Bool(b) => write!(f, "{}", b),
             Value::Str(s) => write!(f, "{}", s),
             Value::List(items) => {
-                let parts: Vec<String> = items.iter().map(|v| v.to_string()).collect();
+                let parts: Vec<String> =
+                    items.iter().map(|v| v.fmt_limited_str(depth + 1)).collect();
                 write!(f, "[{}]", parts.join(", "))
             }
             Value::Map(_) => write!(f, "{}", json::stringify(self)),
@@ -73,6 +89,255 @@ impl fmt::Display for Value {
             Value::Null => write!(f, "null"),
         }
     }
+
+    fn fmt_limited_str(&self, depth: usize) -> String {
+        if depth > MAX_VALUE_DEPTH {
+            return "...".to_string();
+        }
+        match self {
+            Value::List(items) => {
+                let parts: Vec<String> =
+                    items.iter().map(|v| v.fmt_limited_str(depth + 1)).collect();
+                format!("[{}]", parts.join(", "))
+            }
+            Value::Map(_) => {
+                if depth >= 16 {
+                    "{...}".to_string()
+                } else {
+                    json::stringify(self)
+                }
+            }
+            other => other.to_string(),
+        }
+    }
+}
+
+/// Shared absolute execution budget for a single Ward evaluation. The same
+/// instance is threaded through `map`/`filter` callbacks and every `par.*`
+/// worker so step and wall-clock limits cannot be reset by recursion.
+struct RunBudget {
+    steps: AtomicU64,
+    max_steps: u64,
+    wall_limit_ms: u64,
+    deadline: Instant,
+}
+
+impl RunBudget {
+    fn new(max_steps: u64, wall_limit_ms: u64) -> Self {
+        let bounded_steps = max_steps.min(HARD_MAX_STEPS);
+        let bounded_wall = wall_limit_ms.clamp(1, HARD_MAX_WALL_MS);
+        RunBudget {
+            steps: AtomicU64::new(0),
+            max_steps: bounded_steps,
+            wall_limit_ms: bounded_wall,
+            deadline: Instant::now() + Duration::from_millis(bounded_wall),
+        }
+    }
+
+    #[inline]
+    fn step(&self) -> Result<(), WardError> {
+        let used = self.steps.fetch_add(1, Ordering::Relaxed) + 1;
+        if used > self.max_steps {
+            return Err(WardError::runtime(
+                "limit",
+                format!("execution step limit ({}) exceeded", self.max_steps),
+            ));
+        }
+        Ok(())
+    }
+
+    fn check_wall(&self) -> Result<(), WardError> {
+        if Instant::now() >= self.deadline {
+            return Err(WardError::runtime(
+                "limit",
+                format!(
+                    "execution wall-clock limit ({} ms) exceeded",
+                    self.wall_limit_ms
+                ),
+            ));
+        }
+        Ok(())
+    }
+}
+
+const MAX_CALLBACK_REENTRY_DEPTH: usize = 16;
+
+thread_local! {
+    static CALLBACK_REENTRY_DEPTH: Cell<usize> = const { Cell::new(0) };
+    static PAR_CALL_DEPTH: Cell<usize> = const { Cell::new(0) };
+}
+
+static ACTIVE_PAR_WORKERS: AtomicUsize = AtomicUsize::new(0);
+
+struct ActiveWorkersGuard(usize);
+
+impl Drop for ActiveWorkersGuard {
+    fn drop(&mut self) {
+        ACTIVE_PAR_WORKERS.fetch_sub(self.0, Ordering::SeqCst);
+    }
+}
+
+/// Iterative nesting-depth check so hostile deeply-nested values cannot
+/// overflow the native stack while being pushed into lists.
+fn value_depth_exceeds(root: &Value, limit: usize) -> bool {
+    let mut stack: Vec<(&Value, usize)> = vec![(root, 0)];
+    while let Some((v, d)) = stack.pop() {
+        if d > limit {
+            return true;
+        }
+        match v {
+            Value::List(items) => {
+                for item in items {
+                    stack.push((item, d + 1));
+                }
+            }
+            Value::Map(map) => {
+                for item in map.values() {
+                    stack.push((item, d + 1));
+                }
+            }
+            Value::Closure { captures, .. } => {
+                for item in captures {
+                    stack.push((item, d + 1));
+                }
+            }
+            _ => {}
+        }
+    }
+    false
+}
+
+/// Builds a canonical hash key for `unique()` that agrees with `Value::eq_val`
+/// (including int/float equality) in amortized O(size) per element. Returns
+/// `None` for values whose `eq_val` is always false (closures/results/NaN), so
+/// callers always keep them just like the previous linear scan did.
+fn unique_key(v: &Value, out: &mut String) -> bool {
+    match v {
+        Value::Int(n) => {
+            out.push_str("n:");
+            out.push_str(&n.to_string());
+            out.push(';');
+            true
+        }
+        Value::Float(f) => {
+            if f.is_nan() {
+                return false;
+            }
+            if *f == 0.0 {
+                out.push_str("n:0;");
+                return true;
+            }
+            if f.is_finite()
+                && f.fract() == 0.0
+                && *f >= -9_223_372_036_854_775_808.0
+                && *f < 9_223_372_036_854_775_808.0
+            {
+                out.push_str("n:");
+                out.push_str(&(*f as i64).to_string());
+                out.push(';');
+            } else {
+                out.push_str("f:");
+                out.push_str(&format!("{:016x}", f.to_bits()));
+                out.push(';');
+            }
+            true
+        }
+        Value::Bool(b) => {
+            out.push_str(if *b { "b:1;" } else { "b:0;" });
+            true
+        }
+        Value::Str(s) => {
+            out.push('s');
+            out.push_str(&s.len().to_string());
+            out.push(':');
+            out.push_str(s);
+            out.push(';');
+            true
+        }
+        Value::Null => {
+            out.push_str("z;");
+            true
+        }
+        Value::List(items) => {
+            out.push_str("l[");
+            for item in items {
+                if !unique_key(item, out) {
+                    return false;
+                }
+            }
+            out.push_str("];");
+            true
+        }
+        Value::Map(map) => {
+            out.push_str("m{");
+            for (k, val) in map {
+                out.push('s');
+                out.push_str(&k.len().to_string());
+                out.push(':');
+                out.push_str(k);
+                out.push(';');
+                if !unique_key(val, out) {
+                    return false;
+                }
+            }
+            out.push_str("};");
+            true
+        }
+        Value::Result { .. } | Value::Closure { .. } => false,
+    }
+}
+
+fn numeric_cmp(a: &Value, b: &Value) -> Option<std::cmp::Ordering> {
+    match (a, b) {
+        (Value::Int(x), Value::Int(y)) => Some(x.cmp(y)),
+        (Value::Float(x), Value::Float(y)) => Some(x.total_cmp(y)),
+        (Value::Int(x), Value::Float(y)) => {
+            Some(cmp_int_float(*x, *y).unwrap_or_else(|| (*x as f64).total_cmp(y)))
+        }
+        (Value::Float(x), Value::Int(y)) => Some(
+            cmp_int_float(*y, *x)
+                .map(|o| o.reverse())
+                .unwrap_or_else(|| x.total_cmp(&(*y as f64))),
+        ),
+        _ => None,
+    }
+}
+
+fn push_bounded(out: &mut String, s: &str, max: usize) -> Result<(), WardError> {
+    if out.len().saturating_add(s.len()) > max {
+        return Err(WardError::runtime(
+            "limit",
+            format!("string result exceeds limit ({} bytes)", max),
+        ));
+    }
+    out.push_str(s);
+    Ok(())
+}
+
+fn replace_bounded(
+    hay: &str,
+    needle: &str,
+    replacement: &str,
+    max: usize,
+) -> Result<String, WardError> {
+    let mut out = String::new();
+    if needle.is_empty() {
+        for ch in hay.chars() {
+            push_bounded(&mut out, replacement, max)?;
+            let mut buf = [0u8; 4];
+            push_bounded(&mut out, ch.encode_utf8(&mut buf), max)?;
+        }
+        push_bounded(&mut out, replacement, max)?;
+        return Ok(out);
+    }
+    let mut last = 0usize;
+    for (idx, _) in hay.match_indices(needle) {
+        push_bounded(&mut out, &hay[last..idx], max)?;
+        push_bounded(&mut out, replacement, max)?;
+        last = idx + needle.len();
+    }
+    push_bounded(&mut out, &hay[last..], max)?;
+    Ok(out)
 }
 
 impl Value {
@@ -1329,14 +1594,15 @@ struct TryHandler {
     stack_len: usize,
 }
 
-/// Dispatch a catchable error to the active try/catch handler; never catches cap/limit/exit.
+/// Dispatch a catchable error to the active try/catch handler; never catches
+/// `cap`, `limit`, `assert`, or `exit` errors.
 fn handle_error(
     err: WardError,
     handlers: &mut Vec<TryHandler>,
     frames: &mut Vec<Frame>,
     stack: &mut Vec<Value>,
 ) -> Result<(), WardError> {
-    if err.exit_code.is_some() || matches!(err.kind, "cap" | "limit") {
+    if err.exit_code.is_some() || matches!(err.kind, "cap" | "limit" | "assert") {
         return Err(err);
     }
     if let Some(h) = handlers.pop() {
@@ -1374,18 +1640,38 @@ pub fn eval_compiled(
     eval_compiled_with_steps(compiled, effects, script_args, DEFAULT_MAX_STEPS)
 }
 
-/// Evaluates compiled bytecode with an explicit per-run step budget.
+/// Evaluates compiled bytecode with an explicit per-run step budget and the
+/// default wall-clock budget.
 pub fn eval_compiled_with_steps(
     compiled: &CompiledProgram,
     effects: &Effects,
     script_args: &[String],
     max_steps: u64,
 ) -> Result<(), WardError> {
+    eval_compiled_with_limits(
+        compiled,
+        effects,
+        script_args,
+        max_steps,
+        DEFAULT_MAX_WALL_MS,
+    )
+}
+
+/// Evaluates compiled bytecode with explicit absolute step and wall-clock
+/// budgets shared across callbacks and parallel workers.
+pub fn eval_compiled_with_limits(
+    compiled: &CompiledProgram,
+    effects: &Effects,
+    script_args: &[String],
+    max_steps: u64,
+    max_wall_ms: u64,
+) -> Result<(), WardError> {
     let mut globals = vec![Value::Null; compiled.num_globals];
     if !globals.is_empty() {
         globals[0] = Value::List(script_args.iter().cloned().map(Value::Str).collect());
     }
     let cancel = AtomicBool::new(false);
+    let budget = RunBudget::new(max_steps, max_wall_ms);
     let _ = run_vm(
         compiled,
         effects,
@@ -1394,7 +1680,7 @@ pub fn eval_compiled_with_steps(
         Vec::new(),
         &cancel,
         None,
-        max_steps,
+        &budget,
     )?;
     Ok(())
 }
@@ -1408,6 +1694,26 @@ pub fn call_function_with_steps(
     args: Vec<Value>,
     max_steps: u64,
 ) -> Result<Value, WardError> {
+    call_function_with_limits(
+        compiled,
+        effects,
+        fn_name,
+        args,
+        max_steps,
+        DEFAULT_MAX_WALL_MS,
+    )
+}
+
+/// Like [`call_function_with_steps`] with an explicit wall-clock budget. The
+/// initializer and the called function share one absolute budget.
+pub fn call_function_with_limits(
+    compiled: &CompiledProgram,
+    effects: &Effects,
+    fn_name: &str,
+    args: Vec<Value>,
+    max_steps: u64,
+    max_wall_ms: u64,
+) -> Result<Value, WardError> {
     let &fidx = compiled
         .fn_indices
         .get(fn_name)
@@ -1417,6 +1723,7 @@ pub fn call_function_with_steps(
         globals[0] = Value::List(Vec::new());
     }
     let cancel = AtomicBool::new(false);
+    let budget = RunBudget::new(max_steps, max_wall_ms);
     let _ = run_vm(
         compiled,
         effects,
@@ -1425,7 +1732,7 @@ pub fn call_function_with_steps(
         Vec::new(),
         &cancel,
         None,
-        max_steps,
+        &budget,
     )?;
     run_vm(
         compiled,
@@ -1435,8 +1742,48 @@ pub fn call_function_with_steps(
         args,
         &cancel,
         None,
-        max_steps,
+        &budget,
     )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn call_closure_reentrant(
+    compiled: &CompiledProgram,
+    effects: &Effects,
+    globals: &mut [Value],
+    fidx: usize,
+    call_args: Vec<Value>,
+    cancel: &AtomicBool,
+    par_deadline: Option<Instant>,
+    budget: &RunBudget,
+) -> Result<Value, WardError> {
+    let depth = CALLBACK_REENTRY_DEPTH.with(|d| {
+        let next = d.get() + 1;
+        d.set(next);
+        next
+    });
+    let result = if depth > MAX_CALLBACK_REENTRY_DEPTH {
+        Err(WardError::runtime(
+            "limit",
+            format!(
+                "callback nesting depth limit ({}) exceeded",
+                MAX_CALLBACK_REENTRY_DEPTH
+            ),
+        ))
+    } else {
+        run_vm(
+            compiled,
+            effects,
+            globals,
+            fidx,
+            call_args,
+            cancel,
+            par_deadline,
+            budget,
+        )
+    };
+    CALLBACK_REENTRY_DEPTH.with(|d| d.set(d.get().saturating_sub(1)));
+    result
 }
 
 pub fn eval_program(
@@ -1482,8 +1829,14 @@ fn par_run_map(
     compiled: &CompiledProgram,
     effects: &Effects,
     globals_snap: &[Value],
-    max_steps: u64,
+    budget: &RunBudget,
 ) -> Result<Vec<Value>, WardError> {
+    if PAR_CALL_DEPTH.with(|d| d.get()) > 0 {
+        return Err(WardError::runtime(
+            "limit",
+            "nested par.* calls are not allowed (parallel work cannot spawn more workers)",
+        ));
+    }
     if items.is_empty() {
         return Ok(Vec::new());
     }
@@ -1504,6 +1857,27 @@ fn par_run_map(
     }
     let total = items.len();
     let workers = max_workers.min(total).max(1);
+    // Reserve a bounded slice of the global worker pool so concurrent par
+    // invocations (e.g. from embedding threads) cannot spawn unbounded threads.
+    let reserved = loop {
+        let cur = ACTIVE_PAR_WORKERS.load(Ordering::SeqCst);
+        if cur + workers > MAX_PAR_ACTIVE_WORKERS {
+            return Err(WardError::runtime(
+                "limit",
+                format!(
+                    "parallel worker limit ({}) exceeded",
+                    MAX_PAR_ACTIVE_WORKERS
+                ),
+            ));
+        }
+        if ACTIVE_PAR_WORKERS
+            .compare_exchange(cur, cur + workers, Ordering::SeqCst, Ordering::SeqCst)
+            .is_ok()
+        {
+            break workers;
+        }
+    };
+    let _workers_guard = ActiveWorkersGuard(reserved);
     let next_idx = AtomicUsize::new(0);
     let cancel = AtomicBool::new(false);
     let deadline = timeout_ms.and_then(|ms| Instant::now().checked_add(Duration::from_millis(ms)));
@@ -1520,70 +1894,83 @@ fn par_run_map(
             let cancel_ref = &cancel;
             let out_ref = &out_slots;
             let err_ref = &first_err;
-            s.spawn(move || loop {
-                if cancel_ref.load(Ordering::Relaxed) {
-                    break;
-                }
-                if let Some(dl) = deadline {
-                    if Instant::now() >= dl {
+            s.spawn(move || {
+                // Mark this thread as a par worker so nested par.* calls fail closed.
+                PAR_CALL_DEPTH.with(|d| d.set(d.get() + 1));
+                loop {
+                    if cancel_ref.load(Ordering::Relaxed) {
+                        break;
+                    }
+                    if let Err(e) = budget.check_wall() {
                         cancel_ref.store(true, Ordering::Relaxed);
                         let mut guard = err_ref.lock().unwrap();
                         if guard.is_none() {
-                            *guard = Some((
-                                0,
-                                WardError::runtime(
-                                    "par",
-                                    format!(
-                                        "parallel task timed out after {} ms",
-                                        timeout_ms.unwrap_or(0)
+                            *guard = Some((0, e));
+                        }
+                        break;
+                    }
+                    if let Some(dl) = deadline {
+                        if Instant::now() >= dl {
+                            cancel_ref.store(true, Ordering::Relaxed);
+                            let mut guard = err_ref.lock().unwrap();
+                            if guard.is_none() {
+                                *guard = Some((
+                                    0,
+                                    WardError::runtime(
+                                        "par",
+                                        format!(
+                                            "parallel task timed out after {} ms",
+                                            timeout_ms.unwrap_or(0)
+                                        ),
                                     ),
-                                ),
-                            ));
-                        }
-                        break;
-                    }
-                }
-                let idx = next_ref.fetch_add(1, Ordering::Relaxed);
-                if idx >= total {
-                    break;
-                }
-                // Fresh globals snapshot per task so one task cannot leak state to the next.
-                let mut local_globals = globals_snap.to_vec();
-                match run_vm(
-                    compiled,
-                    effects,
-                    &mut local_globals,
-                    fidx,
-                    vec![items_ref[idx].clone()],
-                    cancel_ref,
-                    deadline,
-                    max_steps,
-                ) {
-                    Ok(val) => {
-                        out_ref.lock().unwrap()[idx] = Some(val);
-                    }
-                    Err(e) => {
-                        cancel_ref.store(true, Ordering::Relaxed);
-                        let mut guard = err_ref.lock().unwrap();
-                        let e_uncatchable =
-                            matches!(e.kind, "cap" | "limit") || e.exit_code.is_some();
-                        let should_replace = match &*guard {
-                            None => true,
-                            Some((_, prev)) => {
-                                let prev_uncatchable = matches!(prev.kind, "cap" | "limit")
-                                    || prev.exit_code.is_some();
-                                if e_uncatchable && !prev_uncatchable {
-                                    true
-                                } else {
-                                    prev.message == "task cancelled"
-                                        && e.message != "task cancelled"
-                                }
+                                ));
                             }
-                        };
-                        if should_replace {
-                            *guard = Some((idx, e));
+                            break;
                         }
+                    }
+                    let idx = next_ref.fetch_add(1, Ordering::Relaxed);
+                    if idx >= total {
                         break;
+                    }
+                    // Fresh globals snapshot per task so one task cannot leak state to the next.
+                    let mut local_globals = globals_snap.to_vec();
+                    match run_vm(
+                        compiled,
+                        effects,
+                        &mut local_globals,
+                        fidx,
+                        vec![items_ref[idx].clone()],
+                        cancel_ref,
+                        deadline,
+                        budget,
+                    ) {
+                        Ok(val) => {
+                            out_ref.lock().unwrap()[idx] = Some(val);
+                        }
+                        Err(e) => {
+                            cancel_ref.store(true, Ordering::Relaxed);
+                            let mut guard = err_ref.lock().unwrap();
+                            let e_uncatchable = matches!(e.kind, "cap" | "limit" | "assert")
+                                || e.exit_code.is_some();
+                            let should_replace = match &*guard {
+                                None => true,
+                                Some((_, prev)) => {
+                                    let prev_uncatchable =
+                                        matches!(prev.kind, "cap" | "limit" | "assert")
+                                            || prev.exit_code.is_some();
+                                    if e_uncatchable && !prev_uncatchable {
+                                        true
+                                    } else {
+                                        prev.message == "task cancelled"
+                                            && e.message != "task cancelled"
+                                    }
+                                }
+                            };
+                            if should_replace {
+                                *guard = Some((idx, e));
+                            }
+                            break;
+                        }
                     }
                 }
             });
@@ -1592,7 +1979,7 @@ fn par_run_map(
 
     if let Some((idx, err)) = first_err.into_inner().unwrap() {
         // Preserve cap/limit error kinds so they stay uncatchable by try/catch.
-        if matches!(err.kind, "cap" | "limit") || err.exit_code.is_some() {
+        if matches!(err.kind, "cap" | "limit" | "assert") || err.exit_code.is_some() {
             return Err(err);
         }
         return Err(WardError::runtime(
@@ -1679,12 +2066,13 @@ fn par_run_exec(cmds_val: Value, effects: &Effects) -> Result<Vec<Value>, WardEr
                         cancel_ref.store(true, Ordering::Relaxed);
                         let mut guard = err_ref.lock().unwrap();
                         let e_uncatchable =
-                            matches!(e.kind, "cap" | "limit") || e.exit_code.is_some();
+                            matches!(e.kind, "cap" | "limit" | "assert") || e.exit_code.is_some();
                         let should_replace = match &*guard {
                             None => true,
                             Some((_, prev)) => {
-                                let prev_uncatchable = matches!(prev.kind, "cap" | "limit")
-                                    || prev.exit_code.is_some();
+                                let prev_uncatchable =
+                                    matches!(prev.kind, "cap" | "limit" | "assert")
+                                        || prev.exit_code.is_some();
                                 e_uncatchable && !prev_uncatchable
                             }
                         };
@@ -1699,7 +2087,7 @@ fn par_run_exec(cmds_val: Value, effects: &Effects) -> Result<Vec<Value>, WardEr
     });
 
     if let Some((idx, err)) = first_err.into_inner().unwrap() {
-        if matches!(err.kind, "cap" | "limit") || err.exit_code.is_some() {
+        if matches!(err.kind, "cap" | "limit" | "assert") || err.exit_code.is_some() {
             return Err(err);
         }
         return Err(WardError::runtime(
@@ -1724,7 +2112,7 @@ fn run_vm(
     init_args: Vec<Value>,
     cancel: &AtomicBool,
     deadline: Option<Instant>,
-    max_steps: u64,
+    budget: &RunBudget,
 ) -> Result<Value, WardError> {
     let mut stack: Vec<Value> = Vec::with_capacity(256);
     let init_locals = compiled.fns[start_fn].num_locals;
@@ -1741,7 +2129,7 @@ fn run_vm(
         base: 0,
     });
     let mut handlers: Vec<TryHandler> = Vec::new();
-    let mut steps: u64 = 0;
+    let mut ticks: u64 = 0;
 
     // Hot dispatch registers cached outside the loop (re-synced only on call/return/catch).
     let mut cur_ip = 0usize;
@@ -1770,14 +2158,9 @@ fn run_vm(
     }
 
     loop {
-        steps += 1;
-        if steps > max_steps {
-            return Err(WardError::runtime(
-                "limit",
-                format!("execution step limit ({}) exceeded", max_steps),
-            ));
-        }
-        if steps & 1023 == 0 {
+        budget.step()?;
+        ticks = ticks.wrapping_add(1);
+        if ticks & 1023 == 0 {
             if cancel.load(Ordering::Relaxed) {
                 return Err(WardError::runtime("par", "task cancelled"));
             }
@@ -1787,6 +2170,7 @@ fn run_vm(
                     return Err(WardError::runtime("par", "parallel task timed out"));
                 }
             }
+            budget.check_wall()?;
         }
 
         let op = &code[cur_ip];
@@ -1998,6 +2382,15 @@ fn run_vm(
             Op::BuildList(n) => {
                 let start = stack.len() - *n;
                 let items: Vec<Value> = stack.drain(start..).collect();
+                if items
+                    .iter()
+                    .any(|v| value_depth_exceeds(v, MAX_VALUE_DEPTH - 1))
+                {
+                    vm_err!(WardError::runtime(
+                        "limit",
+                        format!("value nesting depth limit ({}) exceeded", MAX_VALUE_DEPTH),
+                    ));
+                }
                 stack.push(Value::List(items));
             }
             Op::Not => match stack.pop().unwrap() {
@@ -2328,7 +2721,7 @@ fn run_vm(
                             compiled,
                             effects,
                             globals,
-                            max_steps,
+                            budget,
                         ));
                         Value::List(res)
                     }
@@ -2343,7 +2736,7 @@ fn run_vm(
                         let fn_name = vm_try!(expect_str(&args[1]));
                         let limit = vm_try!(clamp_workers(vm_try!(expect_int(&args[2]))));
                         let res = vm_try!(par_run_map(
-                            items, fn_name, limit, None, compiled, effects, globals, max_steps
+                            items, fn_name, limit, None, compiled, effects, globals, budget
                         ));
                         Value::List(res)
                     }
@@ -2374,7 +2767,7 @@ fn run_vm(
                             compiled,
                             effects,
                             globals,
-                            max_steps,
+                            budget,
                         ));
                         Value::List(res)
                     }
@@ -2395,7 +2788,7 @@ fn run_vm(
                             compiled,
                             effects,
                             globals,
-                            max_steps,
+                            budget,
                         ));
                         let mut kept = Vec::new();
                         for (item, pred) in items.into_iter().zip(preds) {
@@ -2414,6 +2807,12 @@ fn run_vm(
                         Value::List(kept)
                     }
                     Builtin::ParExec => {
+                        if PAR_CALL_DEPTH.with(|d| d.get()) > 0 {
+                            vm_err!(WardError::runtime(
+                                "limit",
+                                "nested par.* calls are not allowed (parallel work cannot spawn more workers)",
+                            ));
+                        }
                         Value::List(vm_try!(par_run_exec(args[0].clone(), effects)))
                     }
                     Builtin::TimeSleep => {
@@ -2438,6 +2837,7 @@ fn run_vm(
                                     vm_err!(WardError::runtime("par", "parallel task timed out",));
                                 }
                             }
+                            budget.check_wall()?;
                             let now = Instant::now();
                             if now >= sleep_end {
                                 break;
@@ -2479,12 +2879,20 @@ fn run_vm(
                         for item in list {
                             let mut call_args = vec![item.clone()];
                             call_args.extend(caps.iter().cloned());
-                            let res = vm_try!(run_vm(
+                            let res = vm_try!(call_closure_reentrant(
                                 compiled, effects, globals, fidx, call_args, cancel, deadline,
-                                max_steps
+                                budget,
                             ));
-                            if !matches!(res, Value::Bool(false) | Value::Null) {
-                                out.push(item);
+                            match res {
+                                Value::Bool(true) => out.push(item),
+                                Value::Bool(false) => {}
+                                other => vm_err!(WardError::runtime(
+                                    "type",
+                                    format!(
+                                        "filter() predicate must return bool, got {}",
+                                        other.type_name()
+                                    ),
+                                )),
                             }
                         }
                         Value::List(out)
@@ -2521,9 +2929,9 @@ fn run_vm(
                         for item in list {
                             let mut call_args = vec![item];
                             call_args.extend(caps.iter().cloned());
-                            let res = vm_try!(run_vm(
+                            let res = vm_try!(call_closure_reentrant(
                                 compiled, effects, globals, fidx, call_args, cancel, deadline,
-                                max_steps
+                                budget,
                             ));
                             out.push(res);
                         }
@@ -2536,6 +2944,15 @@ fn run_vm(
             Op::MakeStruct(name, fnames) => {
                 let start = stack.len() - fnames.len();
                 let vals: Vec<Value> = stack.drain(start..).collect();
+                if vals
+                    .iter()
+                    .any(|v| value_depth_exceeds(v, MAX_VALUE_DEPTH - 1))
+                {
+                    vm_err!(WardError::runtime(
+                        "limit",
+                        format!("value nesting depth limit ({}) exceeded", MAX_VALUE_DEPTH),
+                    ));
+                }
                 let Some(def) = compiled.structs.get(name) else {
                     vm_err!(WardError::runtime(
                         "type",
@@ -2791,7 +3208,15 @@ fn call_builtin(b: Builtin, args: Vec<Value>, effects: &Effects) -> Result<Value
             )),
         },
         Builtin::Exit => match args[0] {
-            Value::Int(code) => Err(WardError::exit(code as i32)),
+            Value::Int(code) => {
+                if !(0..=255).contains(&code) {
+                    return Err(WardError::runtime(
+                        "limit",
+                        format!("exit() code {} must be between 0 and 255", code),
+                    ));
+                }
+                Err(WardError::exit(code as i32))
+            }
             ref other => Err(WardError::runtime(
                 "type",
                 format!("exit() expects int, got {}", other.type_name()),
@@ -3209,9 +3634,12 @@ fn call_builtin(b: Builtin, args: Vec<Value>, effects: &Effects) -> Result<Value
                 .map(|l| Value::Str(l.to_string()))
                 .collect(),
         )),
-        Builtin::MethodReplace => Ok(Value::Str(
-            expect_str(&args[0])?.replace(expect_str(&args[1])?, expect_str(&args[2])?),
-        )),
+        Builtin::MethodReplace => Ok(Value::Str(replace_bounded(
+            expect_str(&args[0])?,
+            expect_str(&args[1])?,
+            expect_str(&args[2])?,
+            MAX_STRING_BYTES,
+        )?)),
         Builtin::MethodLen => match &args[0] {
             Value::Str(s) => Ok(Value::Int(s.chars().count() as i64)),
             Value::List(l) => Ok(Value::Int(l.len() as i64)),
@@ -3231,8 +3659,15 @@ fn call_builtin(b: Builtin, args: Vec<Value>, effects: &Effects) -> Result<Value
         Builtin::MethodJoin => match &args[0] {
             Value::List(items) => {
                 let sep = expect_str(&args[1])?;
-                let parts: Vec<String> = items.iter().map(|v| v.to_string()).collect();
-                Ok(Value::Str(parts.join(sep)))
+                let mut out = String::new();
+                for (i, item) in items.iter().enumerate() {
+                    if i > 0 {
+                        push_bounded(&mut out, sep, MAX_STRING_BYTES)?;
+                    }
+                    let rendered = item.to_string();
+                    push_bounded(&mut out, &rendered, MAX_STRING_BYTES)?;
+                }
+                Ok(Value::Str(out))
             }
             other => Err(WardError::runtime(
                 "type",
@@ -3242,13 +3677,13 @@ fn call_builtin(b: Builtin, args: Vec<Value>, effects: &Effects) -> Result<Value
         Builtin::MethodSort => match &args[0] {
             Value::List(items) => {
                 let mut out = items.clone();
-                if out.iter().all(|v| matches!(v, Value::Int(_))) {
-                    out.sort_by_key(|v| match v {
-                        Value::Int(n) => *n,
-                        _ => 0,
-                    });
+                if out
+                    .iter()
+                    .all(|v| matches!(v, Value::Int(_) | Value::Float(_)))
+                {
+                    out.sort_by(|a, b| numeric_cmp(a, b).unwrap_or(std::cmp::Ordering::Equal));
                 } else {
-                    out.sort_by_key(|v| v.to_string());
+                    out.sort_by_key(|a| a.to_string());
                 }
                 Ok(Value::List(out))
             }
@@ -3271,9 +3706,17 @@ fn call_builtin(b: Builtin, args: Vec<Value>, effects: &Effects) -> Result<Value
         },
         Builtin::MethodUnique => match &args[0] {
             Value::List(items) => {
+                // O(n) average via canonical keys; unsupported values (never
+                // equal to anything per eq_val) are always retained.
                 let mut out: Vec<Value> = Vec::new();
+                let mut seen: HashSet<String> = HashSet::new();
                 for item in items {
-                    if !out.iter().any(|x| x.eq_val(item)) {
+                    let mut key = String::new();
+                    if unique_key(item, &mut key) {
+                        if seen.insert(key) {
+                            out.push(item.clone());
+                        }
+                    } else {
                         out.push(item.clone());
                     }
                 }
@@ -3286,6 +3729,14 @@ fn call_builtin(b: Builtin, args: Vec<Value>, effects: &Effects) -> Result<Value
         },
         Builtin::MethodPush => match &args[0] {
             Value::List(items) => {
+                if value_depth_exceeds(&args[0], MAX_VALUE_DEPTH - 1)
+                    || value_depth_exceeds(&args[1], MAX_VALUE_DEPTH - 1)
+                {
+                    return Err(WardError::runtime(
+                        "limit",
+                        format!("value nesting depth limit ({}) exceeded", MAX_VALUE_DEPTH),
+                    ));
+                }
                 let mut out = items.clone();
                 out.push(args[1].clone());
                 Ok(Value::List(out))
@@ -3383,12 +3834,14 @@ fn collect_free_vars_stmt(stmt: &Stmt, bound: &mut Vec<String>, out: &mut Vec<St
             else_body,
         } => {
             collect_free_vars_expr(cond, bound, out);
+            let mut then_bound = bound.clone();
             for s in then_body {
-                collect_free_vars_stmt(s, bound, out);
+                collect_free_vars_stmt(s, &mut then_bound, out);
             }
             if let Some(eb) = else_body {
+                let mut else_bound = bound.clone();
                 for s in eb {
-                    collect_free_vars_stmt(s, bound, out);
+                    collect_free_vars_stmt(s, &mut else_bound, out);
                 }
             }
         }
@@ -3402,8 +3855,9 @@ fn collect_free_vars_stmt(stmt: &Stmt, bound: &mut Vec<String>, out: &mut Vec<St
         }
         Stmt::While { cond, body } => {
             collect_free_vars_expr(cond, bound, out);
+            let mut body_bound = bound.clone();
             for s in body {
-                collect_free_vars_stmt(s, bound, out);
+                collect_free_vars_stmt(s, &mut body_bound, out);
             }
         }
         Stmt::Try {
@@ -3411,8 +3865,9 @@ fn collect_free_vars_stmt(stmt: &Stmt, bound: &mut Vec<String>, out: &mut Vec<St
             err_var,
             catch_body,
         } => {
+            let mut try_bound = bound.clone();
             for s in try_body {
-                collect_free_vars_stmt(s, bound, out);
+                collect_free_vars_stmt(s, &mut try_bound, out);
             }
             let mut inner = bound.clone();
             inner.push(err_var.clone());

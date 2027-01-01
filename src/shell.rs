@@ -10,8 +10,9 @@
 //!   `ConvertFrom-Json`, `ConvertTo-Json`)
 //! - Windows admin primitives (`sysinfo`, `ps`, `services`, `tasks`, `eventlog`, `reg-get`,
 //!   `ports`, `drives`, `acl`, `cim`) wrapping native OS tools via direct argv
-//! - Aliases, startup profile (`~/.ward_profile`), persistent history (`~/.ward_history`),
-//!   background jobs (`&`, `jobs`, `kill`, `fg`, `wait`), and `.ps1` interop.
+//! - Aliases, opt-in startup profile (`WARD_PROFILE=1` loads `~/.ward_profile`, or an
+//!   explicit path; skipped by default), persistent history (`~/.ward_history`, mode 0600
+//!   on Unix), background jobs (`&`, `jobs`, `kill`, `fg`, `wait`), and `.ps1` interop.
 //!
 //! Note: Interactive shell commands execute with the user's OS privileges, just like
 //! PowerShell or bash. Capability headers and `--dry-run` apply to Ward scripts (`ward run`/`eval`).
@@ -217,9 +218,33 @@ impl ShellState {
         }
     }
 
+    /// Loads the interactive startup profile. Profile execution is opt-in:
+    /// set `WARD_PROFILE=1` to run `~/.ward_profile`, or set `WARD_PROFILE` to
+    /// an explicit path. Without it no file is executed on startup.
     pub fn load_profile(&mut self) {
-        let Some(path) = self.profile_path.clone() else {
+        let Some(flag) = env::var_os("WARD_PROFILE") else {
             return;
+        };
+        let flag_s = flag.to_string_lossy();
+        let flag_trim = flag_s.trim();
+        if flag_trim.is_empty()
+            || matches!(
+                flag_trim.to_ascii_lowercase().as_str(),
+                "0" | "false" | "no" | "off"
+            )
+        {
+            return;
+        }
+        let path = if matches!(
+            flag_trim.to_ascii_lowercase().as_str(),
+            "1" | "true" | "yes" | "on"
+        ) {
+            let Some(path) = self.profile_path.clone() else {
+                return;
+            };
+            path
+        } else {
+            PathBuf::from(flag_trim)
         };
         if let Ok(text) = fs::read_to_string(&path) {
             for line in text.trim_start_matches('\u{feff}').lines() {
@@ -246,7 +271,19 @@ impl ShellState {
             self.history.drain(0..drain);
         }
         if let Some(ref hp) = self.history_path {
-            if let Ok(mut f) = fs::OpenOptions::new().create(true).append(true).open(hp) {
+            let mut opts = fs::OpenOptions::new();
+            opts.create(true).append(true);
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::OpenOptionsExt;
+                opts.mode(0o600);
+            }
+            if let Ok(mut f) = opts.open(hp) {
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::PermissionsExt;
+                    let _ = f.set_permissions(fs::Permissions::from_mode(0o600));
+                }
                 let _ = writeln!(f, "{trimmed}");
             }
         }
@@ -405,6 +442,12 @@ impl ShellState {
         }
         // Ward call syntax like `foo(bar)` should go to the Ward VM.
         if first.contains('(') {
+            return false;
+        }
+        // Literal-leading expressions (`1 > 0`, `[1, 2]`, `{...}`) are Ward
+        // values, not shell commands with redirections.
+        let first_ch = first.chars().next().unwrap_or('\0');
+        if first_ch.is_ascii_digit() || matches!(first_ch, '[' | '{') {
             return false;
         }
         if has_unquoted_shell_op(trimmed) {
@@ -1045,10 +1088,16 @@ impl ShellState {
                 if let Some((k, v)) = joined.split_once('=') {
                     let key = k.trim();
                     let val = v.trim();
-                    if !key.is_empty() {
+                    let key_ok = !key.is_empty()
+                        && !key.contains('=')
+                        && !key.contains('\0')
+                        && !key.chars().any(|c| c.is_whitespace());
+                    if key_ok && !val.contains('\0') {
                         env::set_var(key, val);
                         return Ok(Some(0));
                     }
+                    self.err(&"invalid environment variable name or NUL byte in value");
+                    return Ok(Some(1));
                 }
                 self.err(&"usage: export KEY=VALUE");
                 Ok(Some(1))
@@ -1473,7 +1522,9 @@ fn build_external_command(bin: &str, args: &[String]) -> Command {
     let mut c = if bin.to_ascii_lowercase().ends_with(".ps1") {
         let ps = which_bin("pwsh").unwrap_or_else(|| "powershell".to_string());
         let mut x = Command::new(ps);
-        x.args(["-NoProfile", "-ExecutionPolicy", "Bypass", "-File", bin]);
+        // Respect the system's PowerShell execution policy instead of
+        // forcibly bypassing it.
+        x.args(["-NoProfile", "-File", bin]);
         x.args(args);
         x
     } else {
@@ -1539,6 +1590,10 @@ fn has_unquoted_shell_op(s: &str) -> bool {
                 }
             }
             None => {
+                if ch == '\\' {
+                    i += 2;
+                    continue;
+                }
                 if ch == '\'' || ch == '"' {
                     quote = Some(ch);
                 } else if matches!(ch, '|' | '>' | '<' | ';')
@@ -1696,60 +1751,68 @@ fn tokenize_shell(input: &str, state: &ShellState) -> Result<Vec<RawToken>, Stri
             break;
         }
 
-        // Operators
-        if i + 4 <= chars.len()
-            && chars[i] == '2'
-            && chars[i + 1] == '>'
-            && chars[i + 2] == '&'
-            && chars[i + 3] == '1'
-        {
-            tokens.push(RawToken {
-                text: "2>&1".into(),
-                quoted: false,
-            });
-            i += 4;
-            continue;
-        }
-        if i + 3 <= chars.len() && chars[i] == '2' && chars[i + 1] == '>' && chars[i + 2] == '>' {
-            tokens.push(RawToken {
-                text: "2>>".into(),
-                quoted: false,
-            });
-            i += 3;
-            continue;
-        }
-        if i + 2 <= chars.len() {
-            let two: String = [chars[i], chars[i + 1]].iter().collect();
-            if matches!(two.as_str(), "&&" | "||" | ">>" | "2>") {
+        // Operators (a leading backslash makes the next char a literal argument).
+        if chars[i] != '\\' {
+            if i + 4 <= chars.len()
+                && chars[i] == '2'
+                && chars[i + 1] == '>'
+                && chars[i + 2] == '&'
+                && chars[i + 3] == '1'
+            {
                 tokens.push(RawToken {
-                    text: two,
+                    text: "2>&1".into(),
                     quoted: false,
                 });
-                i += 2;
+                i += 4;
                 continue;
             }
-            if matches!(two.as_str(), ">=" | "<=") {
+            if i + 3 <= chars.len() && chars[i] == '2' && chars[i + 1] == '>' && chars[i + 2] == '>'
+            {
                 tokens.push(RawToken {
-                    text: two,
-                    quoted: true,
+                    text: "2>>".into(),
+                    quoted: false,
                 });
-                i += 2;
+                i += 3;
                 continue;
             }
-        }
-        if matches!(chars[i], '|' | ';' | '>' | '<' | '&') {
-            tokens.push(RawToken {
-                text: chars[i].to_string(),
-                quoted: false,
-            });
-            i += 1;
-            continue;
+            if i + 2 <= chars.len() {
+                let two: String = [chars[i], chars[i + 1]].iter().collect();
+                if matches!(two.as_str(), "&&" | "||" | ">>" | "2>") {
+                    tokens.push(RawToken {
+                        text: two,
+                        quoted: false,
+                    });
+                    i += 2;
+                    continue;
+                }
+                if matches!(two.as_str(), ">=" | "<=") {
+                    tokens.push(RawToken {
+                        text: two,
+                        quoted: true,
+                    });
+                    i += 2;
+                    continue;
+                }
+            }
+            if matches!(chars[i], '|' | ';' | '>' | '<' | '&') {
+                tokens.push(RawToken {
+                    text: chars[i].to_string(),
+                    quoted: false,
+                });
+                i += 1;
+                continue;
+            }
         }
 
         let mut buf = String::new();
         let mut quoted = false;
         while i < chars.len() && !chars[i].is_whitespace() {
             let c = chars[i];
+            if c == '\\' && i + 1 < chars.len() {
+                buf.push(chars[i + 1]);
+                i += 2;
+                continue;
+            }
             if matches!(c, '|' | ';' | '>' | '<' | '&') {
                 break;
             }

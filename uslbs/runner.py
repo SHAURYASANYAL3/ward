@@ -111,34 +111,42 @@ def compute_fingerprint(
 
 
 def run_once(cmd: list[str], cwd: Path, timeout_s: float) -> tuple[int | None, float, str, str, bool]:
-    t0 = time.perf_counter()
-    proc = subprocess.Popen(
-        cmd,
-        cwd=str(cwd),
-        stdout=subprocess.PIPE,
-        stderr=subprocess.PIPE,
-        text=True,
-        encoding="utf-8",
-        errors="replace",
-    )
-    try:
-        out, err = proc.communicate(timeout=timeout_s)
-        ms = (time.perf_counter() - t0) * 1000.0
-        return proc.returncode, ms, out, err, False
-    except subprocess.TimeoutExpired:
-        ms = (time.perf_counter() - t0) * 1000.0
-        if os.name == "nt":
-            subprocess.run(
-                ["taskkill", "/T", "/F", "/PID", str(proc.pid)],
-                capture_output=True,
-            )
-        else:
-            proc.kill()
+    # Fairness: every timed invocation gets a fresh, empty WARD_CACHE_DIR so
+    # Ward never reuses warm compiled bytecode across warmups or reps, and
+    # results are not polluted by the host user's cache. Other runtimes
+    # ignore this variable.
+    with tempfile.TemporaryDirectory(prefix="ward_cold_cache_") as cold_cache:
+        env = os.environ.copy()
+        env["WARD_CACHE_DIR"] = cold_cache
+        t0 = time.perf_counter()
+        proc = subprocess.Popen(
+            cmd,
+            cwd=str(cwd),
+            env=env,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+        )
         try:
-            proc.communicate(timeout=2)
-        except Exception:
-            pass
-        return None, ms, "", "", True
+            out, err = proc.communicate(timeout=timeout_s)
+            ms = (time.perf_counter() - t0) * 1000.0
+            return proc.returncode, ms, out, err, False
+        except subprocess.TimeoutExpired:
+            ms = (time.perf_counter() - t0) * 1000.0
+            if os.name == "nt":
+                subprocess.run(
+                    ["taskkill", "/T", "/F", "/PID", str(proc.pid)],
+                    capture_output=True,
+                )
+            else:
+                proc.kill()
+            try:
+                proc.communicate(timeout=2)
+            except Exception:
+                pass
+            return None, ms, "", "", True
 
 
 def execute_suite(

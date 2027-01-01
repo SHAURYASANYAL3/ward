@@ -4,6 +4,14 @@ Real 30-repetition (`warmups=3, reps=30`) benchmark results from GitHub Actions
 [`benchmark.yml` run `53148013817`](https://github.com/SHAURYASANYAL3/ward/actions/runs/53148013817)
 against release `v0.7.0`.
 
+> **Cold-cache disclosure:** the `v0.7.0` harness did not isolate Ward's bytecode cache
+> (`WARD_CACHE_DIR`), so repeated invocations may have reused warm `.wardc` bytecode from an
+> earlier warmup/rep or the host user cache. Since `0.7.2`, `uslbs/runner.py`,
+> `uslbs/heavy_bench.py`, and `uslbs/blood_compare.py` create a fresh empty `WARD_CACHE_DIR`
+> per timed invocation (outside the timed region), so future runs measure cold-cache startup.
+> The `v0.7.0` numbers below are retained as historical results and are not directly comparable
+> to cold-cache runs.
+
 ## Summary Scores
 
 | Platform | OS | CPU | Ward Score | Norm /100 | Bash | PowerShell (`pwsh`) | Windows PowerShell | Peak RSS (Ward runner) |
@@ -69,3 +77,4 @@ All three jobs passed `SEC-AMB-01` (default blocks ambient `secret.txt` read) fo
 - On Windows, `ward` startup (`6.59 ms`) is essentially at the native C `noop` spawn floor (`6.55 ms`).
 - Peak RSS on POSIX reflects `getrusage(RUSAGE_CHILDREN)` across all benchmarked child processes, not `ward` alone.
 - `nu` and `fish` were not installed on the GitHub-hosted runners.
+- These `v0.7.0` runs may include warm bytecode-cache effects (see cold-cache disclosure above); the Blood comparison could not be run locally because the Blood toolchain is not installed.

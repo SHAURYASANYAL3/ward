@@ -3,13 +3,17 @@
 //! Never trusts stale or tampered cache entries:
 //! - File name is `<cache_dir>/<source_sha256>.wardc`.
 //! - Header stores magic, format version, Ward package version, and `source_sha256`.
-//! - Trailer stores a SHA-256 checksum over the entire preceding byte stream.
+//! - Trailer stores an HMAC-SHA256 tag (per-user cache key) over the preceding bytes.
+//! - The runtime also re-derives capabilities from source and rejects any cached
+//!   capability list that does not match exactly.
 //! - Any mismatch, truncation, or decode error cleanly falls back to recompilation.
 
 use std::collections::HashMap;
 use std::env;
 use std::fs;
+use std::io::Write;
 use std::path::PathBuf;
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use crate::ast::{Cap, CapDecl};
 use crate::crypto;
@@ -44,6 +48,135 @@ fn cache_dir() -> PathBuf {
 
 pub fn cache_path(source_sha256: &str) -> PathBuf {
     cache_dir().join(format!("{}.wardc", source_sha256))
+}
+
+fn hex_val(b: u8) -> Option<u8> {
+    match b {
+        b'0'..=b'9' => Some(b - b'0'),
+        b'a'..=b'f' => Some(b - b'a' + 10),
+        b'A'..=b'F' => Some(b - b'A' + 10),
+        _ => None,
+    }
+}
+
+fn decode_key_hex(s: &str) -> Option<[u8; 32]> {
+    let bytes = s.trim().as_bytes();
+    if bytes.len() != 64 {
+        return None;
+    }
+    let mut out = [0u8; 32];
+    for (i, slot) in out.iter_mut().enumerate() {
+        let hi = hex_val(bytes[i * 2])?;
+        let lo = hex_val(bytes[i * 2 + 1])?;
+        *slot = (hi << 4) | lo;
+    }
+    Some(out)
+}
+
+fn encode_key_hex(key: &[u8; 32]) -> String {
+    let mut out = String::with_capacity(64);
+    for b in key {
+        out.push_str(&format!("{:02x}", b));
+    }
+    out
+}
+
+#[cfg(unix)]
+fn fill_random(out: &mut [u8; 32]) -> bool {
+    fs::File::open("/dev/urandom")
+        .and_then(|mut f| f.read_exact(out))
+        .is_ok()
+}
+
+#[cfg(windows)]
+#[link(name = "bcrypt")]
+extern "system" {
+    fn BCryptGenRandom(
+        h_algorithm: *mut core::ffi::c_void,
+        buffer: *mut u8,
+        len: u32,
+        flags: u32,
+    ) -> i32;
+}
+
+#[cfg(windows)]
+fn fill_random(out: &mut [u8; 32]) -> bool {
+    const BCRYPT_USE_SYSTEM_PREFERRED_RNG: u32 = 2;
+    // SAFETY: buffer points to 32 writable bytes and the system RNG handle is null.
+    unsafe {
+        BCryptGenRandom(
+            std::ptr::null_mut(),
+            out.as_mut_ptr(),
+            out.len() as u32,
+            BCRYPT_USE_SYSTEM_PREFERRED_RNG,
+        ) == 0
+    }
+}
+
+#[cfg(not(any(unix, windows)))]
+fn fill_random(_out: &mut [u8; 32]) -> bool {
+    false
+}
+
+fn new_random_key() -> [u8; 32] {
+    let mut key = [0u8; 32];
+    if fill_random(&mut key) {
+        return key;
+    }
+    // Last-resort fallback: mix available process/clock entropy through SHA-256.
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    let seed = format!(
+        "{}:{}:{}:{:p}",
+        std::process::id(),
+        nanos,
+        key[0],
+        &key as *const _
+    );
+    let hex = crypto::sha256_bytes(seed.as_bytes());
+    decode_key_hex(&hex).unwrap_or([0x5au8; 32])
+}
+
+/// Loads the per-user cache authentication key, creating it with restricted
+/// permissions on first use. Returns `None` when the cache directory cannot be
+/// prepared or the key file is malformed (cache then fails closed to compile).
+fn load_or_create_key() -> Option<[u8; 32]> {
+    let dir = cache_dir();
+    fs::create_dir_all(&dir).ok()?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = fs::set_permissions(&dir, fs::Permissions::from_mode(0o700));
+    }
+    let key_path = dir.join(".cache-key");
+    if let Ok(existing) = fs::read_to_string(&key_path) {
+        return decode_key_hex(&existing);
+    }
+    let key = new_random_key();
+    let hex = encode_key_hex(&key);
+    let mut opts = fs::OpenOptions::new();
+    opts.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600);
+    }
+    match opts.open(&key_path) {
+        Ok(mut f) => {
+            if f.write_all(hex.as_bytes()).is_err() {
+                return None;
+            }
+            let _ = f.sync_all();
+            Some(key)
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+            let existing = fs::read_to_string(&key_path).ok()?;
+            decode_key_hex(&existing)
+        }
+        Err(_) => None,
+    }
 }
 
 #[inline]
@@ -87,7 +220,22 @@ pub fn store(source_sha256: &str, caps: &[CapDecl], compiled: &CompiledProgram) 
         source_sha256,
         std::process::id()
     ));
-    if fs::write(&tmp_path, &bytes).is_ok() && fs::rename(&tmp_path, &final_path).is_err() {
+    let mut opts = fs::OpenOptions::new();
+    opts.write(true).create(true).truncate(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600);
+    }
+    let written = match opts.open(&tmp_path) {
+        Ok(mut f) => f.write_all(&bytes).and_then(|_| f.sync_all()).is_ok(),
+        Err(_) => false,
+    };
+    if written {
+        if fs::rename(&tmp_path, &final_path).is_err() {
+            let _ = fs::remove_file(&tmp_path);
+        }
+    } else {
         let _ = fs::remove_file(&tmp_path);
     }
 }
@@ -96,6 +244,16 @@ pub fn encode(
     source_sha256: &str,
     caps: &[CapDecl],
     compiled: &CompiledProgram,
+) -> Option<Vec<u8>> {
+    let key = load_or_create_key()?;
+    encode_with_key(source_sha256, caps, compiled, &key)
+}
+
+fn encode_with_key(
+    source_sha256: &str,
+    caps: &[CapDecl],
+    compiled: &CompiledProgram,
+    key: &[u8; 32],
 ) -> Option<Vec<u8>> {
     if source_sha256.len() != 64 {
         return None;
@@ -170,8 +328,8 @@ pub fn encode(
         }
     }
 
-    let digest = crypto::sha256_bytes(&buf);
-    buf.extend_from_slice(digest.as_bytes());
+    let tag = crypto::hmac_sha256_hex(key, &buf);
+    buf.extend_from_slice(tag.as_bytes());
     Some(buf)
 }
 
@@ -179,14 +337,23 @@ pub fn decode(
     bytes: &[u8],
     expected_source_sha256: &str,
 ) -> Option<(Vec<CapDecl>, CompiledProgram)> {
+    let key = load_or_create_key()?;
+    decode_with_key(bytes, expected_source_sha256, &key)
+}
+
+fn decode_with_key(
+    bytes: &[u8],
+    expected_source_sha256: &str,
+    key: &[u8; 32],
+) -> Option<(Vec<CapDecl>, CompiledProgram)> {
     if expected_source_sha256.len() != 64 || bytes.len() < MAGIC.len() + 4 + 64 + 64 {
         return None;
     }
     let split = bytes.len() - 64;
     let payload = &bytes[..split];
     let trailer = &bytes[split..];
-    let actual_digest = crypto::sha256_bytes(payload);
-    if !ct_eq(actual_digest.as_bytes(), trailer) {
+    let actual_tag = crypto::hmac_sha256_hex(key, payload);
+    if !ct_eq(actual_tag.as_bytes(), trailer) {
         return None;
     }
 
@@ -680,5 +847,62 @@ impl<'a> Cursor<'a> {
         let n = self.get_u32()? as usize;
         let bytes = self.take(n)?;
         std::str::from_utf8(bytes).ok().map(|s| s.to_string())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::ast::Cap;
+
+    fn tiny_program() -> CompiledProgram {
+        CompiledProgram {
+            fn_indices: HashMap::new(),
+            structs: HashMap::new(),
+            num_globals: 0,
+            fns: vec![CompiledFn {
+                code: vec![Op::Return],
+                num_locals: 0,
+                arity: 0,
+            }],
+        }
+    }
+
+    #[test]
+    fn cache_hmac_binds_key_caps_and_source() {
+        let source = crypto::sha256_hex("print(1)");
+        let compiled = tiny_program();
+        let caps = vec![CapDecl {
+            cap: Cap::EnvRead("HOME".into()),
+        }];
+        let key = [7u8; 32];
+        let bytes = encode_with_key(&source, &caps, &compiled, &key).unwrap();
+        let (decoded_caps, _) = decode_with_key(&bytes, &source, &key).unwrap();
+        assert_eq!(decoded_caps, caps);
+
+        // A different per-user key (e.g. a cache forged by another user) is rejected.
+        assert!(decode_with_key(&bytes, &source, &[8u8; 32]).is_none());
+        // A different source digest is rejected even with the right key.
+        let other = crypto::sha256_hex("print(2)");
+        assert!(decode_with_key(&bytes, &other, &key).is_none());
+        // Any payload bit flip invalidates the HMAC.
+        let mut tampered = bytes.clone();
+        tampered[bytes.len() / 2] ^= 0x01;
+        assert!(decode_with_key(&tampered, &source, &key).is_none());
+        // Any trailer bit flip invalidates the HMAC.
+        let mut trailer = bytes.clone();
+        let last = trailer.len() - 1;
+        trailer[last] ^= 0x01;
+        assert!(decode_with_key(&trailer, &source, &key).is_none());
+
+        // Even a validly HMAC'd entry for the same source can carry a different
+        // capability list; the runtime compares decoded caps to caps re-derived
+        // from source and refuses to use bytecode when they differ.
+        let forged_caps = vec![CapDecl {
+            cap: Cap::FsRead(".".into()),
+        }];
+        let forged = encode_with_key(&source, &forged_caps, &compiled, &key).unwrap();
+        let (decoded_forged, _) = decode_with_key(&forged, &source, &key).unwrap();
+        assert_ne!(decoded_forged, caps);
     }
 }

@@ -9,7 +9,7 @@
 A capability-based automation scripting language and bytecode VM written in pure Rust `std` — built for explicit permissions, dry-run inspection, and predictable execution.
 
 [![CI](https://github.com/SHAURYASANYAL3/ward/actions/workflows/ci.yml/badge.svg)](https://github.com/SHAURYASANYAL3/ward/actions/workflows/ci.yml)
-![Version](https://img.shields.io/badge/version-0.7.0-2563eb)
+![Version](https://img.shields.io/badge/version-0.7.2-2563eb)
 ![License](https://img.shields.io/badge/license-MIT-16a34a)
 ![Dependencies](https://img.shields.io/badge/cargo%20deps-0%20(std%20only)-16a34a)
 ![CI Matrix](https://img.shields.io/badge/CI-Windows%20%7C%20Linux%20%7C%20macOS-0f172a)
@@ -24,7 +24,7 @@ A capability-based automation scripting language and bytecode VM written in pure
 
 **WARD** is an early-stage, security-oriented automation scripting language implemented in Rust with zero external Cargo dependencies. It pairs a statically checked bytecode compiler and stack-based virtual machine with **deny-by-default capability declarations**, **typed process argument lists**, **built-in `--dry-run` preview**, and **bounded native concurrency** (`par.*`).
 
-**Development status:** `0.7.0` (active pre-`1.0` development; not yet tagged `v1.0.0`). Automated CI covers `ubuntu-latest`, `macos-latest`, and `windows-latest`. WARD is **not** a production-certified sandbox and has not undergone an external third-party security audit.
+**Development status:** `0.7.2` (active pre-`1.0` development; not yet tagged `v1.0.0`; `0.8` is held back until Ward has a realistic chance of fully replacing PowerShell for the project's workflows). Automated CI covers `ubuntu-latest`, `macos-latest`, and `windows-latest`. WARD is **not** a production-certified sandbox, has no real production-user validation yet, and has not undergone an external third-party security audit.
 
 > **Read before relying on WARD:** [Known Limitations](KNOWN_LIMITATIONS.md) · [Security Model & Threat Boundaries](WARD_SECURITY_MODEL.md) · [Bash / PowerShell → Ward Cheat Sheet](docs/CHEAT_SHEET.md)
 
@@ -66,7 +66,7 @@ ward version
 
 Expected output:
 ```text
-ward 0.7.0
+ward 0.7.2
 ```
 
 ### First Program
@@ -84,7 +84,7 @@ ward run --allow-fs-read ./src --allow-env WARD_MODE examples/status.ward
 
 ## Verified Examples
 
-All examples below use actual implemented `0.7.0` syntax verified by `tests/cli.rs`, `tests/real_world.rs`, and `examples/real_world/`.
+All examples below use actual implemented `0.7.2` syntax verified by `tests/cli.rs`, `tests/real_world.rs`, `tests/audit_hardening.rs`, and `examples/real_world/`.
 
 ### 1. Hello World & Variables
 ```ward
@@ -146,7 +146,7 @@ try {
   print("caught:" + e)
 }
 ```
-Expected output: `caught:division by zero`. Capability denials (`[cap]`), resource limits (`[limit]`), and `exit(code)` **cannot** be caught by `try/catch`.
+Expected output: `caught:division by zero`. Capability denials (`[cap]`), resource limits (`[limit]`), assertion failures (`[assert]`), and `exit(code)` **cannot** be caught by `try/catch` (including from `par.*` workers).
 
 ### 5. Bounded Parallel Execution (`par.map`, `par.filter`, `par.exec`)
 ```ward
@@ -175,7 +175,7 @@ ward eval [flags] <code> [-- <args>...]
 ward run  [flags] <script.ward> [-- <args>...]
 ```
 
-Flags for `run` / `eval`: `--dry-run`, `--allow-all`, `--time`, `--exec-timeout-ms <ms>`, `--max-steps <n>` (default 5,000,000; hard cap 5,000,000,000), `--appcontainer`, `--unix-sandbox`, `--allow-fs-read <path>`, `--allow-fs-write <path>`, `--allow-env <key>`, `--allow-env-pass <key>`, `--allow-net <host>`, `--allow-exec <bin>`.
+Flags for `run` / `eval`: `--dry-run`, `--allow-all`, `--time`, `--exec-timeout-ms <ms>`, `--max-steps <n>` (default 5,000,000; hard cap 5,000,000,000), `--max-wall-ms <ms>` (default 60,000; hard cap 86,400,000), `--max-fs-read-mb <n>`, `--max-exec-output-mb <n>`, `--verify-sha256 <hex>`, `--appcontainer`, `--unix-sandbox`, `--allow-fs-read <path>`, `--allow-fs-write <path>`, `--allow-env <key>`, `--allow-env-pass <key>`, `--allow-net <host>`, `--allow-net-serve <port>`, `--allow-proc-read`, `--allow-proc-kill`, `--allow-exec <bin>`. The sandbox flags are opt-in and fail closed when the backend is unavailable. See [`docs/CLI_REFERENCE.md`](docs/CLI_REFERENCE.md).
 
 ---
 
@@ -195,10 +195,10 @@ flowchart LR
     EFF --> OS["Host OS"]
 ```
 
-- **Frontend:** Hand-written tokenizer (`src/lexer.rs`) with `line:col` spans, recursive-descent parser (`src/parser.rs`) producing typed AST nodes (`src/ast.rs`), and static checker (`src/checker.rs`) validating top-only `allow` headers, arity, duplicate functions, `return` placement, and loop-only `break`/`continue`.
-- **Compiler & VM (`src/vm.rs`):** Compiles AST directly to stack-based bytecode (`Op`) with integer-indexed local and global slots (no per-call `HashMap` lookups). Supports checked `i64` arithmetic, `try/catch` handler frames, and cooperative cancellation via `AtomicBool`. There is no separate IR or native machine-code backend yet.
-- **Runtime Modules:** Pure JSON parser/serializer (`src/json.rs`) and pure FIPS 180-4 SHA-256 (`src/crypto.rs`).
-- **Effects Gate (`src/effects.rs`):** Central read-only trust boundary shared by the main VM and `par.*` worker threads. Enforces canonicalized component-wise path checks, symlink skipping during `fs.glob`, SSRF IP validation on `http.get`, minimal child env (`env_clear()`), `4 MB` stdout/stderr capture limits, and execution timeouts.
+- **Frontend:** Hand-written tokenizer (`src/lexer.rs`) with `line:col` spans, recursive-descent parser (`src/parser.rs`, nesting depth cap 128, duplicate struct/field rejection) producing typed AST nodes (`src/ast.rs`), and static checker (`src/checker.rs`) validating top-only `allow` headers, arity (including closures in locals/arguments), duplicate functions/structs, `return` placement, and loop-only `break`/`continue`.
+- **Compiler & VM (`src/vm.rs`):** Compiles AST directly to stack-based bytecode (`Op`) with integer-indexed local and global slots (no per-call `HashMap` lookups), behind an HMAC-authenticated `.wardc` cache. Supports checked `i64` arithmetic, floats, closures, structs, `try/catch` handler frames, and cooperative cancellation via `AtomicBool`. A shared `RunBudget` (atomic step counter + wall-clock deadline) spans top-level eval, callbacks, and `par.*` workers. There is no separate IR or native machine-code backend beyond the partial AOT C backend (`src/codegen_c.rs`).
+- **Runtime Modules:** Pure JSON parser/serializer with finite floats (`src/json.rs`), pure FIPS 180-4 SHA-256 + HMAC-SHA256 (`src/crypto.rs`), linear-time NFA regex subset (`src/regex.rs`), local imports (`src/modules.rs`), local package registry/lockfile (`src/registry.rs`), gradual typechecker (`src/typecheck.rs`), formatter/linter/LSP (`src/fmt.rs`, `src/lint.rs`, `src/lsp.rs`), and test runner (`src/testing.rs`).
+- **Effects Gate (`src/effects.rs`):** Central read-only trust boundary shared by the main VM and `par.*` worker threads. Enforces canonicalized component-wise path checks, symlink skipping during `fs.glob`, SSRF IP validation on `http.get`, minimal child env (`env_clear()`), `4 MB` stdout/stderr capture limits, execution timeouts, and fail-closed opt-in OS wrappers (`--unix-sandbox` / `--appcontainer`). On Unix, children run in their own process group and timeouts kill the group with bounded pipe drains.
 
 ### Trust-Boundary & Execution Flow
 
@@ -249,21 +249,25 @@ See [CONCURRENCY.md](CONCURRENCY.md) for verified examples and cancellation sema
 > [!IMPORTANT]
 > **Three distinct layers — do not conflate them:**
 > - **A. Language-level capability enforcement (Implemented):** WARD restricts what *its own runtime builtins* can access (`fs.*`, `env.*`, `http.get`, `exec`).
-> - **B. OS-level process isolation (Not implemented):** WARD does not yet wrap execution in Landlock/seccomp/namespaces (Linux), AppContainer/Job Objects (Windows), or sandbox profiles (macOS).
-> - **C. Child-process security (Host OS bound):** Once `allow exec("python")` is granted, that child binary runs with the OS user's permissions.
+> - **B. OS-level process isolation (Opt-in wrappers, not default):** `--appcontainer` (Windows AppContainer + Job Objects) and `--unix-sandbox` (Linux bubblewrap / macOS Seatbelt) wrap `exec` children when explicitly requested and **fail closed** if the backend is unavailable. There is no direct Landlock/seccomp syscall backend yet, and default execution is not OS-isolated.
+> - **C. Child-process security (Host OS bound):** Once `allow exec("python")` is granted, that child binary runs with the OS user's permissions (unless an opt-in sandbox wrapper is active).
 
-### Controls Implemented in `0.7.0`
+### Controls Implemented in `0.7.2`
 - **Deny-by-default:** Scripts with declared capabilities fail closed unless `--dry-run`, `--allow-all`, or matching `--allow-*` flags are supplied.
-- **Filesystem:** Component-wise `Path::starts_with` after canonicalization (blocks `../` traversal and `./src` vs `./src2` prefix collisions). `fs.glob` uses `fs::symlink_metadata()` and skips symlinks.
-- **Networking (`http.get`):** Exact host allowlist plus resolved IP validation (`is_disallowed_ssrf_ip`) blocking loopback, private, link-local, unspecified, multicast, broadcast, and IPv6 ULA/link-local addresses unless that exact literal IP is explicitly allowed. Plain `http://` only; `https://` returns an explicit error.
-- **Process execution:** Direct `Command::new(bin).args(args)` (no `sh -c` / `cmd /c`), `env_clear()` with minimal OS vars plus explicit `allow env.pass(...)`, per-call/default timeout with Windows `taskkill /T /F /PID` process-tree cleanup, and `4 MB` per-stream stdout/stderr capture caps.
-- **Resource & error limits:** `MAX_STEPS = 5_000_000`, `MAX_CALL_DEPTH = 64`, `MAX_WORKERS_CAP = 64`, `MAX_RANGE_LEN = 1_000_000`, `MAX_SLEEP_MS = 60_000`. `cap`, `limit`, and `exit(code)` bypass `try/catch`.
+- **Filesystem:** Component-wise `Path::starts_with` after canonicalization (blocks `../` traversal and `./src` vs. `./src2` prefix collisions). `fs.glob` uses `fs::symlink_metadata()` and skips symlinks. Lockfile package paths must stay inside the project root; symlinks are rejected in vendored package collection, and vendored SHA-256 is verified before import.
+- **Networking (`http.get`):** Exact host allowlist plus resolved IP validation (`is_disallowed_ssrf_ip`) blocking loopback, private, link-local, unspecified, multicast, broadcast, and IPv6 ULA/link-local addresses unless that exact literal IP is explicitly allowed. Plain `http://` only; `https://` returns an explicit error. `http.serve` binds loopback only and uses traversal/symlink-safe static file serving.
+- **Process execution:** Direct `Command::new(bin).args(args)` (no `sh -c` / `cmd /c`), `env_clear()` with minimal OS vars plus explicit `allow env.pass(...)`, per-call/default timeout with Windows `taskkill /T /F /PID` process-tree cleanup (Unix process-group kill), and `4 MB` per-stream stdout/stderr capture caps.
+- **Resource & error limits (`0.7.2`):** One shared absolute step budget (`--max-steps`, default 5,000,000, hard cap 5,000,000,000) and wall-clock deadline (`--max-wall-ms`, default 60,000 ms, hard cap 86,400,000 ms) across eval, callbacks, and `par.*` workers; parser/value nesting cap 128; callback re-entry cap 16; nested `par.*` rejected; active `par.*` workers globally capped; `MAX_CALL_DEPTH = 64`; `MAX_RANGE_LEN = 1_000_000`; `MAX_SLEEP_MS = 60_000`; `MAX_STRING_BYTES = 16 MB`. `cap`, `limit`, `assert`, and `exit(code)` bypass `try/catch`; `exit()` is restricted to `0..=255`.
+- **Bytecode cache integrity (`0.7.2`):** `.wardc` entries are HMAC-SHA256 authenticated with a per-user key (`.cache-key`, mode 0600 on Unix); Ward parses source and re-derives capabilities before accepting cached bytecode. Tampered/stale entries fall back to recompilation.
+- **REPL hardening (`0.7.2`):** `~/.ward_profile` loads only when `WARD_PROFILE` opts in (`1`/`true`/`yes`/`on` or an explicit path); history file is mode 0600 on Unix; `export` rejects malformed keys/NUL; backslash escaping and `1 > 0`-style routing are fixed; `.ps1` respects system execution policy; REPL catches panics per line.
+- **Imports/packages:** only the entry script may declare `allow`; imported modules declaring capabilities are rejected; lockfile path/checksum rules enforced at runtime (`src/modules.rs`, `src/registry.rs`).
 
 ### Known Security Limitations
 - **Filesystem TOCTOU:** Canonicalization before opening is not race-free against concurrent filesystem mutation; kernel-level handle-relative opens (`openat2` / equivalents) are not implemented yet.
 - **No TLS (`https://`):** Plain HTTP provides no confidentiality or server authentication.
+- **No external audit or production validation:** Ward has not undergone an independent security audit, formal verification, or real production-user validation.
 - **Dry-run is a preview, not a sandbox.**
-- **No external penetration test or formal verification has been performed.**
+- **Remaining gaps:** no SQL/SQLite engine, partial AOT C backend (no closures/structs/collections), no Wasm target; the Linux direct Landlock/seccomp backend is not implemented (optional `bwrap` only); Blood comparison was not run locally because the Blood toolchain is missing.
 
 Full details: [WARD_SECURITY_MODEL.md](WARD_SECURITY_MODEL.md) and [KNOWN_LIMITATIONS.md](KNOWN_LIMITATIONS.md).
 
@@ -273,58 +277,56 @@ Full details: [WARD_SECURITY_MODEL.md](WARD_SECURITY_MODEL.md) and [KNOWN_LIMITA
 
 | Feature | Status | Evidence |
 | :--- | :--- | :--- |
-| Lexer, recursive-descent parser, AST | Implemented | `src/lexer.rs`, `src/parser.rs`, `src/ast.rs`, `tests/cli.rs` |
-| Static checker (caps, arity, loop/return) | Implemented | `src/checker.rs`, `tests/cli.rs` |
-| Bytecode compiler & stack VM | Implemented | `src/vm.rs`, `tests/cli.rs` |
+| Lexer, recursive-descent parser, AST | Implemented (depth cap 128, duplicate struct rejection) | `src/lexer.rs`, `src/parser.rs`, `src/ast.rs`, `tests/audit_hardening.rs` |
+| Static checker (caps, arity, closures, loop/return) | Implemented | `src/checker.rs`, `tests/cli.rs`, `tests/audit_hardening.rs` |
+| Bytecode compiler & stack VM (checked ints, floats, closures, structs) | Implemented | `src/vm.rs`, `tests/cli.rs` |
 | Capability permissions & granular CLI flags | Implemented | `src/effects.rs`, `src/main.rs`, `tests/cli.rs` |
 | `--dry-run` preview & `ward caps` audit | Implemented | `src/effects.rs`, `src/main.rs`, `tests/cli.rs` |
-| Filesystem ops (`read`/`write`/`append`/`list`/`exists`/`stat`/`glob`/`mkdir`/`copy`/`move`/`delete`) | Implemented | `src/effects.rs`, `tests/cli.rs`, `tests/real_world.rs` |
-| Pure JSON (`parse`/`stringify`, integers only) | Implemented | `src/json.rs`, `tests/cli.rs` |
-| Pure SHA-256 (`crypto.sha256`) | Implemented | `src/crypto.rs`, FIPS 180-4 vector in `tests/cli.rs` |
+| Filesystem ops (`read`/`write`/`append`/`read_chunk`/`write_bytes`/`list`/`exists`/`stat`/`glob`/`mkdir`/`copy`/`move`/`delete`) | Implemented | `src/effects.rs`, `tests/cli.rs`, `tests/real_world.rs` |
+| Pure JSON (`parse`/`stringify`, finite floats) | Implemented | `src/json.rs`, `tests/cli.rs` |
+| Pure SHA-256 + HMAC-SHA256 | Implemented | `src/crypto.rs`, RFC vectors in `tests/audit_hardening.rs` |
+| Regex (linear-time Thompson NFA subset) | Implemented | `src/regex.rs`, `tests/cli.rs` |
+| Local modules/imports | Partially implemented | `src/modules.rs` (local files + lockfile packages; no remote registry) |
+| Local package registry + lockfile | Implemented (local only) | `src/registry.rs`, `tests/tooling_roadmap.rs`, `tests/audit_hardening.rs` |
 | `exec`, `exec_timeout`, `par.exec` | Implemented | `src/effects.rs`, `src/vm.rs`, `tests/cli.rs` |
-| `par.map`, `par.map_limit`, `par.map_timeout`, `par.filter` | Implemented | `src/vm.rs`, `tests/cli.rs` |
+| `par.map`, `par.map_limit`, `par.map_timeout`, `par.filter` | Implemented | `src/vm.rs`, `tests/cli.rs`, shared budgets in `tests/audit_hardening.rs` |
 | Plain HTTP client (`http.get`) with SSRF IP guard | Partially implemented | `src/effects.rs`, `tests/cli.rs` (no HTTPS/TLS) |
-| Interactive REPL (`ward` / `ward repl`) | Partially implemented | `src/main.rs` (line-based; no history/tab-complete/grant flags) |
-| USLBS benchmark suite | Implemented | `uslbs/`, `uslbs/tests/test_uslbs.py` |
-| Floating-point numbers | Not implemented | `src/json.rs`, `KNOWN_LIMITATIONS.md` |
-| Module / import system | Not implemented | `KNOWN_LIMITATIONS.md` |
-| Regex engine | Not implemented | `KNOWN_LIMITATIONS.md` |
-| OS-level sandboxing (Landlock / AppContainer) | Planned | `WARD_SECURITY_MODEL.md` |
-| Intermediate Representation (IR) & LSP / formatter | Planned | Roadmap below |
+| Loopback HTTP server (`http.serve`) | Implemented | `src/effects.rs`, live client test in `tests/audit_hardening.rs` |
+| Interactive REPL (`ward` / `ward repl`) | Implemented on Windows raw console; line-based elsewhere | `src/shell.rs`, `src/main.rs` history/completion/profile opt-in (see `KNOWN_LIMITATIONS.md`) |
+| `ward test` runner (unit + property, mocked effects) | Implemented | `src/testing.rs`, `tests/tooling_roadmap.rs` |
+| Gradual type checker (`ward typecheck`) | Opt-in, conservative | `src/typecheck.rs`, `tests/tooling_roadmap.rs` |
+| Formatter / linter / LSP | Implemented (single-document LSP) | `src/fmt.rs`, `src/lint.rs`, `src/lsp.rs`, `tests/tooling_roadmap.rs` |
+| AOT C backend (`ward build`) | Partial | `src/codegen_c.rs`, `tests/perf_cache_build.rs`, `tests/audit_hardening.rs` |
+| OS child isolation (`--appcontainer`, `--unix-sandbox`) | Opt-in wrappers, fail-closed; Linux direct Landlock/seccomp not implemented | `src/win_sandbox.rs`, `src/unix_sandbox.rs`, `src/effects.rs`, `tests/audit_hardening.rs` |
+| Intermediate Representation (IR), Wasm target, SQL/SQLite, TLS | Not implemented | `KNOWN_LIMITATIONS.md` |
 
 ---
 
 ## Testing and Quality Assurance
 
-- **Rust tests:** `cargo test` (`tests/cli.rs` + `tests/real_world.rs`) — **27/27 passing** locally and on GitHub Actions CI (`ubuntu-latest`, `macos-latest`, `windows-latest`, including `#[cfg(unix)] fs_glob_skips_symlink_escape`).
+- **Rust tests:** `cargo test` covers `tests/cli.rs`, `tests/real_world.rs`, `tests/tooling_roadmap.rs`, `tests/perf_cache_build.rs`, `tests/audit_hardening.rs`, `tests/security.rs`, and `tests/shell_and_platform.rs` (including `#[cfg(unix)]` tests). Internal unit tests cover crypto vectors and cache HMAC integrity.
 - **Formatting & lint:** `cargo fmt --all -- --check` and `cargo clippy --all-targets -- -D warnings` enforced in [`.github/workflows/ci.yml`](.github/workflows/ci.yml).
-- **Latest green CI run:** [run `52924301652`](https://github.com/SHAURYASANYAL3/ward/actions/runs/52924301652) (`8c5ce21`: Ubuntu 30s, macOS 43s, Windows 53s).
+- **CI matrix:** `ubuntu-latest`, `macos-latest`, and `windows-latest` plus `ward check` across `examples/**/*.ward`. See the Actions tab for the latest run details.
 - **USLBS framework tests:** `python -m unittest discover -s uslbs/tests -v`.
 
 ---
 
 ## Performance and Benchmarks
 
-The repository includes **USLBS** (`uslbs/`), a reproducible Python stdlib benchmark suite. All numbers below are **hardware-specific Windows measurements from Ward `0.5.0`** (30 repetitions, 3 warmups, 20k log lines, 300 tree files, 1k JSON records) — prior to the `0.6.0` security hardening changes. Re-run `uslbs/runner.py` on your own hardware before drawing conclusions.
+The repository includes **USLBS** (`uslbs/`), a reproducible Python stdlib benchmark suite. Reports and raw samples live under `uslbs/results_050_full/`, `uslbs/results_heavy/`, and [`docs/BENCHMARKS_070.md`](docs/BENCHMARKS_070.md). Re-run `uslbs/runner.py` or `uslbs/heavy_bench.py` on your own hardware before drawing conclusions.
 
-- **Environment:** Windows 11 Pro 10.0.26300, Intel i5-11260H (12 logical), 7.7 GB RAM.
-- **Full report & raw samples:** [`uslbs/results_050_full/report.md`](uslbs/results_050_full/report.md) · [`raw_samples.csv`](uslbs/results_050_full/raw_samples.csv) · [`report.json`](uslbs/results_050_full/report.json).
+Cross-OS `v0.7.0` GitHub Actions summary (30 reps, 3 warmups):
 
-| Benchmark ID | Ward 0.5.0 | Nushell 0.118 | Bash 5.3 | pwsh 7.7 | PS 5.1 |
-| :--- | ---: | ---: | ---: | ---: | ---: |
-| `STR-01` Startup | 27.79 ms | 50.35 ms | 64.81 ms | 468.41 ms | 313.73 ms |
-| `RTM-01` Loop 1..5000 | 25.49 ms | 48.43 ms | 87.90 ms | 484.06 ms | 312.97 ms |
-| `CPU-01` `fib(18)` | 23.56 ms | 64.25 ms | 257.61 ms | 645.99 ms | 839.67 ms |
-| `FS-01` File lifecycle | 29.84 ms | unsupported | 324.06 ms | 544.41 ms | 355.73 ms |
-| `PRC-01` `git --version` | 103.94 ms | 136.78 ms | 132.07 ms | 400.85 ms | 312.57 ms |
-| `JSN-01` JSON parse | 26.49 ms | 61.29 ms | unsupported | 549.27 ms | 435.59 ms |
-| `ERR-01` Error recovery | 27.39 ms | 61.96 ms | 116.70 ms | 511.11 ms | 321.36 ms |
-| `TXT-01` Log scan (20k) | 42.64 ms | 77.62 ms | 164.44 ms | 485.08 ms | 337.78 ms |
-| `PIP-01` Glob `*.rs` (300) | 40.06 ms | 69.52 ms | 186.87 ms | 588.41 ms | 386.48 ms |
-| `DAT-01` JSON filter (1k) | 30.31 ms | 62.91 ms | unsupported | 598.32 ms | 441.41 ms |
-| `CON-01` Parallel 4×50 ms | 77.13 ms | 100.06 ms | 308.72 ms | 605.84 ms | unsupported |
+| Platform | Ward Score | Bash | PowerShell (`pwsh`) | Windows PowerShell |
+| --- | ---: | ---: | ---: | ---: |
+| Ubuntu (`ubuntu-latest`) | 79.84/80 | 41.96/80 | 25.16/80 | unavailable |
+| macOS (`macos-latest`) | 80.0/80 | 42.03/80 | 26.03/80 | 24.69/80 |
+| Windows (`windows-latest`) | 80.0/80 | 28.56/80 | 26.44/80 | 25.31/80 |
 
-*Caveats:* Memory RSS is reported as `N/A` on Windows via Python stdlib. Linux and macOS USLBS benchmark runs have not been executed yet.
+*Caveats:*
+- The `v0.7.0` harness did not isolate `WARD_CACHE_DIR`, so repeated invocations may have reused warm `.wardc` bytecode. Since `0.7.2`, `uslbs/runner.py`, `uslbs/heavy_bench.py`, and `uslbs/blood_compare.py` give every timed invocation a fresh empty `WARD_CACHE_DIR` (cold cache), so newer numbers are not directly comparable to the `v0.7.0` table above.
+- Older Windows-only `v0.5.0` numbers are historical and remain in [`uslbs/results_050_full/report.md`](uslbs/results_050_full/report.md).
+- Memory RSS is reported as `N/A` on Windows via Python stdlib. Blood comparison was not run locally because the Blood toolchain is not installed.
 
 ---
 
@@ -332,10 +334,10 @@ The repository includes **USLBS** (`uslbs/`), a reproducible Python stdlib bench
 
 No fixed release dates are promised; milestones advance on verified engineering completion.
 
-1. **Implemented (`0.2–0.6`):** Bytecode VM, capability engine, `--dry-run`, granular grants, JSON, plain HTTP with SSRF IP guard, SHA-256, `try/catch`, bounded `par.*` concurrency, `fs.glob` symlink defense, `exec` output caps, cross-platform CI.
-2. **Current focus (`0.6.x–0.7`):** Parser/lexer fuzzing, adversarial filesystem/network tests, handle-relative TOCTOU hardening, dogfooding on daily scripts.
-3. **Planned (`0.8–0.9`):** Stable Intermediate Representation (IR), module/import system, optional TLS for `https://`, floats, improved REPL & developer tooling (formatter, linter, LSP).
-4. **Long-term research (`0.10+`):** OS-enforced isolation backends (Landlock/seccomp, AppContainer/Job Objects, macOS Sandbox), package ecosystem with integrity checks, `1.0` specification after independent security review.
+1. **Implemented (`0.2-0.7.2`):** Bytecode VM, capability engine, `--dry-run`, granular grants, JSON (with floats), plain HTTP with SSRF guard, `http.serve`, SHA-256/HMAC, regex subset, `try/catch`, bounded `par.*` concurrency with shared budgets, `fs.glob` symlink defense, `exec` output caps, cross-platform CI, modules/imports, local package registry/lockfile, `ward test`, `ward typecheck`, `fmt`/`lint`/LSP, partial AOT C backend, opt-in fail-closed Windows AppContainer / Unix sandbox wrappers, authenticated bytecode cache, REPL hardening, and audit regression tests.
+2. **Current focus (`0.7.x`):** Independent external security audit, adversarial filesystem/network tests, handle-relative TOCTOU hardening, cold-cache benchmark reruns, Blood comparison when the toolchain is available, and dogfooding on daily scripts.
+3. **Planned (`0.8+`):** Held on the `0.7.x` line until Ward has a realistic chance of fully replacing PowerShell for the project's workflows. Candidates: optional TLS for `https://`, SQL/SQLite integration, direct Landlock/seccomp backend on Linux, full AOT coverage, Wasm target, IR, and further REPL/tooling parity.
+4. **Long-term research (`1.0`):** Independent security review, production-user validation, and a stable specification.
 
 ---
 
@@ -348,22 +350,36 @@ ward/
 │   ├── main.rs                # CLI, granular grants, REPL
 │   ├── ast.rs                 # Span, WardError, Cap, AST enums
 │   ├── lexer.rs               # Tokenizer with line:col spans
-│   ├── parser.rs              # Recursive-descent parser
+│   ├── parser.rs              # Recursive-descent parser (depth guard)
 │   ├── checker.rs             # Static capability/arity/control checks
 │   ├── effects.rs             # Single side-effect & policy gate
-│   ├── json.rs                # Pure JSON parser & serializer
-│   ├── crypto.rs              # Pure FIPS 180-4 SHA-256
-│   └── vm.rs                  # Bytecode compiler, stack VM, par.* engine
+│   ├── json.rs                # Pure JSON parser & serializer (floats)
+│   ├── crypto.rs              # Pure SHA-256 + HMAC-SHA256
+│   ├── regex.rs               # Linear-time NFA regex subset
+│   ├── vm.rs                  # Bytecode compiler, stack VM, par.* engine
+│   ├── cache.rs               # HMAC-authenticated .wardc bytecode cache
+│   ├── modules.rs             # Local/package import expansion
+│   ├── registry.rs            # Local package registry + lockfile
+│   ├── parser.rs, typecheck.rs, testing.rs, lsp.rs, fmt.rs, lint.rs
+│   ├── codegen_c.rs           # Partial AOT C backend
+│   ├── shell.rs               # Interactive shell tokenizer/builtins
+│   └── win_sandbox.rs, unix_sandbox.rs, sandbox.rs
 ├── tests/
 │   ├── cli.rs                 # Integration & security tests
-│   └── real_world.rs          # Repeatable real-world regression tests
+│   ├── real_world.rs          # Repeatable real-world regression tests
+│   ├── audit_hardening.rs     # Audit regressions (budgets, cache, lockfile, REPL)
+│   ├── tooling_roadmap.rs     # test runner, typecheck, LSP, registry
+│   ├── perf_cache_build.rs    # cache integrity, AOT emit/build
+│   ├── security.rs            # sandbox report & capability tests
+│   └── shell_and_platform.rs  # shell/platform behavior
 ├── examples/                  # Sample & real-world .ward scripts
+├── docs/                      # CLI reference, benchmark reports, cheat sheet, spec
 ├── uslbs/                     # Cross-shell benchmark framework & reports
 ├── WARD_SECURITY_MODEL.md     # Threat model & findings status
 ├── KNOWN_LIMITATIONS.md       # Source-verified limits
 ├── CONCURRENCY.md             # par.* guide & guarantees
 ├── CHANGELOG.md               # Release history
-└── MIGRATION_040_TO_050.md    # Upgrade & rollback guide
+└── MIGRATION_040_TO_050.md    # Historical upgrade guide
 ```
 
 ---
@@ -387,18 +403,18 @@ ward/
 ---
 
 <details>
-<summary><h2>AI Agent Reference (Compact Spec — Ward 0.7.0)</h2></summary>
+<summary><h2>AI Agent Reference (Compact Spec - Ward 0.7.2)</h2></summary>
 
-- **Hard rules:** newline-delimited (no `;`); `"""..."""` multi-line raw strings supported; `i64` only (no floats); no implicit coercion (`+` is int+int or str+str); no string interpolation; all `allow ...` headers must precede all statements; `let` is immutable unless `let mut`; `par.*` takes string function name `"fn_name"` (no closures); `//` line comments only.
+- **Hard rules:** newline-delimited (no `;`); `"""..."""` multi-line raw strings supported; `i64` integers plus finite `f64` floats (no implicit coercion; `+` is int+int/float+float/str+str); no string interpolation; all `allow ...` headers must precede all statements, only in the entry file (imported modules may not declare capabilities); `let` is immutable unless `let mut`; closures `|x| ...` and structs are VM-only; `par.*` takes a string function name `"fn_name"` and rejects nested `par.*`; `//` line comments only.
 - **Capabilities:** `allow fs.read("<p>")`, `allow fs.write("<p>")`, `allow env.read("<KEY>")`, `allow env.pass("<KEY>")`, `allow net.get("<host>")`, `allow net.serve("<port>")`, `allow proc.read("*")`, `allow proc.kill("*")`, `allow exec("<bin>")`.
-- **Types:** `int`, `bool`, `string`, `list`, `map`, `result` (`{ ok, code, stdout, stderr }`), `null`. Prebound global: `args` (immutable `list<string>`).
-- **Pure builtins:** `print(...)`, `len(x)`, `exit(code)`, `range(n|[a,b])`, `cwd()`, `which(bin)`, `json.parse(s)`, `json.stringify(v)`, `crypto.sha256(s)`, `time.now()`, `time.sleep(ms)`, `path.join(a,b)`, `path.dirname(p)`, `path.basename(p)`, `path.ext(p)`, `path.abs(p)`.
-- **Gated builtins:** `fs.read`, `fs.write`, `fs.append`, `fs.list`, `fs.exists`, `fs.stat`, `fs.glob`, `fs.mkdir`, `fs.copy`, `fs.move`, `fs.delete`, `env.get`, `http.get`, `http.serve(dir, port)` *(loopback `127.0.0.1` only, traversal/symlink-safe)*, `proc.list()` -> `[{pid, name}]`, `proc.kill(pid)` -> `bool`, `exec(bin, [args])`, `exec_timeout(bin, [args], ms)`.
-- **CLI stdin eval:** `ward eval -` reads code from stdin (avoids PowerShell quote stripping).
+- **Types:** `int`, `float`, `bool`, `string`, `list`, `map`, `struct`, `closure`, `result` (`{ ok, code, stdout, stderr }`), `null`. Prebound global: `args` (immutable `list<string>`).
+- **Pure builtins:** `print(...)`, `len(x)`, `exit(code: 0..=255)`, `range(n|[a,b])`, `cwd()`, `which(bin)`, `json.parse(s)`, `json.stringify(v)`, `crypto.sha256(s)`, `regex.match/find/find_all/replace`, `assert`, `assert_eq`, `assert_ne`, `time.now()`, `time.sleep(ms)`, `path.join(a,b)`, `path.dirname(p)`, `path.basename(p)`, `path.ext(p)`, `path.abs(p)`.
+- **Gated builtins:** `fs.read`, `fs.write`, `fs.append`, `fs.read_chunk`, `fs.write_bytes`, `fs.list`, `fs.exists`, `fs.stat`, `fs.glob`, `fs.mkdir`, `fs.copy`, `fs.move`, `fs.delete`, `env.get`, `http.get`, `http.serve(dir, port)` *(loopback `127.0.0.1` only, traversal/symlink-safe)*, `proc.list()` -> `[{pid, name}]`, `proc.kill(pid)` -> `bool`, `exec(bin, [args])`, `exec_timeout(bin, [args], ms)`.
+- **CLI:** `ward run/eval [--dry-run] [--allow-all] [--max-steps <n>] [--max-wall-ms <ms>] [--appcontainer|--unix-sandbox] ...`; `ward eval -` reads code from stdin. Sandbox flags are opt-in and fail closed when the backend is unavailable.
 - **Concurrency:** `par.map(list, fn)`, `par.map_limit(list, fn, n)`, `par.map_timeout(list, fn, ms)`, `par.filter(list, fn)`, `par.exec([[bin, arg...], ...])`.
-- **Methods:** `string`: `len`, `trim`, `lower`, `upper`, `lines`, `split`, `replace`, `starts_with`, `ends_with`, `contains`, `reverse`, `slice`. `list`: `len`, `join`, `sort`, `reverse`, `unique`, `push` *(returns new list)*, `slice`. `map`: `len`, `keys`, `values`, `has`.
-- **Errors:** `[kind] [line:col:] message`. Catchable: `io`, `json`, `math`, `net`, `exec`, `par`, `type`, `bounds`, `runtime`. **Uncatchable:** `cap`, `limit`, `exit(code)`.
-- **Hard limits:** `MAX_STEPS = 5_000_000`, `MAX_CALL_DEPTH = 64`, `MAX_WORKERS_CAP = 64`, `MAX_RANGE_LEN = 1_000_000`, `MAX_SLEEP_MS = 60_000`, `MAX_EXEC_OUTPUT_BYTES = 4 MB` (per stream), `MAX_HTTP_BYTES = 4 MB`, `HTTP_TIMEOUT_SECS = 15`.
+- **Methods:** `string`: `len`, `trim`, `lower`, `upper`, `lines`, `split`, `replace`, `starts_with`, `ends_with`, `contains`, `reverse`, `slice`. `list`: `len`, `join`, `sort` (numeric-aware), `reverse`, `unique` (O(n)), `push` *(returns new list)*, `slice`. `map`: `len`, `keys`, `values`, `has`.
+- **Errors:** `[kind] [line:col:] message`. Catchable: `io`, `json`, `math`, `net`, `exec`, `par`, `type`, `bounds`, `runtime`. **Uncatchable:** `cap`, `limit`, `assert`, `exit(code)` (including through `par.*`).
+- **Hard limits:** `MAX_STEPS = 5_000_000` (`--max-steps` up to 5,000,000,000), wall-clock default 60,000 ms (`--max-wall-ms` up to 86,400,000), `MAX_CALL_DEPTH = 64`, parser/value nesting 128, callback re-entry 16, `MAX_WORKERS_CAP = 64`, `MAX_RANGE_LEN = 1_000_000`, `MAX_SLEEP_MS = 60_000`, `MAX_STRING_BYTES = 16 MB`, `MAX_EXEC_OUTPUT_BYTES = 4 MB` (per stream), `MAX_HTTP_BYTES = 4 MB`, `HTTP_TIMEOUT_SECS = 15`.
 
 </details>
 

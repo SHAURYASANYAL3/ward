@@ -5,6 +5,8 @@ use std::io::{Read, Seek, SeekFrom, Write};
 use std::net::{TcpStream, ToSocketAddrs};
 use std::path::{Component, Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::sync::mpsc;
+use std::sync::Arc;
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -172,10 +174,61 @@ impl Effects {
     }
 
     /// Enables macOS Seatbelt / Linux bubblewrap wrapping for `exec` children.
-    /// Falls back to an unwrapped child (reported by `ward sandbox`) when the
-    /// platform backend is not installed.
+    /// The run fails closed if the requested backend is unavailable.
     pub fn set_unix_sandbox(&mut self, enabled: bool) {
         self.unix_sandbox = enabled;
+    }
+
+    /// Verifies that every requested OS isolation backend is actually
+    /// available on this host. Callers must fail closed when this errors
+    /// rather than silently running `exec` without the requested sandbox.
+    pub fn validate_requested_isolation(&self) -> Result<(), WardError> {
+        if self.unix_sandbox {
+            #[cfg(target_os = "macos")]
+            {
+                if !crate::unix_sandbox::seatbelt_available() {
+                    return Err(WardError::runtime(
+                        "limit",
+                        "--unix-sandbox requested but macOS sandbox-exec is unavailable",
+                    ));
+                }
+            }
+            #[cfg(target_os = "linux")]
+            {
+                if !crate::unix_sandbox::bwrap_available() {
+                    return Err(WardError::runtime(
+                        "limit",
+                        "--unix-sandbox requested but bubblewrap (bwrap) is not installed",
+                    ));
+                }
+            }
+            #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+            {
+                return Err(WardError::runtime(
+                    "limit",
+                    "--unix-sandbox is only supported on Linux (bwrap) and macOS (sandbox-exec)",
+                ));
+            }
+        }
+        if self.appcontainer {
+            #[cfg(windows)]
+            {
+                if !crate::win_sandbox::appcontainer_available() {
+                    return Err(WardError::runtime(
+                        "limit",
+                        "--appcontainer requested but Windows AppContainer is unavailable",
+                    ));
+                }
+            }
+            #[cfg(not(windows))]
+            {
+                return Err(WardError::runtime(
+                    "limit",
+                    "--appcontainer is only supported on Windows",
+                ));
+            }
+        }
+        Ok(())
     }
 
     /// Silences dry-run tracing while keeping mock (no-op) effect semantics.
@@ -956,6 +1009,9 @@ impl Effects {
                 format!("exec denied for binary '{}'", bin),
             ));
         }
+        // Fail closed before even the dry-run shortcut: requesting a sandbox
+        // that cannot be enforced is a configuration error.
+        self.validate_requested_isolation()?;
         if self.dry_run {
             if !self.silent_mock {
                 println!("[dry-run] exec(\"{}\", {:?})", bin, args);
@@ -984,9 +1040,13 @@ impl Effects {
             ) {
                 Some(c) => c,
                 None => {
-                    let mut c = Command::new(bin);
-                    c.args(args);
-                    c
+                    return Err(WardError::runtime(
+                        "limit",
+                        format!(
+                            "--unix-sandbox requested but no sandbox backend is available on this host for exec('{}')",
+                            bin
+                        ),
+                    ));
                 }
             }
         } else {
@@ -994,6 +1054,13 @@ impl Effects {
             c.args(args);
             c
         };
+        #[cfg(unix)]
+        {
+            use std::os::unix::process::CommandExt;
+            // Put the child in its own process group so a timeout can kill the
+            // whole descendant tree instead of only the direct child.
+            cmd.process_group(0);
+        }
         cmd.stdout(Stdio::piped()).stderr(Stdio::piped());
         cmd.env_clear();
         for key in minimal_os_env_keys() {
@@ -1022,31 +1089,11 @@ impl Effects {
 
         // Drain stdout/stderr on threads with hard byte caps; flag overflow to kill immediately.
         let out_limit = self.max_exec_output_bytes;
-        let mut out_pipe = child.stdout.take().unwrap();
-        let mut err_pipe = child.stderr.take().unwrap();
-        let overflowed = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
-        let ov_out = std::sync::Arc::clone(&overflowed);
-        let ov_err = std::sync::Arc::clone(&overflowed);
-        let out_h = thread::spawn(move || {
-            let mut b = Vec::new();
-            let _ = Read::take(&mut out_pipe, out_limit + 1).read_to_end(&mut b);
-            let truncated = (b.len() as u64) > out_limit;
-            if truncated {
-                ov_out.store(true, std::sync::atomic::Ordering::Relaxed);
-                b.truncate(out_limit as usize);
-            }
-            (b, truncated)
-        });
-        let err_h = thread::spawn(move || {
-            let mut b = Vec::new();
-            let _ = Read::take(&mut err_pipe, out_limit + 1).read_to_end(&mut b);
-            let truncated = (b.len() as u64) > out_limit;
-            if truncated {
-                ov_err.store(true, std::sync::atomic::Ordering::Relaxed);
-                b.truncate(out_limit as usize);
-            }
-            (b, truncated)
-        });
+        let out_pipe = child.stdout.take().unwrap();
+        let err_pipe = child.stderr.take().unwrap();
+        let overflowed = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let out_rx = spawn_pipe_drain(out_pipe, out_limit, Arc::clone(&overflowed));
+        let err_rx = spawn_pipe_drain(err_pipe, out_limit, Arc::clone(&overflowed));
 
         let start = Instant::now();
         let status = loop {
@@ -1057,8 +1104,8 @@ impl Effects {
                 }
                 kill_process_tree(&mut child);
                 let _ = child.wait();
-                let _ = out_h.join();
-                let _ = err_h.join();
+                let _ = recv_drain(&out_rx);
+                let _ = recv_drain(&err_rx);
                 return Err(WardError::runtime(
                     "limit",
                     format!(
@@ -1077,8 +1124,8 @@ impl Effects {
                         }
                         kill_process_tree(&mut child);
                         let _ = child.wait();
-                        let _ = out_h.join();
-                        let _ = err_h.join();
+                        let _ = recv_drain(&out_rx);
+                        let _ = recv_drain(&err_rx);
                         return Err(WardError::runtime(
                             "exec",
                             format!("exec('{}') timed out after {} ms", bin, timeout.as_millis()),
@@ -1087,9 +1134,10 @@ impl Effects {
                     thread::sleep(Duration::from_millis(5));
                 }
                 Err(e) => {
-                    let _ = child.kill();
-                    let _ = out_h.join();
-                    let _ = err_h.join();
+                    kill_process_tree(&mut child);
+                    let _ = child.wait();
+                    let _ = recv_drain(&out_rx);
+                    let _ = recv_drain(&err_rx);
                     return Err(WardError::runtime(
                         "exec",
                         format!("exec('{}') wait failed: {}", bin, e),
@@ -1098,8 +1146,16 @@ impl Effects {
             }
         };
 
-        let (stdout, out_trunc) = out_h.join().unwrap_or_default();
-        let (stderr, err_trunc) = err_h.join().unwrap_or_default();
+        // The direct child has exited; terminate any descendants that still
+        // belong to its job/process group so they cannot keep pipes open.
+        #[cfg(windows)]
+        if let Some(ref j) = job {
+            let _ = j.terminate(1);
+        }
+        #[cfg(not(windows))]
+        kill_process_tree(&mut child);
+        let (stdout, out_trunc) = recv_drain(&out_rx);
+        let (stderr, err_trunc) = recv_drain(&err_rx);
         if out_trunc || err_trunc {
             return Err(WardError::runtime(
                 "limit",
@@ -1159,39 +1215,19 @@ impl Effects {
         .map_err(|e| WardError::runtime("exec", e))?;
 
         let out_limit = self.max_exec_output_bytes;
-        let mut out_pipe = child.stdout.take().unwrap();
-        let mut err_pipe = child.stderr.take().unwrap();
-        let overflowed = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
-        let ov_out = std::sync::Arc::clone(&overflowed);
-        let ov_err = std::sync::Arc::clone(&overflowed);
-        let out_h = thread::spawn(move || {
-            let mut b = Vec::new();
-            let _ = Read::take(&mut out_pipe, out_limit + 1).read_to_end(&mut b);
-            let truncated = (b.len() as u64) > out_limit;
-            if truncated {
-                ov_out.store(true, std::sync::atomic::Ordering::Relaxed);
-                b.truncate(out_limit as usize);
-            }
-            (b, truncated)
-        });
-        let err_h = thread::spawn(move || {
-            let mut b = Vec::new();
-            let _ = Read::take(&mut err_pipe, out_limit + 1).read_to_end(&mut b);
-            let truncated = (b.len() as u64) > out_limit;
-            if truncated {
-                ov_err.store(true, std::sync::atomic::Ordering::Relaxed);
-                b.truncate(out_limit as usize);
-            }
-            (b, truncated)
-        });
+        let out_pipe = child.stdout.take().unwrap();
+        let err_pipe = child.stderr.take().unwrap();
+        let overflowed = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let out_rx = spawn_pipe_drain(out_pipe, out_limit, Arc::clone(&overflowed));
+        let err_rx = spawn_pipe_drain(err_pipe, out_limit, Arc::clone(&overflowed));
 
         let start = Instant::now();
         let code = loop {
             if overflowed.load(std::sync::atomic::Ordering::Relaxed) {
                 child.kill();
                 let _ = child.wait();
-                let _ = out_h.join();
-                let _ = err_h.join();
+                let _ = recv_drain(&out_rx);
+                let _ = recv_drain(&err_rx);
                 return Err(WardError::runtime(
                     "limit",
                     format!(
@@ -1203,8 +1239,8 @@ impl Effects {
             if cancel.is_some_and(|c| c.load(std::sync::atomic::Ordering::Relaxed)) {
                 child.kill();
                 let _ = child.wait();
-                let _ = out_h.join();
-                let _ = err_h.join();
+                let _ = recv_drain(&out_rx);
+                let _ = recv_drain(&err_rx);
                 return Err(WardError::runtime("par", "task cancelled"));
             }
             if let Some(code) = child.try_wait() {
@@ -1213,8 +1249,8 @@ impl Effects {
             if start.elapsed() >= timeout || deadline.is_some_and(|d| Instant::now() >= d) {
                 child.kill();
                 let _ = child.wait();
-                let _ = out_h.join();
-                let _ = err_h.join();
+                let _ = recv_drain(&out_rx);
+                let _ = recv_drain(&err_rx);
                 return Err(WardError::runtime(
                     "exec",
                     format!("exec('{}') timed out after {} ms", bin, timeout.as_millis()),
@@ -1223,8 +1259,9 @@ impl Effects {
             thread::sleep(Duration::from_millis(5));
         };
 
-        let (stdout_b, out_trunc) = out_h.join().unwrap_or_default();
-        let (stderr_b, err_trunc) = err_h.join().unwrap_or_default();
+        child.kill();
+        let (stdout_b, out_trunc) = recv_drain(&out_rx);
+        let (stderr_b, err_trunc) = recv_drain(&err_rx);
         if out_trunc || err_trunc {
             return Err(WardError::runtime(
                 "limit",
@@ -1243,6 +1280,38 @@ impl Effects {
     }
 }
 
+fn spawn_pipe_drain<R: Read + Send + 'static>(
+    mut pipe: R,
+    limit: u64,
+    overflowed: Arc<std::sync::atomic::AtomicBool>,
+) -> mpsc::Receiver<(Vec<u8>, bool)> {
+    let (tx, rx) = mpsc::channel();
+    thread::spawn(move || {
+        let mut b = Vec::new();
+        let _ = Read::take(&mut pipe, limit + 1).read_to_end(&mut b);
+        let truncated = (b.len() as u64) > limit;
+        if truncated {
+            overflowed.store(true, std::sync::atomic::Ordering::Relaxed);
+            b.truncate(limit as usize);
+        }
+        let _ = tx.send((b, truncated));
+    });
+    rx
+}
+
+/// Waits a bounded amount of time for a pipe-drain thread. If an escaped
+/// descendant still holds the write end open, we detach instead of hanging
+/// forever.
+fn recv_drain(rx: &mpsc::Receiver<(Vec<u8>, bool)>) -> (Vec<u8>, bool) {
+    rx.recv_timeout(Duration::from_millis(750))
+        .unwrap_or_default()
+}
+
+#[cfg(unix)]
+extern "C" {
+    fn kill(pid: i32, sig: i32) -> i32;
+}
+
 fn kill_process_tree(child: &mut std::process::Child) {
     #[cfg(windows)]
     {
@@ -1257,8 +1326,17 @@ fn kill_process_tree(child: &mut std::process::Child) {
             let _ = child.kill();
         }
     }
-    #[cfg(not(windows))]
+    #[cfg(unix)]
     {
+        // The child was started in its own process group (`process_group(0)`),
+        // so signal the whole group first, then the direct child as fallback.
+        let pid = child.id() as i32;
+        if pid > 1 {
+            unsafe {
+                let _ = kill(-pid, 9);
+                let _ = kill(pid, 9);
+            }
+        }
         let _ = child.kill();
     }
 }

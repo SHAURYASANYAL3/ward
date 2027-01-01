@@ -1,9 +1,12 @@
 //! Minimal module loader for `import "path.ward"` lines.
 //!
 //! Resolves relative imports against the importing file's directory with cycle
-//! detection and bounded depth (16). Any `allow ...` lines inside imported
-//! modules are hoisted to the top so Ward's top-of-file capability invariant
-//! and CLI grant checks remain strictly enforced.
+//! detection and bounded depth (16). `allow ...` declarations are only valid in
+//! the entry file (hoisted to the top there so the top-of-file invariant still
+//! holds); imported modules cannot declare capabilities, preventing capability
+//! confusion/authority expansion through dependency imports. Bare package
+//! imports are resolved through the lockfile with path containment and SHA-256
+//! verification before any vendored code is loaded.
 
 use std::collections::HashSet;
 use std::fs;
@@ -106,9 +109,11 @@ fn load_file(
         if let Some(target) = parse_import_line(trimmed) {
             let mut next = PathBuf::from(target);
             if crate::registry::is_package_name(target) {
-                if let Some(pkg_dir) =
-                    project_root.and_then(|root| crate::registry::resolve_locked(root, target))
-                {
+                let resolved = match project_root {
+                    Some(root) => crate::registry::resolve_locked(root, target)?,
+                    None => None,
+                };
+                if let Some(pkg_dir) = resolved {
                     next = crate::registry::package_entry(&pkg_dir, target)?;
                 } else {
                     if !next.is_absolute() {
@@ -136,9 +141,23 @@ fn load_file(
                 allows,
                 body,
             )?;
-        } else if (depth > 0 || !seen_code) && trimmed.starts_with("allow ") {
-            if !allows.iter().any(|a| a == trimmed) {
-                allows.push(trimmed.to_string());
+        } else if trimmed.starts_with("allow ") {
+            if depth > 0 {
+                return Err(WardError::runtime(
+                    "import",
+                    format!(
+                        "imported module '{}' may not declare capabilities; declare allow only in the entry file",
+                        path.display()
+                    ),
+                ));
+            }
+            if !seen_code {
+                if !allows.iter().any(|a| a == trimmed) {
+                    allows.push(trimmed.to_string());
+                }
+            } else {
+                seen_code = true;
+                body.push(raw_line.to_string());
             }
         } else {
             if !trimmed.is_empty() && !trimmed.starts_with('#') && !trimmed.starts_with("//") {

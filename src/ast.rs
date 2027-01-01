@@ -87,7 +87,7 @@ impl fmt::Display for Cap {
     }
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct CapDecl {
     pub cap: Cap,
 }

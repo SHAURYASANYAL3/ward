@@ -136,15 +136,26 @@ def stats(samples: list[float]) -> dict[str, float]:
 
 
 def bench(cmd: list[str], cwd: pathlib.Path, validate) -> dict:
+    """Benchmark with a fresh empty WARD_CACHE_DIR per invocation (cold cache)."""
     for _ in range(WARMUPS):
-        p = subprocess.run(cmd, cwd=cwd, capture_output=True, text=True, timeout=60)
+        with tempfile.TemporaryDirectory(prefix="ward_bench_cache_") as cache_dir:
+            env = os.environ.copy()
+            env["WARD_CACHE_DIR"] = cache_dir
+            p = subprocess.run(
+                cmd, cwd=cwd, capture_output=True, text=True, timeout=60, env=env
+            )
         if p.returncode != 0 or not validate(p.stdout):
             return {"status": "error", "detail": (p.stderr or p.stdout).strip()[:300]}
     samples = []
     for _ in range(REPS):
-        t0 = time.perf_counter()
-        p = subprocess.run(cmd, cwd=cwd, capture_output=True, text=True, timeout=60)
-        ms = (time.perf_counter() - t0) * 1000.0
+        with tempfile.TemporaryDirectory(prefix="ward_bench_cache_") as cache_dir:
+            env = os.environ.copy()
+            env["WARD_CACHE_DIR"] = cache_dir
+            t0 = time.perf_counter()
+            p = subprocess.run(
+                cmd, cwd=cwd, capture_output=True, text=True, timeout=60, env=env
+            )
+            ms = (time.perf_counter() - t0) * 1000.0
         if p.returncode != 0 or not validate(p.stdout):
             return {"status": "error", "detail": (p.stderr or p.stdout).strip()[:300]}
         samples.append(ms)

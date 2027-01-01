@@ -41,7 +41,7 @@ fn cache_roundtrip_and_tamper_rejection() {
     tampered_payload[mid] ^= 0x01;
     assert!(cache::decode(&tampered_payload, &hash).is_none());
 
-    // Flipping a byte in the trailing SHA-256 must be rejected.
+    // Flipping a byte in the trailing HMAC-SHA256 tag must be rejected.
     let mut tampered_trailer = encoded.clone();
     let last = tampered_trailer.len() - 1;
     tampered_trailer[last] ^= 0x01;

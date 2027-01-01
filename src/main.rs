@@ -51,7 +51,7 @@ usage:\n\
   ward eval [flags] <code|-> [-- <args>...]\n\
   ward run [--dry-run] [--allow-all] [--appcontainer] [--unix-sandbox] [--time] [--exec-timeout-ms <ms>]\n\
            [--verify-sha256 <hex>]\n\
-           [--max-fs-read-mb <n>] [--max-exec-output-mb <n>] [--max-steps <n>]\n\
+           [--max-fs-read-mb <n>] [--max-exec-output-mb <n>] [--max-steps <n>] [--max-wall-ms <n>]\n\
            [--allow-fs-read <path>] [--allow-fs-write <path>]\n\
            [--allow-env <key>] [--allow-env-pass <key>]\n\
            [--allow-net <host>] [--allow-net-serve <port>] [--allow-exec <bin>]\n\
@@ -154,7 +154,15 @@ fn run_compiled(
     .map_err(|e| e.to_string())?;
     eff.set_appcontainer(flags.appcontainer);
     eff.set_unix_sandbox(flags.unix_sandbox);
-    let result = vm::eval_compiled_with_steps(compiled, &eff, &flags.script_args, flags.max_steps);
+    eff.validate_requested_isolation()
+        .map_err(|e| e.to_string())?;
+    let result = vm::eval_compiled_with_limits(
+        compiled,
+        &eff,
+        &flags.script_args,
+        flags.max_steps,
+        flags.max_wall_ms,
+    );
     if flags.show_time {
         eprintln!("[ward-time] {:.3} ms", t0.elapsed().as_secs_f64() * 1000.0);
     }
@@ -577,6 +585,7 @@ fn run_repl() -> Result<i32, String> {
         max_fs_read_bytes: effects::DEFAULT_MAX_FILE_READ_BYTES,
         max_exec_output_bytes: effects::DEFAULT_MAX_EXEC_OUTPUT_BYTES,
         max_steps: vm::DEFAULT_MAX_STEPS,
+        max_wall_ms: vm::DEFAULT_MAX_WALL_MS,
         appcontainer: false,
         unix_sandbox: false,
         verify_sha256: None,
@@ -656,33 +665,45 @@ fn run_repl() -> Result<i32, String> {
             println!("ward {}", env!("CARGO_PKG_VERSION"));
             continue;
         }
-        match sh.exec_line(trimmed) {
-            Ok(true) => continue,
-            Ok(false) => {}
-            Err(e) => {
+        let shell_res =
+            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| sh.exec_line(trimmed)));
+        match shell_res {
+            Ok(Ok(true)) => continue,
+            Ok(Ok(false)) => {}
+            Ok(Err(e)) => {
                 sh.last_exit_code = 1;
                 sh.last_ok = false;
                 repl_err(color, &e);
                 continue;
             }
+            Err(_) => {
+                sh.last_exit_code = 1;
+                sh.last_ok = false;
+                repl_err(color, &"internal error: shell command panicked");
+                continue;
+            }
         }
-        let t0 = Instant::now();
-        match parse_and_check_src(trimmed) {
-            Ok(prog) => match run_program(&prog, &repl_flags, t0) {
-                Ok(code) => {
-                    sh.last_exit_code = code;
-                    sh.last_ok = code == 0;
-                }
-                Err(e) => {
-                    sh.last_exit_code = 1;
-                    sh.last_ok = false;
-                    repl_err(color, &e);
-                }
-            },
-            Err(e) => {
+        let ward_res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let t0 = Instant::now();
+            match parse_and_check_src(trimmed) {
+                Ok(prog) => run_program(&prog, &repl_flags, t0).map_err(|e| e.to_string()),
+                Err(e) => Err(e.to_string()),
+            }
+        }));
+        match ward_res {
+            Ok(Ok(code)) => {
+                sh.last_exit_code = code;
+                sh.last_ok = code == 0;
+            }
+            Ok(Err(e)) => {
                 sh.last_exit_code = 1;
                 sh.last_ok = false;
                 repl_err(color, &e);
+            }
+            Err(_) => {
+                sh.last_exit_code = 1;
+                sh.last_ok = false;
+                repl_err(color, &"internal error: REPL evaluation panicked");
             }
         }
     }
@@ -696,6 +717,7 @@ struct RunFlags {
     max_fs_read_bytes: u64,
     max_exec_output_bytes: u64,
     max_steps: u64,
+    max_wall_ms: u64,
     appcontainer: bool,
     unix_sandbox: bool,
     verify_sha256: Option<String>,
@@ -735,6 +757,7 @@ fn parse_run_flags(args: &[String]) -> Result<RunFlags, String> {
     let mut max_fs_read_bytes = effects::DEFAULT_MAX_FILE_READ_BYTES;
     let mut max_exec_output_bytes = effects::DEFAULT_MAX_EXEC_OUTPUT_BYTES;
     let mut max_steps = vm::DEFAULT_MAX_STEPS;
+    let mut max_wall_ms = vm::DEFAULT_MAX_WALL_MS;
     let mut appcontainer = false;
     let mut unix_sandbox = false;
     let mut verify_sha256: Option<String> = None;
@@ -785,6 +808,19 @@ fn parse_run_flags(args: &[String]) -> Result<RunFlags, String> {
                     ));
                 }
                 max_steps = n;
+            }
+            "--max-wall-ms" => {
+                let v = take_value(args, &mut i, "--max-wall-ms")?;
+                let n = v
+                    .parse::<u64>()
+                    .map_err(|_| format!("invalid --max-wall-ms '{}'", v))?;
+                if n == 0 || n > vm::HARD_MAX_WALL_MS {
+                    return Err(format!(
+                        "--max-wall-ms must be between 1 and {}",
+                        vm::HARD_MAX_WALL_MS
+                    ));
+                }
+                max_wall_ms = n;
             }
             "--max-exec-output-mb" => {
                 let v = take_value(args, &mut i, "--max-exec-output-mb")?;
@@ -857,6 +893,7 @@ fn parse_run_flags(args: &[String]) -> Result<RunFlags, String> {
         max_fs_read_bytes,
         max_exec_output_bytes,
         max_steps,
+        max_wall_ms,
         appcontainer,
         unix_sandbox,
         verify_sha256,
@@ -955,7 +992,7 @@ fn run_cli() -> Result<i32, String> {
             }
             diags.extend(typecheck::check_program(&program));
             if diags.is_empty() {
-                println!("ok");
+                println!("ok (gradual typecheck: no provable type errors; dynamic values remain unchecked at runtime)");
                 Ok(0)
             } else {
                 for d in &diags {
@@ -1319,40 +1356,36 @@ fn run_cli() -> Result<i32, String> {
                 let raw = fs::read(path).map_err(|e| format!("cannot read '{}': {}", path, e))?;
                 (crypto::sha256_bytes(&raw), raw)
             };
-            // Fast path: check integrity-verified `.wardc` cache before UTF-8/import/lex/parse.
-            let body_bytes = bytes.strip_prefix(b"\xef\xbb\xbf").unwrap_or(&bytes);
-            let has_import = body_bytes
-                .split(|&b| b == b'\n')
-                .any(|line| line.trim_ascii_start().starts_with(b"import"));
-            if !has_import {
-                if let Some((caps, compiled)) = cache::load(&file_hash) {
-                    return run_compiled(&caps, &compiled, &flags, t0);
-                }
-                let entry_src = String::from_utf8(bytes)
-                    .map_err(|e| format!("cannot decode '{}' as UTF-8: {}", path, e))?;
-                let entry_clean = entry_src.trim_start_matches('\u{feff}');
-                let tokens = lexer::tokenize(entry_clean).map_err(|e| e.to_string())?;
-                let program = parser::parse(tokens).map_err(|e| e.to_string())?;
-                checker::check(&program).map_err(|e| e.to_string())?;
-                let compiled = vm::compile_to_bytecode(&program).map_err(|e| e.to_string())?;
-                cache::store(&file_hash, &program.caps, &compiled);
-                run_compiled(&program.caps, &compiled, &flags, t0)
-            } else {
-                let entry_src = String::from_utf8(bytes)
-                    .map_err(|e| format!("cannot decode '{}' as UTF-8: {}", path, e))?;
+            let entry_src = String::from_utf8(bytes)
+                .map_err(|e| format!("cannot decode '{}' as UTF-8: {}", path, e))?;
+            let entry_clean = entry_src.trim_start_matches('\u{feff}');
+            let has_import = entry_clean
+                .lines()
+                .any(|line| line.trim_start().starts_with("import"));
+            let (source_for_cache, source_hash, program) = if has_import {
                 let expanded = modules::load_with_imports_from_source(Path::new(path), &entry_src)
                     .map_err(|e| e.to_string())?;
-                let expanded_hash = crypto::sha256_hex(&expanded);
-                if let Some((caps, compiled)) = cache::load(&expanded_hash) {
-                    return run_compiled(&caps, &compiled, &flags, t0);
-                }
+                let hash = crypto::sha256_hex(&expanded);
                 let tokens = lexer::tokenize(&expanded).map_err(|e| e.to_string())?;
                 let program = parser::parse(tokens).map_err(|e| e.to_string())?;
-                checker::check(&program).map_err(|e| e.to_string())?;
-                let compiled = vm::compile_to_bytecode(&program).map_err(|e| e.to_string())?;
-                cache::store(&expanded_hash, &program.caps, &compiled);
-                run_compiled(&program.caps, &compiled, &flags, t0)
+                (expanded, hash, program)
+            } else {
+                let tokens = lexer::tokenize(entry_clean).map_err(|e| e.to_string())?;
+                let program = parser::parse(tokens).map_err(|e| e.to_string())?;
+                (entry_clean.to_string(), file_hash, program)
+            };
+            // Cache entries are HMAC-authenticated, but never trust cached
+            // capabilities: compare them against capabilities re-derived from
+            // the current source before using cached bytecode.
+            if let Some((cached_caps, compiled)) = cache::load(&source_hash) {
+                if cached_caps == program.caps && !source_for_cache.is_empty() {
+                    return run_compiled(&program.caps, &compiled, &flags, t0);
+                }
             }
+            checker::check(&program).map_err(|e| e.to_string())?;
+            let compiled = vm::compile_to_bytecode(&program).map_err(|e| e.to_string())?;
+            cache::store(&source_hash, &program.caps, &compiled);
+            run_compiled(&program.caps, &compiled, &flags, t0)
         }
         other => {
             print_usage();

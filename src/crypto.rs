@@ -15,6 +15,15 @@ pub fn sha256_hex(input: &str) -> String {
 }
 
 pub fn sha256_bytes(input: &[u8]) -> String {
+    let digest = sha256_raw(input);
+    let mut out = String::with_capacity(64);
+    for byte in digest {
+        out.push_str(&format!("{:02x}", byte));
+    }
+    out
+}
+
+fn sha256_raw(input: &[u8]) -> [u8; 32] {
     let mut msg = input.to_vec();
     let bit_len = (msg.len() as u64).wrapping_mul(8);
     msg.push(0x80);
@@ -75,9 +84,37 @@ pub fn sha256_bytes(input: &[u8]) -> String {
         h[7] = h[7].wrapping_add(hh);
     }
 
+    let mut out = [0u8; 32];
+    for (i, word) in h.iter().enumerate() {
+        out[i * 4..i * 4 + 4].copy_from_slice(&word.to_be_bytes());
+    }
+    out
+}
+
+/// HMAC-SHA256 as defined by RFC 2104 (zero dependencies).
+pub fn hmac_sha256_hex(key: &[u8], msg: &[u8]) -> String {
+    let mut key_block = [0u8; 64];
+    if key.len() > 64 {
+        let hashed = sha256_raw(key);
+        key_block[..32].copy_from_slice(&hashed);
+    } else {
+        key_block[..key.len()].copy_from_slice(key);
+    }
+    let mut inner = Vec::with_capacity(64 + msg.len());
+    for b in key_block.iter() {
+        inner.push(b ^ 0x36);
+    }
+    inner.extend_from_slice(msg);
+    let inner_hash = sha256_raw(&inner);
+    let mut outer = Vec::with_capacity(64 + 32);
+    for b in key_block.iter() {
+        outer.push(b ^ 0x5c);
+    }
+    outer.extend_from_slice(&inner_hash);
+    let digest = sha256_raw(&outer);
     let mut out = String::with_capacity(64);
-    for word in h {
-        out.push_str(&format!("{:08x}", word));
+    for byte in digest {
+        out.push_str(&format!("{:02x}", byte));
     }
     out
 }

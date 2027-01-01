@@ -15,17 +15,17 @@ pub fn detect() -> SandboxReport {
     let (backend, enforced) = if cfg!(target_os = "linux") {
         if crate::unix_sandbox::bwrap_available() {
             (
-                "bubblewrap (bwrap) available (opt-in via --unix-sandbox)",
+                "bubblewrap (bwrap) available (opt-in via --unix-sandbox; fails closed if unavailable)",
                 false,
             )
         } else if crate::unix_sandbox::linux_landlock_present() {
             (
-                "kernel Landlock LSM present (direct syscall wrapper not yet implemented; install bwrap for child isolation)",
+                "kernel Landlock LSM present (direct syscall wrapper not yet implemented; install bwrap for child isolation; --unix-sandbox fails closed)",
                 false,
             )
         } else {
             (
-                "none (install bubblewrap/bwrap for Linux child isolation)",
+                "none (install bubblewrap/bwrap for Linux child isolation; --unix-sandbox fails closed)",
                 false,
             )
         }
@@ -34,28 +34,37 @@ pub fn detect() -> SandboxReport {
         let ac = crate::win_sandbox::appcontainer_available();
         if ac && jobs {
             (
-                "AppContainer + Job Objects (opt-in via --appcontainer; Job Objects always active)",
+                "AppContainer + Job Objects (opt-in via --appcontainer, fails closed if unavailable; Job Objects always active)",
                 false,
             )
         } else if jobs {
             (
-                "partial (Job Objects kill-on-close active; AppContainer unavailable)",
+                "partial (Job Objects kill-on-close active; AppContainer unavailable, --appcontainer fails closed)",
                 false,
             )
         } else {
-            ("none (AppContainer/Job Objects unavailable)", false)
+            (
+                "none (AppContainer/Job Objects unavailable; --appcontainer fails closed)",
+                false,
+            )
         }
     } else if cfg!(target_os = "macos") {
         if crate::unix_sandbox::seatbelt_available() {
             (
-                "Seatbelt (sandbox-exec) available (opt-in via unix_sandbox::wrap_command)",
+                "Seatbelt (sandbox-exec) available (opt-in via --unix-sandbox; fails closed if unavailable)",
                 false,
             )
         } else {
-            ("none (Seatbelt sandbox-exec unavailable)", false)
+            (
+                "none (Seatbelt sandbox-exec unavailable; --unix-sandbox fails closed)",
+                false,
+            )
         }
     } else {
-        ("none (unsupported OS isolation target)", false)
+        (
+            "none (unsupported OS isolation target; sandbox flags fail closed)",
+            false,
+        )
     };
 
     SandboxReport {
@@ -71,6 +80,11 @@ pub fn detect() -> SandboxReport {
             "http.get/request SSRF IP validation (loopback, private, link-local, IPv4-mapped IPv6, NAT64)",
             "exec clears child environment (minimal OS vars + allow env.pass)",
             "exec uses direct argv spawning (no shell interpolation)",
+            "shared absolute step + wall-clock budget across callbacks and par.* workers (--max-steps, --max-wall-ms)",
+            "parser depth limit (128), value depth limit (128), callback re-entry limit (16), nested par.* rejected",
+            "bytecode cache entries HMAC-SHA256 authenticated with a per-user key; capabilities re-derived from source before cache use",
+            "package lockfile paths must be relative/normal and stay under the project root, vendored SHA-256 verified before import; imported modules cannot declare allow capabilities",
+            "REPL startup profile is opt-in via WARD_PROFILE; persistent history file mode 0600 on Unix",
             #[cfg(windows)]
             "Windows Job Object (KILL_ON_JOB_CLOSE) attached to exec child processes",
             #[cfg(windows)]

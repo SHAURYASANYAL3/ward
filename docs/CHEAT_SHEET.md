@@ -1,4 +1,4 @@
-# Bash / PowerShell → Ward Cheat Sheet (v0.7.0)
+# Bash / PowerShell → Ward Cheat Sheet (v0.7.2)
 
 Quick 1-page reference for the top 20 daily automation tasks.
 All side effects in Ward require a matching `allow` header in the script **and** a runtime grant flag (or `--allow-all`).
@@ -30,7 +30,7 @@ All side effects in Ward require a matching `allow` header in the script **and**
 
 ```bash
 ward caps script.ward                                    # 1. Inspect declared permissions
-ward check script.ward                                   # 2. Static-check types, caps, arity
+ward check script.ward                                   # 2. Static-check caps, arity, scope, compilation
 ward run --dry-run script.ward                           # 3. Preview side effects without running
 ward run --allow-fs-read ./src --allow-exec git script.ward
 ```
@@ -39,5 +39,6 @@ ward run --allow-fs-read ./src --allow-exec git script.ward
 
 - Capability headers must appear at the top of the file: `allow fs.read("./src")`, `allow fs.write("./out")`, `allow env.read("HOME")`, `allow exec("git")`, `allow net.get("example.com")`, `allow net.serve("8080")`.
 - `exec` passes typed argument lists directly — no `sh -c` or `cmd /c` shell interpolation.
-- `--appcontainer` is Windows-only opt-in OS isolation for child processes; check current host status with `ward sandbox`.
+- `--appcontainer` (Windows) and `--unix-sandbox` (Linux bubblewrap / macOS Seatbelt) are opt-in OS isolation wrappers for child processes and **fail closed** when the backend is unavailable; check current host status with `ward sandbox`.
+- Resource budgets: `--max-steps` (default 5,000,000) and `--max-wall-ms` (default 60,000) are shared across callbacks and `par.*` workers; nested `par.*` is rejected.
 - Known gaps and threat boundaries: see [`../KNOWN_LIMITATIONS.md`](../KNOWN_LIMITATIONS.md) and [`../WARD_SECURITY_MODEL.md`](../WARD_SECURITY_MODEL.md).
