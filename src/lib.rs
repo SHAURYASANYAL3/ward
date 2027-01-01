@@ -15,6 +15,7 @@ pub mod sandbox;
 pub mod shell;
 pub mod unix_sandbox;
 pub mod vm;
+pub mod win_os;
 pub mod win_sandbox;
 
 pub use embed::{eval_with_policy, EvalReport, Policy};

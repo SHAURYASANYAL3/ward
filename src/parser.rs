@@ -204,6 +204,29 @@ impl Parser {
                     expr,
                 })
             }
+            TokenKind::Ident(ref kw_name)
+                if kw_name == "struct" && matches!(self.peek_at(1).kind, TokenKind::Ident(_)) =>
+            {
+                let kw = self.advance();
+                let (name, _) = self.expect_ident("struct name")?;
+                self.expect(&TokenKind::LBrace, "'{'")?;
+                let mut fields = Vec::new();
+                while !self.check(&TokenKind::RBrace) && !self.check(&TokenKind::Eof) {
+                    let (fname, _) = self.expect_ident("field name")?;
+                    self.expect(&TokenKind::Colon, "':'")?;
+                    let (ftype, _) = self.expect_ident("field type")?;
+                    fields.push((fname, ftype));
+                    if !self.eat(&TokenKind::Comma) {
+                        break;
+                    }
+                }
+                self.expect(&TokenKind::RBrace, "'}'")?;
+                Ok(Stmt::Struct {
+                    name,
+                    fields,
+                    span: kw.span,
+                })
+            }
             TokenKind::Ident(name) if self.peek_at(1).kind == TokenKind::Eq => {
                 let tok = self.advance();
                 self.advance(); // '='
@@ -610,7 +633,61 @@ impl Parser {
             }
             TokenKind::Ident(s) => {
                 self.advance();
-                Ok(Expr::Var(s, tok.span))
+                if s.chars().next().is_some_and(|c| c.is_ascii_uppercase())
+                    && self.check(&TokenKind::LBrace)
+                {
+                    self.advance(); // '{'
+                    let mut fields = Vec::new();
+                    while !self.check(&TokenKind::RBrace) && !self.check(&TokenKind::Eof) {
+                        let (fname, _) = self.expect_ident("struct field name")?;
+                        self.expect(&TokenKind::Colon, "':'")?;
+                        let val = self.parse_expr()?;
+                        fields.push((fname, val));
+                        if !self.eat(&TokenKind::Comma) {
+                            break;
+                        }
+                    }
+                    self.expect(&TokenKind::RBrace, "'}'")?;
+                    Ok(Expr::StructInit {
+                        name: s,
+                        fields,
+                        span: tok.span,
+                    })
+                } else {
+                    Ok(Expr::Var(s, tok.span))
+                }
+            }
+            TokenKind::Pipe | TokenKind::OrOr => {
+                let is_empty = tok.kind == TokenKind::OrOr;
+                self.advance();
+                let mut params = Vec::new();
+                if !is_empty {
+                    if !self.check(&TokenKind::Pipe) {
+                        loop {
+                            let (p, _) = self.expect_ident("lambda parameter")?;
+                            params.push(p);
+                            if !self.eat(&TokenKind::Comma) {
+                                break;
+                            }
+                        }
+                    }
+                    self.expect(&TokenKind::Pipe, "'|'")?;
+                }
+                let body = if self.check(&TokenKind::LBrace) {
+                    self.parse_block()?
+                } else {
+                    let expr = self.parse_expr()?;
+                    let sp = expr.span();
+                    vec![Stmt::Return {
+                        expr: Some(expr),
+                        span: sp,
+                    }]
+                };
+                Ok(Expr::Lambda {
+                    params,
+                    body,
+                    span: tok.span,
+                })
             }
             TokenKind::LBracket => {
                 self.advance();

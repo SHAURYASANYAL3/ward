@@ -142,6 +142,7 @@ fn stmt_span(stmt: &Stmt) -> Option<Span> {
         | Stmt::Break(span)
         | Stmt::Continue(span)
         | Stmt::Fn { span, .. }
+        | Stmt::Struct { span, .. }
         | Stmt::Return { span, .. } => Some(*span),
         Stmt::If { cond, .. } | Stmt::While { cond, .. } => Some(cond.span()),
         Stmt::For { iter, .. } => Some(iter.span()),
@@ -230,6 +231,7 @@ fn lint_stmt(
                 lint_stmt(s, findings, assigned, called_fns, mut_bindings);
             }
         }
+        Stmt::Struct { .. } => {}
         Stmt::Return { expr: Some(e), .. } | Stmt::Expr(e) => lint_expr(e, called_fns),
         Stmt::Return { expr: None, .. } | Stmt::Break(_) | Stmt::Continue(_) => {}
     }
@@ -258,6 +260,18 @@ fn lint_expr(expr: &Expr, called_fns: &mut HashSet<String>) {
         Expr::List(items, _) => {
             for item in items {
                 lint_expr(item, called_fns);
+            }
+        }
+        Expr::StructInit { fields, .. } => {
+            for (_, v) in fields {
+                lint_expr(v, called_fns);
+            }
+        }
+        Expr::Lambda { body, .. } => {
+            for s in body {
+                if let Stmt::Return { expr: Some(e), .. } | Stmt::Expr(e) = s {
+                    lint_expr(e, called_fns);
+                }
             }
         }
         Expr::Field { target, .. } | Expr::Unary { expr: target, .. } => {

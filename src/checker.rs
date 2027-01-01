@@ -28,7 +28,16 @@ pub fn check(program: &Program) -> Result<(), WardError> {
 
     let mut user_fns: HashMap<&str, usize> = HashMap::new();
     let mut fn_effects: HashMap<&str, Vec<&str>> = HashMap::new();
+    let mut closure_vars: HashMap<String, usize> = HashMap::new();
     for stmt in &program.stmts {
+        if let Stmt::Let {
+            name,
+            expr: Expr::Lambda { params, .. },
+            ..
+        } = stmt
+        {
+            closure_vars.insert(name.clone(), params.len());
+        }
         if let Stmt::Fn {
             name,
             params,
@@ -61,6 +70,7 @@ pub fn check(program: &Program) -> Result<(), WardError> {
         allowed_exec,
         user_fns,
         fn_effects,
+        closure_vars,
         active_effects: None,
         in_fn: false,
         in_loop: false,
@@ -83,6 +93,7 @@ struct CheckCtx<'a> {
     allowed_exec: Vec<&'a str>,
     user_fns: HashMap<&'a str, usize>,
     fn_effects: HashMap<&'a str, Vec<&'a str>>,
+    closure_vars: HashMap<String, usize>,
     active_effects: Option<Vec<&'a str>>,
     in_fn: bool,
     in_loop: bool,
@@ -110,6 +121,7 @@ impl<'a> CheckCtx<'a> {
             allowed_exec: self.allowed_exec.clone(),
             user_fns: self.user_fns.clone(),
             fn_effects: self.fn_effects.clone(),
+            closure_vars: self.closure_vars.clone(),
             active_effects,
             in_fn,
             in_loop,
@@ -210,6 +222,7 @@ impl<'a> CheckCtx<'a> {
                 }
                 Ok(())
             }
+            Stmt::Struct { .. } => Ok(()),
             Stmt::Return { expr, span } => {
                 if !self.in_fn {
                     return Err(WardError::new(
@@ -252,6 +265,19 @@ impl<'a> CheckCtx<'a> {
                 }
                 Ok(())
             }
+            Expr::StructInit { fields, .. } => {
+                for (_, val) in fields {
+                    self.check_expr(val)?;
+                }
+                Ok(())
+            }
+            Expr::Lambda { body, .. } => {
+                let inner = self.child(true, false);
+                for s in body {
+                    inner.check_stmt(s)?;
+                }
+                Ok(())
+            }
             Expr::Unary { expr, .. } => self.check_expr(expr),
             Expr::Binary { left, right, .. } => {
                 self.check_expr(left)?;
@@ -274,7 +300,7 @@ impl<'a> CheckCtx<'a> {
                 }
                 match name.as_str() {
                     "ends_with" | "starts_with" | "contains" | "split" | "join" | "push"
-                    | "has" => {
+                    | "has" | "filter" | "map" => {
                         self.require_arity(name, args.len(), 1, *span)?;
                     }
                     "replace" | "slice" => {
@@ -570,6 +596,8 @@ impl<'a> CheckCtx<'a> {
                                 }
                             }
                             Ok(())
+                        } else if let Some(&want) = self.closure_vars.get(other) {
+                            self.require_arity(other, args.len(), want, *span)
                         } else {
                             Err(WardError::new(
                                 *span,

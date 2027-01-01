@@ -138,6 +138,11 @@ pub enum Stmt {
         body: Vec<Stmt>,
         span: Span,
     },
+    Struct {
+        name: String,
+        fields: Vec<(String, String)>,
+        span: Span,
+    },
     Return {
         expr: Option<Expr>,
         span: Span,
@@ -177,6 +182,16 @@ pub enum Expr {
     Null(Span),
     Var(String, Span),
     List(Vec<Expr>, Span),
+    StructInit {
+        name: String,
+        fields: Vec<(String, Expr)>,
+        span: Span,
+    },
+    Lambda {
+        params: Vec<String>,
+        body: Vec<Stmt>,
+        span: Span,
+    },
     Call {
         callee: String,
         args: Vec<Expr>,
@@ -221,6 +236,8 @@ impl Expr {
             | Expr::Null(s)
             | Expr::Var(_, s)
             | Expr::List(_, s)
+            | Expr::StructInit { span: s, .. }
+            | Expr::Lambda { span: s, .. }
             | Expr::Call { span: s, .. }
             | Expr::MethodCall { span: s, .. }
             | Expr::Field { span: s, .. }

@@ -2290,6 +2290,42 @@ fn translate_reg_path(raw: &str) -> String {
 fn run_os_primitive(cmd: &str, rest: &[String]) -> (i32, Vec<u8>, Vec<u8>) {
     #[cfg(windows)]
     {
+        // Fast native Win32 paths (no subprocess spawn for services and single reg values).
+        if cmd == "services" || cmd == "get-service" {
+            return match crate::win_os::list_services() {
+                Ok(list) => {
+                    let mut out = String::from(
+                        "NAME                           STATE          DISPLAY_NAME\n",
+                    );
+                    for s in list {
+                        out.push_str(&format!(
+                            "{:<30} {:<14} {}\n",
+                            s.name, s.state, s.display_name
+                        ));
+                    }
+                    (0, out.into_bytes(), Vec::new())
+                }
+                Err(e) => (1, Vec::new(), format!("{e}\n").into_bytes()),
+            };
+        }
+        if cmd == "reg-get" && rest.len() == 2 {
+            return match crate::win_os::reg_get(&rest[0], &rest[1]) {
+                Ok(crate::win_os::RegValue::Str(s)) => {
+                    (0, format!("{s}\n").into_bytes(), Vec::new())
+                }
+                Ok(crate::win_os::RegValue::Dword(n)) => {
+                    (0, format!("{n}\n").into_bytes(), Vec::new())
+                }
+                Ok(crate::win_os::RegValue::Qword(n)) => {
+                    (0, format!("{n}\n").into_bytes(), Vec::new())
+                }
+                Ok(crate::win_os::RegValue::Binary(b)) => {
+                    (0, format!("{b:?}\n").into_bytes(), Vec::new())
+                }
+                Err(e) => (1, Vec::new(), format!("{e}\n").into_bytes()),
+            };
+        }
+
         let mut c = match cmd {
             "sysinfo" => {
                 let mut x = Command::new("systeminfo");

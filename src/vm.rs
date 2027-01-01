@@ -35,6 +35,11 @@ pub enum Value {
         stdout: String,
         stderr: String,
     },
+    Closure {
+        fn_idx: usize,
+        arity: usize,
+        captures: Vec<Value>,
+    },
     Null,
 }
 
@@ -60,6 +65,9 @@ impl fmt::Display for Value {
                 "{{ok: {}, code: {}, stdout: {:?}, stderr: {:?}}}",
                 ok, code, stdout, stderr
             ),
+            Value::Closure { fn_idx, arity, .. } => {
+                write!(f, "<closure#{}({} args)>", fn_idx, arity)
+            }
             Value::Null => write!(f, "null"),
         }
     }
@@ -75,6 +83,7 @@ impl Value {
             Value::List(_) => "list",
             Value::Map(_) => "map",
             Value::Result { .. } => "result",
+            Value::Closure { .. } => "closure",
             Value::Null => "null",
         }
     }
@@ -175,6 +184,8 @@ enum Builtin {
     MethodKeys,
     MethodValues,
     MethodHas,
+    MethodFilter,
+    MethodMap,
 }
 
 #[derive(Clone, Debug)]
@@ -186,6 +197,13 @@ enum Op {
     StoreGlobal(usize),
     Pop,
     BuildList(usize),
+    MakeStruct(String, Vec<String>),
+    MakeClosure {
+        fn_idx: usize,
+        arity: usize,
+        capture_count: usize,
+    },
+    CallClosure(usize),
     Add,
     Sub,
     Mul,
@@ -231,11 +249,16 @@ struct CompiledFn {
     arity: usize,
 }
 
+type PendingLambda = (Vec<String>, Vec<String>, Vec<Stmt>);
+
 struct Compiler {
     fn_indices: HashMap<String, usize>,
     global_indices: HashMap<String, (usize, bool)>,
+    structs: HashMap<String, Vec<(String, String)>>,
     num_globals: usize,
     fns: Vec<CompiledFn>,
+    first_lambda_idx: usize,
+    pending_lambdas: std::sync::Mutex<Vec<PendingLambda>>,
 }
 
 struct LoopCtx {
@@ -505,7 +528,7 @@ impl<'c> FnBuilder<'c> {
                 self.next_local = saved_next;
                 Ok(())
             }
-            Stmt::Fn { .. } => Ok(()),
+            Stmt::Fn { .. } | Stmt::Struct { .. } => Ok(()),
             Stmt::Return { expr, .. } => {
                 match expr {
                     Some(e) => self.compile_expr(e)?,
@@ -569,6 +592,46 @@ impl<'c> FnBuilder<'c> {
                     self.compile_expr(item)?;
                 }
                 self.emit(Op::BuildList(items.len()));
+                Ok(())
+            }
+            Expr::StructInit { name, fields, span } => {
+                if !self.compiler.structs.contains_key(name) {
+                    return Err(WardError::new(
+                        *span,
+                        "type",
+                        format!("unknown struct '{}'", name),
+                    ));
+                }
+                let mut fnames = Vec::with_capacity(fields.len());
+                for (fname, fexpr) in fields {
+                    self.compile_expr(fexpr)?;
+                    fnames.push(fname.clone());
+                }
+                self.emit(Op::MakeStruct(name.clone(), fnames));
+                Ok(())
+            }
+            Expr::Lambda { params, body, .. } => {
+                // Capture any outer local variables referenced inside the lambda body (snapshot by value).
+                let mut free_vars: Vec<String> = Vec::new();
+                collect_free_vars(body, params, &mut free_vars);
+                let mut cap_names: Vec<String> = Vec::new();
+                for name in free_vars {
+                    if let Some((slot, _)) = self.resolve_local(&name) {
+                        self.emit(Op::LoadLocal(slot));
+                        cap_names.push(name);
+                    }
+                }
+                let mut pend = self.compiler.pending_lambdas.lock().unwrap();
+                let fidx = self.compiler.first_lambda_idx + pend.len();
+                let arity = params.len();
+                let cap_count = cap_names.len();
+                pend.push((params.clone(), cap_names, body.clone()));
+                drop(pend);
+                self.emit(Op::MakeClosure {
+                    fn_idx: fidx,
+                    arity,
+                    capture_count: cap_count,
+                });
                 Ok(())
             }
             Expr::Unary { op, expr, .. } => {
@@ -669,6 +732,8 @@ impl<'c> FnBuilder<'c> {
                     "keys" => Builtin::MethodKeys,
                     "values" => Builtin::MethodValues,
                     "has" => Builtin::MethodHas,
+                    "filter" => Builtin::MethodFilter,
+                    "map" => Builtin::MethodMap,
                     other => {
                         return Err(WardError::new(
                             *span,
@@ -742,6 +807,14 @@ impl<'c> FnBuilder<'c> {
                 } else if let Some(&fidx) = self.compiler.fn_indices.get(callee) {
                     self.emit(Op::CallFn(fidx, args.len()));
                     Ok(())
+                } else if let Some((slot, _)) = self.resolve_local(callee) {
+                    self.emit(Op::LoadLocal(slot));
+                    self.emit(Op::CallClosure(args.len()));
+                    Ok(())
+                } else if let Some(&(gidx, _)) = self.compiler.global_indices.get(callee) {
+                    self.emit(Op::LoadGlobal(gidx));
+                    self.emit(Op::CallClosure(args.len()));
+                    Ok(())
                 } else {
                     Err(WardError::new(
                         *span,
@@ -794,17 +867,28 @@ fn compile_program(program: &Program) -> Result<Compiler, WardError> {
         }
     }
 
+    let mut structs: HashMap<String, Vec<(String, String)>> = HashMap::new();
+    for stmt in &program.stmts {
+        if let Stmt::Struct { name, fields, .. } = stmt {
+            structs.insert(name.clone(), fields.clone());
+        }
+    }
+
+    let first_lambda_idx = 1 + fn_defs.len();
     let mut compiler = Compiler {
         fn_indices,
         global_indices,
+        structs,
         num_globals,
-        fns: Vec::with_capacity(fn_defs.len() + 1),
+        fns: Vec::with_capacity(first_lambda_idx),
+        first_lambda_idx,
+        pending_lambdas: std::sync::Mutex::new(Vec::new()),
     };
 
     let main_fn = {
         let mut b = FnBuilder::new(&compiler, true);
         for stmt in &program.stmts {
-            if matches!(stmt, Stmt::Fn { .. }) {
+            if matches!(stmt, Stmt::Fn { .. } | Stmt::Struct { .. }) {
                 continue;
             }
             b.compile_stmt(stmt)?;
@@ -824,6 +908,39 @@ fn compile_program(program: &Program) -> Result<Compiler, WardError> {
         let mut b = FnBuilder::new(&compiler, false);
         for p in params {
             b.alloc_local(Some(p), true);
+        }
+        for s in &body {
+            b.compile_stmt(s)?;
+        }
+        b.emit(Op::Const(Value::Null));
+        b.emit(Op::Return);
+        compiler.fns.push(CompiledFn {
+            code: b.code,
+            num_locals: b.max_locals,
+            arity,
+        });
+    }
+
+    // Drain and compile all lambdas (including nested lambdas emitted while compiling lambdas).
+    let mut next_lambda = 0usize;
+    loop {
+        let next = compiler
+            .pending_lambdas
+            .lock()
+            .unwrap()
+            .get(next_lambda)
+            .cloned();
+        let Some((params, cap_names, body)) = next else {
+            break;
+        };
+        next_lambda += 1;
+        let arity = params.len();
+        let mut b = FnBuilder::new(&compiler, false);
+        for p in params {
+            b.alloc_local(Some(p), true);
+        }
+        for cap in cap_names {
+            b.alloc_local(Some(cap), false);
         }
         for s in &body {
             b.compile_stmt(s)?;
@@ -1731,9 +1848,200 @@ fn run_vm(
                         }
                         Value::Null
                     }
+                    Builtin::MethodFilter => {
+                        if args.len() != 2 {
+                            return Err(WardError::runtime("type", "filter() expects 1 callback"));
+                        }
+                        let list = match &args[0] {
+                            Value::List(l) => l.clone(),
+                            other => {
+                                return Err(WardError::runtime(
+                                    "type",
+                                    format!("filter() expects a list, got {}", other.type_name()),
+                                ));
+                            }
+                        };
+                        let (fidx, arity, caps) = match &args[1] {
+                            Value::Closure {
+                                fn_idx,
+                                arity,
+                                captures,
+                            } => (*fn_idx, *arity, captures.clone()),
+                            other => {
+                                return Err(WardError::runtime(
+                                    "type",
+                                    format!(
+                                        "filter() expects a closure, got {}",
+                                        other.type_name()
+                                    ),
+                                ));
+                            }
+                        };
+                        if arity != 1 {
+                            return Err(WardError::runtime(
+                                "type",
+                                format!("filter() closure must take 1 argument, got {arity}"),
+                            ));
+                        }
+                        let mut out = Vec::new();
+                        for item in list {
+                            let mut call_args = vec![item.clone()];
+                            call_args.extend(caps.iter().cloned());
+                            let res = run_vm(
+                                compiled, effects, globals, fidx, call_args, cancel, deadline,
+                            )?;
+                            if !matches!(res, Value::Bool(false) | Value::Null) {
+                                out.push(item);
+                            }
+                        }
+                        Value::List(out)
+                    }
+                    Builtin::MethodMap => {
+                        if args.len() != 2 {
+                            return Err(WardError::runtime("type", "map() expects 1 callback"));
+                        }
+                        let list = match &args[0] {
+                            Value::List(l) => l.clone(),
+                            other => {
+                                return Err(WardError::runtime(
+                                    "type",
+                                    format!("map() expects a list, got {}", other.type_name()),
+                                ));
+                            }
+                        };
+                        let (fidx, arity, caps) = match &args[1] {
+                            Value::Closure {
+                                fn_idx,
+                                arity,
+                                captures,
+                            } => (*fn_idx, *arity, captures.clone()),
+                            other => {
+                                return Err(WardError::runtime(
+                                    "type",
+                                    format!("map() expects a closure, got {}", other.type_name()),
+                                ));
+                            }
+                        };
+                        if arity != 1 {
+                            return Err(WardError::runtime(
+                                "type",
+                                format!("map() closure must take 1 argument, got {arity}"),
+                            ));
+                        }
+                        let mut out = Vec::with_capacity(list.len());
+                        for item in list {
+                            let mut call_args = vec![item];
+                            call_args.extend(caps.iter().cloned());
+                            let res = run_vm(
+                                compiled, effects, globals, fidx, call_args, cancel, deadline,
+                            )?;
+                            out.push(res);
+                        }
+                        Value::List(out)
+                    }
                     other => call_builtin(*other, args, effects)?,
                 };
                 stack.push(ret);
+                Ok(())
+            }
+            Op::MakeStruct(name, fnames) => {
+                let start = stack.len() - fnames.len();
+                let vals: Vec<Value> = stack.drain(start..).collect();
+                let Some(def) = compiled.structs.get(name) else {
+                    return Err(WardError::runtime(
+                        "type",
+                        format!("unknown struct '{}'", name),
+                    ));
+                };
+                if fnames.len() != def.len() {
+                    return Err(WardError::runtime(
+                        "type",
+                        format!(
+                            "struct '{}' expects {} fields, got {}",
+                            name,
+                            def.len(),
+                            fnames.len()
+                        ),
+                    ));
+                }
+                let mut map = BTreeMap::new();
+                map.insert("__type__".to_string(), Value::Str(name.clone()));
+                for (fname, val) in fnames.iter().zip(vals) {
+                    let Some((_, want_ty)) = def.iter().find(|(dn, _)| dn == fname) else {
+                        return Err(WardError::runtime(
+                            "type",
+                            format!("unknown field '{}' on struct '{}'", fname, name),
+                        ));
+                    };
+                    if !struct_type_matches(want_ty, &val) {
+                        return Err(WardError::runtime(
+                            "type",
+                            format!(
+                                "struct '{}.{}' expects {}, got {}",
+                                name,
+                                fname,
+                                want_ty,
+                                val.type_name()
+                            ),
+                        ));
+                    }
+                    map.insert(fname.clone(), val);
+                }
+                stack.push(Value::Map(map));
+                Ok(())
+            }
+            Op::MakeClosure {
+                fn_idx,
+                arity,
+                capture_count,
+            } => {
+                let start = stack.len() - *capture_count;
+                let captures: Vec<Value> = stack.drain(start..).collect();
+                stack.push(Value::Closure {
+                    fn_idx: *fn_idx,
+                    arity: *arity,
+                    captures,
+                });
+                Ok(())
+            }
+            Op::CallClosure(argc) => {
+                let callee = stack.pop().unwrap();
+                let (fidx, arity, caps) = match callee {
+                    Value::Closure {
+                        fn_idx,
+                        arity,
+                        captures,
+                    } => (fn_idx, arity, captures),
+                    other => {
+                        return Err(WardError::runtime(
+                            "type",
+                            format!("value of type '{}' is not callable", other.type_name()),
+                        ));
+                    }
+                };
+                if *argc != arity {
+                    return Err(WardError::runtime(
+                        "type",
+                        format!("closure expects {} argument(s), got {}", arity, argc),
+                    ));
+                }
+                if frames.len() >= MAX_CALL_DEPTH {
+                    return Err(WardError::runtime(
+                        "limit",
+                        format!("recursion depth limit ({}) exceeded", MAX_CALL_DEPTH),
+                    ));
+                }
+                let new_base = stack.len() - *argc;
+                stack.extend(caps);
+                let need = compiled.fns[fidx].num_locals;
+                if stack.len() - new_base < need {
+                    stack.resize(new_base + need, Value::Null);
+                }
+                frames.push(Frame {
+                    fn_idx: fidx,
+                    ip: 0,
+                    base: new_base,
+                });
                 Ok(())
             }
             Op::CallFn(fidx, argc) => {
@@ -2403,5 +2711,153 @@ fn call_builtin(b: Builtin, args: Vec<Value>, effects: &Effects) -> Result<Value
                 format!("type {} has no method 'has'", other.type_name()),
             )),
         },
+        Builtin::MethodFilter | Builtin::MethodMap => unreachable!(),
+    }
+}
+
+fn struct_type_matches(want: &str, val: &Value) -> bool {
+    match want {
+        "any" => true,
+        "int" => matches!(val, Value::Int(_)),
+        "float" => matches!(val, Value::Float(_) | Value::Int(_)),
+        "str" | "string" => matches!(val, Value::Str(_)),
+        "bool" => matches!(val, Value::Bool(_)),
+        "list" => matches!(val, Value::List(_)),
+        "map" => matches!(val, Value::Map(_)),
+        "null" => matches!(val, Value::Null),
+        other => match val {
+            Value::Map(m) => matches!(m.get("__type__"), Some(Value::Str(t)) if t == other),
+            _ => false,
+        },
+    }
+}
+
+fn collect_free_vars(stmts: &[Stmt], params: &[String], out: &mut Vec<String>) {
+    let mut bound: Vec<String> = params.to_vec();
+    for s in stmts {
+        collect_free_vars_stmt(s, &mut bound, out);
+    }
+}
+
+fn collect_free_vars_stmt(stmt: &Stmt, bound: &mut Vec<String>, out: &mut Vec<String>) {
+    match stmt {
+        Stmt::Let { name, expr, .. } => {
+            collect_free_vars_expr(expr, bound, out);
+            bound.push(name.clone());
+        }
+        Stmt::Assign { name, expr, .. } => {
+            if !bound.contains(name) && !out.contains(name) {
+                out.push(name.clone());
+            }
+            collect_free_vars_expr(expr, bound, out);
+        }
+        Stmt::If {
+            cond,
+            then_body,
+            else_body,
+        } => {
+            collect_free_vars_expr(cond, bound, out);
+            for s in then_body {
+                collect_free_vars_stmt(s, bound, out);
+            }
+            if let Some(eb) = else_body {
+                for s in eb {
+                    collect_free_vars_stmt(s, bound, out);
+                }
+            }
+        }
+        Stmt::For { var, iter, body } => {
+            collect_free_vars_expr(iter, bound, out);
+            let mut inner = bound.clone();
+            inner.push(var.clone());
+            for s in body {
+                collect_free_vars_stmt(s, &mut inner, out);
+            }
+        }
+        Stmt::While { cond, body } => {
+            collect_free_vars_expr(cond, bound, out);
+            for s in body {
+                collect_free_vars_stmt(s, bound, out);
+            }
+        }
+        Stmt::Try {
+            try_body,
+            err_var,
+            catch_body,
+        } => {
+            for s in try_body {
+                collect_free_vars_stmt(s, bound, out);
+            }
+            let mut inner = bound.clone();
+            inner.push(err_var.clone());
+            for s in catch_body {
+                collect_free_vars_stmt(s, &mut inner, out);
+            }
+        }
+        Stmt::Return { expr: Some(e), .. } | Stmt::Expr(e) => {
+            collect_free_vars_expr(e, bound, out);
+        }
+        Stmt::Return { expr: None, .. }
+        | Stmt::Break(_)
+        | Stmt::Continue(_)
+        | Stmt::Fn { .. }
+        | Stmt::Struct { .. } => {}
+    }
+}
+
+fn collect_free_vars_expr(expr: &Expr, bound: &[String], out: &mut Vec<String>) {
+    match expr {
+        Expr::Var(name, _) => {
+            if !bound.contains(name) && !out.contains(name) {
+                out.push(name.clone());
+            }
+        }
+        Expr::List(items, _) => {
+            for e in items {
+                collect_free_vars_expr(e, bound, out);
+            }
+        }
+        Expr::StructInit { fields, .. } => {
+            for (_, e) in fields {
+                collect_free_vars_expr(e, bound, out);
+            }
+        }
+        Expr::Lambda { params, body, .. } => {
+            let mut inner = bound.to_vec();
+            inner.extend(params.iter().cloned());
+            for s in body {
+                collect_free_vars_stmt(s, &mut inner, out);
+            }
+        }
+        Expr::Call { callee, args, .. } => {
+            if !bound.contains(callee) && !out.contains(callee) && !callee.contains('.') {
+                out.push(callee.clone());
+            }
+            for e in args {
+                collect_free_vars_expr(e, bound, out);
+            }
+        }
+        Expr::MethodCall { target, args, .. } => {
+            collect_free_vars_expr(target, bound, out);
+            for e in args {
+                collect_free_vars_expr(e, bound, out);
+            }
+        }
+        Expr::Field { target, .. } | Expr::Unary { expr: target, .. } => {
+            collect_free_vars_expr(target, bound, out);
+        }
+        Expr::Index { target, index, .. } => {
+            collect_free_vars_expr(target, bound, out);
+            collect_free_vars_expr(index, bound, out);
+        }
+        Expr::Binary { left, right, .. } => {
+            collect_free_vars_expr(left, bound, out);
+            collect_free_vars_expr(right, bound, out);
+        }
+        Expr::Int(_, _)
+        | Expr::Float(_, _)
+        | Expr::Bool(_, _)
+        | Expr::Str(_, _)
+        | Expr::Null(_) => {}
     }
 }

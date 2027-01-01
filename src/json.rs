@@ -49,7 +49,7 @@ fn write_str(s: &str, out: &mut String) {
 
 fn write_value(val: &Value, out: &mut String) {
     match val {
-        Value::Null => out.push_str("null"),
+        Value::Null | Value::Closure { .. } => out.push_str("null"),
         Value::Bool(b) => out.push_str(if *b { "true" } else { "false" }),
         Value::Int(n) => out.push_str(&n.to_string()),
         Value::Float(n) => {

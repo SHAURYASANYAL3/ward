@@ -36,6 +36,8 @@ pub enum TokenKind {
     RBrace,
     Comma,
     Dot,
+    Colon,
+    Pipe,
 
     // Operators
     Plus,
@@ -125,6 +127,8 @@ pub fn tokenize(src: &str) -> Result<Vec<Token>, WardError> {
             '}' => Some(TokenKind::RBrace),
             ',' => Some(TokenKind::Comma),
             '.' => Some(TokenKind::Dot),
+            ':' => Some(TokenKind::Colon),
+            '|' => Some(TokenKind::Pipe),
             '+' => Some(TokenKind::Plus),
             '-' => Some(TokenKind::Minus),
             '*' => Some(TokenKind::Star),
