@@ -35,3 +35,43 @@ jobs:
           path: |
             uslbs/results/report.md
             uslbs/results/raw_samples.csv
+
+  blood-compare:
+    name: Ward vs Blood (${{ matrix.os }})
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Build Ward release binary
+        run: cargo build --release --locked
+      - name: Install Blood (best-effort)
+        shell: bash
+        run: |
+          if [ "${{ runner.os }}" = "Linux" ]; then
+            sudo apt-get update -qq && sudo apt-get install -y -qq clang lld || true
+          fi
+          curl -fsSL https://blood-lang.org/install.sh | sh || echo "blood install failed"
+          if [ -d "$HOME/.blood/bin" ]; then
+            echo "$HOME/.blood/bin" >> "$GITHUB_PATH"
+          fi
+      - name: Run Ward vs Blood comparison (30 reps)
+        shell: python
+        run: |
+          import pathlib, shutil, subprocess, sys
+          ward = str(pathlib.Path("target/release/ward").resolve())
+          blood = shutil.which("blood") or str(pathlib.Path.home() / ".blood/bin/blood")
+          subprocess.run([sys.executable, "uslbs/blood_compare.py", ward, blood, "uslbs/results_blood"], check=True)
+      - name: Upload Ward vs Blood artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: ward-vs-blood-${{ matrix.os }}
+          path: |
+            uslbs/results_blood/ward-vs-blood.md
+            uslbs/results_blood/ward-vs-blood.json
