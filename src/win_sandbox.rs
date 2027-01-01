@@ -159,6 +159,776 @@ pub fn job_objects_available() -> bool {
     }
 }
 
+/// Probes whether Windows AppContainer SID derivation works on the current host.
+pub fn appcontainer_available() -> bool {
+    #[cfg(windows)]
+    {
+        let name = to_wide("Ward.Sandbox.Probe");
+        let mut sid: *mut c_void = null_mut();
+        // SAFETY: `name` is null-terminated UTF-16; `sid` receives an allocated SID on success.
+        let hr = unsafe { DeriveAppContainerSidFromAppContainerName(name.as_ptr(), &mut sid) };
+        if hr >= 0 && !sid.is_null() {
+            unsafe {
+                FreeSid(sid);
+            }
+            true
+        } else {
+            false
+        }
+    }
+    #[cfg(not(windows))]
+    {
+        false
+    }
+}
+
+#[cfg(windows)]
+const ERROR_ALREADY_EXISTS_HR: i32 = 0x8007_00B7u32 as i32;
+#[cfg(windows)]
+const PROC_THREAD_ATTRIBUTE_SECURITY_CAPABILITIES: usize = 0x0002_0009;
+#[cfg(windows)]
+const EXTENDED_STARTUPINFO_PRESENT: u32 = 0x0008_0000;
+#[cfg(windows)]
+const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+#[cfg(windows)]
+const CREATE_UNICODE_ENVIRONMENT: u32 = 0x0000_0400;
+#[cfg(windows)]
+const STARTF_USESTDHANDLES: u32 = 0x0000_0100;
+#[cfg(windows)]
+const HANDLE_FLAG_INHERIT: u32 = 0x0000_0001;
+#[cfg(windows)]
+const WAIT_OBJECT_0: u32 = 0;
+#[cfg(windows)]
+const SE_CAPABILITY_ENABLED: u32 = 0x0000_0004;
+#[cfg(windows)]
+const SE_FILE_OBJECT: i32 = 1;
+#[cfg(windows)]
+const DACL_SECURITY_INFORMATION: u32 = 0x0000_0004;
+#[cfg(windows)]
+const GRANT_ACCESS: i32 = 1;
+#[cfg(windows)]
+const REVOKE_ACCESS: i32 = 4;
+#[cfg(windows)]
+const SUB_CONTAINERS_AND_OBJECTS_INHERIT: u32 = 3;
+#[cfg(windows)]
+const TRUSTEE_IS_SID: i32 = 0;
+#[cfg(windows)]
+const TRUSTEE_IS_UNKNOWN: i32 = 0;
+#[cfg(windows)]
+const FILE_GENERIC_READ: u32 = 0x0012_0089;
+#[cfg(windows)]
+const FILE_GENERIC_WRITE: u32 = 0x0012_0116;
+#[cfg(windows)]
+const FILE_GENERIC_EXECUTE: u32 = 0x0012_00A0;
+#[cfg(windows)]
+const DELETE_ACCESS: u32 = 0x0001_0000;
+
+#[cfg(windows)]
+#[repr(C)]
+struct SidAndAttributes {
+    sid: *mut c_void,
+    attributes: u32,
+}
+
+#[cfg(windows)]
+#[repr(C)]
+struct SecurityCapabilities {
+    app_container_sid: *mut c_void,
+    capabilities: *mut SidAndAttributes,
+    capability_count: u32,
+    reserved: u32,
+}
+
+#[cfg(windows)]
+#[repr(C)]
+struct SecurityAttributes {
+    n_length: u32,
+    lp_security_descriptor: *mut c_void,
+    b_inherit_handle: i32,
+}
+
+#[cfg(windows)]
+#[repr(C)]
+struct StartupInfoW {
+    cb: u32,
+    lp_reserved: *mut u16,
+    lp_desktop: *mut u16,
+    lp_title: *mut u16,
+    dw_x: u32,
+    dw_y: u32,
+    dw_x_size: u32,
+    dw_y_size: u32,
+    dw_x_count_chars: u32,
+    dw_y_count_chars: u32,
+    dw_fill_attribute: u32,
+    dw_flags: u32,
+    w_show_window: u16,
+    cb_reserved2: u16,
+    lp_reserved2: *mut u8,
+    h_std_input: *mut c_void,
+    h_std_output: *mut c_void,
+    h_std_error: *mut c_void,
+}
+
+#[cfg(windows)]
+#[repr(C)]
+struct StartupInfoExW {
+    startup_info: StartupInfoW,
+    lp_attribute_list: *mut c_void,
+}
+
+#[cfg(windows)]
+#[repr(C)]
+struct ProcessInformation {
+    h_process: *mut c_void,
+    h_thread: *mut c_void,
+    dw_process_id: u32,
+    dw_thread_id: u32,
+}
+
+#[cfg(windows)]
+#[repr(C)]
+struct TrusteeW {
+    p_multiple_trustee: *mut c_void,
+    multiple_trustee_operation: i32,
+    trustee_form: i32,
+    trustee_type: i32,
+    ptstr_name: *mut u16,
+}
+
+#[cfg(windows)]
+#[repr(C)]
+struct ExplicitAccessW {
+    grf_access_permissions: u32,
+    grf_access_mode: i32,
+    grf_inheritance: u32,
+    trustee: TrusteeW,
+}
+
+#[cfg(windows)]
+#[link(name = "userenv")]
+unsafe extern "system" {
+    fn CreateAppContainerProfile(
+        psz_app_container_name: *const u16,
+        psz_display_name: *const u16,
+        psz_description: *const u16,
+        p_capabilities: *const SidAndAttributes,
+        dw_capability_count: u32,
+        pp_sid_app_container_sid: *mut *mut c_void,
+    ) -> i32;
+    fn DeriveAppContainerSidFromAppContainerName(
+        psz_app_container_name: *const u16,
+        pp_sid_app_container_sid: *mut *mut c_void,
+    ) -> i32;
+}
+
+#[cfg(windows)]
+#[link(name = "advapi32")]
+unsafe extern "system" {
+    fn ConvertStringSidToSidW(string_sid: *const u16, sid: *mut *mut c_void) -> i32;
+    fn FreeSid(p_sid: *mut c_void) -> *mut c_void;
+    fn GetNamedSecurityInfoW(
+        p_object_name: *const u16,
+        object_type: i32,
+        security_info: u32,
+        ppsid_owner: *mut *mut c_void,
+        ppsid_group: *mut *mut c_void,
+        pp_dacl: *mut *mut c_void,
+        pp_sacl: *mut *mut c_void,
+        pp_security_descriptor: *mut *mut c_void,
+    ) -> u32;
+    fn SetEntriesInAclW(
+        c_count_of_explicit_entries: u32,
+        p_list_of_explicit_entries: *const ExplicitAccessW,
+        old_acl: *mut c_void,
+        new_acl: *mut *mut c_void,
+    ) -> u32;
+    fn SetNamedSecurityInfoW(
+        p_object_name: *const u16,
+        object_type: i32,
+        security_info: u32,
+        psid_owner: *mut c_void,
+        psid_group: *mut c_void,
+        p_dacl: *mut c_void,
+        p_sacl: *mut c_void,
+    ) -> u32;
+}
+
+#[cfg(windows)]
+unsafe extern "system" {
+    fn LocalFree(h_mem: *mut c_void) -> *mut c_void;
+    fn CreatePipe(
+        h_read_pipe: *mut *mut c_void,
+        h_write_pipe: *mut *mut c_void,
+        lp_pipe_attributes: *const SecurityAttributes,
+        n_size: u32,
+    ) -> i32;
+    fn SetHandleInformation(h_object: *mut c_void, dw_mask: u32, dw_flags: u32) -> i32;
+    fn InitializeProcThreadAttributeList(
+        lp_attribute_list: *mut c_void,
+        dw_attribute_count: u32,
+        dw_flags: u32,
+        lp_size: *mut usize,
+    ) -> i32;
+    fn UpdateProcThreadAttribute(
+        lp_attribute_list: *mut c_void,
+        dw_flags: u32,
+        attribute: usize,
+        lp_value: *mut c_void,
+        cb_size: usize,
+        lp_previous_value: *mut c_void,
+        lp_return_size: *mut usize,
+    ) -> i32;
+    fn DeleteProcThreadAttributeList(lp_attribute_list: *mut c_void);
+    fn CreateProcessW(
+        lp_application_name: *const u16,
+        lp_command_line: *mut u16,
+        lp_process_attributes: *const SecurityAttributes,
+        lp_thread_attributes: *const SecurityAttributes,
+        b_inherit_handles: i32,
+        dw_creation_flags: u32,
+        lp_environment: *const c_void,
+        lp_current_directory: *const u16,
+        lp_startup_info: *const StartupInfoExW,
+        lp_process_information: *mut ProcessInformation,
+    ) -> i32;
+    fn WaitForSingleObject(h_handle: *mut c_void, dw_milliseconds: u32) -> u32;
+    fn GetExitCodeProcess(h_process: *mut c_void, lp_exit_code: *mut u32) -> i32;
+    fn TerminateProcess(h_process: *mut c_void, u_exit_code: u32) -> i32;
+}
+
+#[cfg(windows)]
+fn to_wide(s: &str) -> Vec<u16> {
+    use std::os::windows::ffi::OsStrExt;
+    std::ffi::OsStr::new(s)
+        .encode_wide()
+        .chain(std::iter::once(0))
+        .collect()
+}
+
+#[cfg(windows)]
+fn quote_windows_arg(arg: &str) -> String {
+    if !arg.is_empty() && !arg.chars().any(|c| c.is_whitespace() || c == '"') {
+        return arg.to_string();
+    }
+    let mut out = String::from("\"");
+    let mut backslashes = 0usize;
+    for ch in arg.chars() {
+        if ch == '\\' {
+            backslashes += 1;
+        } else if ch == '"' {
+            for _ in 0..(backslashes * 2 + 1) {
+                out.push('\\');
+            }
+            out.push('"');
+            backslashes = 0;
+        } else {
+            for _ in 0..backslashes {
+                out.push('\\');
+            }
+            backslashes = 0;
+            out.push(ch);
+        }
+    }
+    for _ in 0..(backslashes * 2) {
+        out.push('\\');
+    }
+    out.push('"');
+    out
+}
+
+/// RAII handle guarding temporary explicit AppContainer ACEs on a path.
+/// Revokes the exact ACE for `sid` on drop so original host DACLs are restored.
+#[cfg(windows)]
+struct AclGuard {
+    path_wide: Vec<u16>,
+    sid: *mut c_void,
+}
+
+#[cfg(windows)]
+impl AclGuard {
+    fn grant(path: &std::path::Path, sid: *mut c_void, write: bool) -> Option<Self> {
+        if !path.exists() {
+            return None;
+        }
+        let raw = path.to_string_lossy();
+        let path_wide = to_wide(raw.strip_prefix(r"\\?\").unwrap_or(&raw));
+        let access = if write {
+            FILE_GENERIC_READ | FILE_GENERIC_WRITE | FILE_GENERIC_EXECUTE | DELETE_ACCESS
+        } else {
+            FILE_GENERIC_READ | FILE_GENERIC_EXECUTE
+        };
+        let mut old_dacl: *mut c_void = null_mut();
+        let mut sd: *mut c_void = null_mut();
+        let rc = unsafe {
+            GetNamedSecurityInfoW(
+                path_wide.as_ptr(),
+                SE_FILE_OBJECT,
+                DACL_SECURITY_INFORMATION,
+                null_mut(),
+                null_mut(),
+                &mut old_dacl,
+                null_mut(),
+                &mut sd,
+            )
+        };
+        if rc != 0 {
+            return None;
+        }
+        let ea = ExplicitAccessW {
+            grf_access_permissions: access,
+            grf_access_mode: GRANT_ACCESS,
+            grf_inheritance: SUB_CONTAINERS_AND_OBJECTS_INHERIT,
+            trustee: TrusteeW {
+                p_multiple_trustee: null_mut(),
+                multiple_trustee_operation: 0,
+                trustee_form: TRUSTEE_IS_SID,
+                trustee_type: TRUSTEE_IS_UNKNOWN,
+                ptstr_name: sid.cast::<u16>(),
+            },
+        };
+        let mut new_dacl: *mut c_void = null_mut();
+        let rc2 = unsafe { SetEntriesInAclW(1, &ea, old_dacl, &mut new_dacl) };
+        if rc2 != 0 || new_dacl.is_null() {
+            unsafe {
+                LocalFree(sd);
+            }
+            return None;
+        }
+        let rc3 = unsafe {
+            SetNamedSecurityInfoW(
+                path_wide.as_ptr(),
+                SE_FILE_OBJECT,
+                DACL_SECURITY_INFORMATION,
+                null_mut(),
+                null_mut(),
+                new_dacl,
+                null_mut(),
+            )
+        };
+        unsafe {
+            LocalFree(new_dacl);
+            LocalFree(sd);
+        }
+        if rc3 != 0 {
+            return None;
+        }
+        Some(Self { path_wide, sid })
+    }
+}
+
+#[cfg(windows)]
+impl Drop for AclGuard {
+    fn drop(&mut self) {
+        let mut old_dacl: *mut c_void = null_mut();
+        let mut sd: *mut c_void = null_mut();
+        let rc = unsafe {
+            GetNamedSecurityInfoW(
+                self.path_wide.as_ptr(),
+                SE_FILE_OBJECT,
+                DACL_SECURITY_INFORMATION,
+                null_mut(),
+                null_mut(),
+                &mut old_dacl,
+                null_mut(),
+                &mut sd,
+            )
+        };
+        if rc != 0 {
+            return;
+        }
+        let ea = ExplicitAccessW {
+            grf_access_permissions: 0,
+            grf_access_mode: REVOKE_ACCESS,
+            grf_inheritance: SUB_CONTAINERS_AND_OBJECTS_INHERIT,
+            trustee: TrusteeW {
+                p_multiple_trustee: null_mut(),
+                multiple_trustee_operation: 0,
+                trustee_form: TRUSTEE_IS_SID,
+                trustee_type: TRUSTEE_IS_UNKNOWN,
+                ptstr_name: self.sid.cast::<u16>(),
+            },
+        };
+        let mut new_dacl: *mut c_void = null_mut();
+        let rc2 = unsafe { SetEntriesInAclW(1, &ea, old_dacl, &mut new_dacl) };
+        if rc2 == 0 && !new_dacl.is_null() {
+            unsafe {
+                SetNamedSecurityInfoW(
+                    self.path_wide.as_ptr(),
+                    SE_FILE_OBJECT,
+                    DACL_SECURITY_INFORMATION,
+                    null_mut(),
+                    null_mut(),
+                    new_dacl,
+                    null_mut(),
+                );
+                LocalFree(new_dacl);
+            }
+        }
+        unsafe {
+            LocalFree(sd);
+        }
+    }
+}
+
+/// Live child process launched inside a Windows AppContainer + kill-on-close Job Object.
+#[cfg(windows)]
+pub struct AppContainerChild {
+    process: *mut c_void,
+    pub stdout: Option<std::fs::File>,
+    pub stderr: Option<std::fs::File>,
+    _job: Option<JobObject>,
+    _acl_guards: Vec<AclGuard>,
+    app_sid: *mut c_void,
+    net_sid: *mut c_void,
+}
+
+#[cfg(windows)]
+impl AppContainerChild {
+    pub fn try_wait(&mut self) -> Option<i32> {
+        let rc = unsafe { WaitForSingleObject(self.process, 0) };
+        if rc == WAIT_OBJECT_0 {
+            let mut code: u32 = 1;
+            unsafe {
+                GetExitCodeProcess(self.process, &mut code);
+            }
+            Some(code as i32)
+        } else {
+            None
+        }
+    }
+
+    pub fn kill(&mut self) {
+        if let Some(ref j) = self._job {
+            j.terminate(1);
+        }
+        unsafe {
+            TerminateProcess(self.process, 1);
+        }
+    }
+
+    pub fn wait(&mut self) -> i32 {
+        unsafe {
+            WaitForSingleObject(self.process, u32::MAX);
+            let mut code: u32 = 1;
+            GetExitCodeProcess(self.process, &mut code);
+            code as i32
+        }
+    }
+}
+
+#[cfg(windows)]
+impl Drop for AppContainerChild {
+    fn drop(&mut self) {
+        // Drop ACL guards before freeing app_sid.
+        self._acl_guards.clear();
+        if !self.process.is_null() {
+            unsafe {
+                CloseHandle(self.process);
+            }
+        }
+        if !self.net_sid.is_null() {
+            unsafe {
+                LocalFree(self.net_sid);
+            }
+        }
+        if !self.app_sid.is_null() {
+            unsafe {
+                FreeSid(self.app_sid);
+            }
+        }
+    }
+}
+
+/// Spawns `bin` with `args` inside a Windows AppContainer, granting explicit ACLs
+/// strictly for `fs_read` / `fs_write` and adding `internetClient` only if `allow_net`.
+#[cfg(windows)]
+pub fn spawn_in_appcontainer(
+    bin: &str,
+    args: &[String],
+    env_vars: &[(String, String)],
+    fs_read: &[std::path::PathBuf],
+    fs_write: &[std::path::PathBuf],
+    allow_net: bool,
+) -> Result<AppContainerChild, String> {
+    use std::os::windows::io::FromRawHandle;
+
+    let profile_name = to_wide("Ward.Sandbox.Child");
+    let display_name = to_wide("Ward AppContainer Sandbox");
+    let desc = to_wide("Capability-scoped child process isolation for Ward");
+    let mut app_sid: *mut c_void = null_mut();
+    let hr = unsafe {
+        CreateAppContainerProfile(
+            profile_name.as_ptr(),
+            display_name.as_ptr(),
+            desc.as_ptr(),
+            null_mut(),
+            0,
+            &mut app_sid,
+        )
+    };
+    if hr == ERROR_ALREADY_EXISTS_HR {
+        let hr2 = unsafe {
+            DeriveAppContainerSidFromAppContainerName(profile_name.as_ptr(), &mut app_sid)
+        };
+        if hr2 < 0 || app_sid.is_null() {
+            return Err(format!(
+                "DeriveAppContainerSid failed: 0x{:08x}",
+                hr2 as u32
+            ));
+        }
+    } else if hr < 0 || app_sid.is_null() {
+        return Err(format!(
+            "CreateAppContainerProfile failed: 0x{:08x}",
+            hr as u32
+        ));
+    }
+
+    // Grant temporary explicit ACLs only for declared paths (revoked on Drop).
+    let mut acl_guards = Vec::new();
+    for p in fs_read {
+        if let Some(g) = AclGuard::grant(p, app_sid, false) {
+            acl_guards.push(g);
+        }
+    }
+    for p in fs_write {
+        if let Some(g) = AclGuard::grant(p, app_sid, true) {
+            acl_guards.push(g);
+        }
+    }
+
+    // Attach internetClient SID (S-1-15-3-1) strictly when allow_net is true.
+    let mut net_sid: *mut c_void = null_mut();
+    let mut caps: Vec<SidAndAttributes> = Vec::new();
+    if allow_net {
+        let sid_str = to_wide("S-1-15-3-1");
+        if unsafe { ConvertStringSidToSidW(sid_str.as_ptr(), &mut net_sid) } != 0
+            && !net_sid.is_null()
+        {
+            caps.push(SidAndAttributes {
+                sid: net_sid,
+                attributes: SE_CAPABILITY_ENABLED,
+            });
+        }
+    }
+
+    let mut sec_caps = SecurityCapabilities {
+        app_container_sid: app_sid,
+        capabilities: if caps.is_empty() {
+            null_mut()
+        } else {
+            caps.as_mut_ptr()
+        },
+        capability_count: caps.len() as u32,
+        reserved: 0,
+    };
+
+    // Create stdout & stderr pipes.
+    let sa = SecurityAttributes {
+        n_length: size_of::<SecurityAttributes>() as u32,
+        lp_security_descriptor: null_mut(),
+        b_inherit_handle: 1,
+    };
+    let (mut out_r, mut out_w): (*mut c_void, *mut c_void) = (null_mut(), null_mut());
+    let (mut err_r, mut err_w): (*mut c_void, *mut c_void) = (null_mut(), null_mut());
+    if unsafe { CreatePipe(&mut out_r, &mut out_w, &sa, 0) } == 0
+        || unsafe { CreatePipe(&mut err_r, &mut err_w, &sa, 0) } == 0
+    {
+        for h in [out_r, out_w, err_r, err_w] {
+            if !h.is_null() {
+                unsafe { CloseHandle(h) };
+            }
+        }
+        drop(acl_guards);
+        if !net_sid.is_null() {
+            unsafe { LocalFree(net_sid) };
+        }
+        unsafe { FreeSid(app_sid) };
+        return Err("CreatePipe failed for AppContainer child".into());
+    }
+    unsafe {
+        SetHandleInformation(out_r, HANDLE_FLAG_INHERIT, 0);
+        SetHandleInformation(err_r, HANDLE_FLAG_INHERIT, 0);
+    }
+
+    // Initialize proc thread attribute list with SECURITY_CAPABILITIES.
+    let mut attr_size: usize = 0;
+    unsafe {
+        InitializeProcThreadAttributeList(null_mut(), 1, 0, &mut attr_size);
+    }
+    let mut attr_buf = vec![0u8; attr_size.max(64)];
+    let attr_list = attr_buf.as_mut_ptr().cast::<c_void>();
+    let init_ok = unsafe { InitializeProcThreadAttributeList(attr_list, 1, 0, &mut attr_size) };
+    let upd_ok = if init_ok != 0 {
+        unsafe {
+            UpdateProcThreadAttribute(
+                attr_list,
+                0,
+                PROC_THREAD_ATTRIBUTE_SECURITY_CAPABILITIES,
+                (&mut sec_caps as *mut SecurityCapabilities).cast::<c_void>(),
+                size_of::<SecurityCapabilities>(),
+                null_mut(),
+                null_mut(),
+            )
+        }
+    } else {
+        0
+    };
+    if init_ok == 0 || upd_ok == 0 {
+        if init_ok != 0 {
+            unsafe { DeleteProcThreadAttributeList(attr_list) };
+        }
+        for h in [out_r, out_w, err_r, err_w] {
+            unsafe { CloseHandle(h) };
+        }
+        drop(acl_guards);
+        if !net_sid.is_null() {
+            unsafe { LocalFree(net_sid) };
+        }
+        unsafe { FreeSid(app_sid) };
+        return Err("failed to initialize AppContainer SECURITY_CAPABILITIES".into());
+    }
+
+    // Resolve unqualified executable names (e.g. "cmd") via PATH so CreateProcessW finds them reliably.
+    let resolved_bin = if std::path::Path::new(bin).components().count() == 1 {
+        let path_val = env_vars
+            .iter()
+            .find(|(k, _)| k.eq_ignore_ascii_case("PATH"))
+            .map(|(_, v)| v.as_str())
+            .unwrap_or("");
+        let mut found = bin.to_string();
+        for dir in std::env::split_paths(path_val) {
+            if dir.as_os_str().is_empty() {
+                continue;
+            }
+            for ext in ["", ".exe", ".com"] {
+                let cand = dir.join(format!("{bin}{ext}"));
+                if cand.is_file() {
+                    found = cand.to_string_lossy().into_owned();
+                    break;
+                }
+            }
+            if found != bin {
+                break;
+            }
+        }
+        found
+    } else {
+        bin.to_string()
+    };
+
+    // Build command line and minimal UTF-16 environment block (always double-NUL terminated).
+    let mut cmdline_parts = vec![quote_windows_arg(&resolved_bin)];
+    for a in args {
+        cmdline_parts.push(quote_windows_arg(a));
+    }
+    let mut cmdline_w = to_wide(&cmdline_parts.join(" "));
+    let mut env_pairs: Vec<(String, String)> = env_vars.to_vec();
+    for k in [
+        "SystemDrive",
+        "USERPROFILE",
+        "LOCALAPPDATA",
+        "APPDATA",
+        "ProgramData",
+    ] {
+        if !env_pairs.iter().any(|(ek, _)| ek.eq_ignore_ascii_case(k)) {
+            if let Ok(v) = std::env::var(k) {
+                env_pairs.push((k.to_string(), v));
+            }
+        }
+    }
+    env_pairs.sort_by_key(|a| a.0.to_ascii_uppercase());
+    let mut env_w: Vec<u16> = Vec::new();
+    for (k, v) in &env_pairs {
+        use std::os::windows::ffi::OsStrExt;
+        env_w.extend(std::ffi::OsStr::new(&format!("{k}={v}")).encode_wide());
+        env_w.push(0);
+    }
+    if env_w.is_empty() {
+        env_w.push(0);
+    }
+    env_w.push(0);
+
+    let mut si: StartupInfoExW = unsafe { zeroed() };
+    si.startup_info.cb = size_of::<StartupInfoExW>() as u32;
+    si.startup_info.dw_flags = STARTF_USESTDHANDLES;
+    si.startup_info.h_std_output = out_w;
+    si.startup_info.h_std_error = err_w;
+    si.lp_attribute_list = attr_list;
+    let mut pi: ProcessInformation = unsafe { zeroed() };
+
+    let mut app_name_w = to_wide(&resolved_bin);
+    let strip_verbatim = |p: &std::path::Path| -> String {
+        let s = p.to_string_lossy();
+        s.strip_prefix(r"\\?\").unwrap_or(&s).to_string()
+    };
+    let cwd_w = fs_read
+        .first()
+        .or_else(|| fs_write.first())
+        .map(|p| to_wide(&strip_verbatim(p)));
+    let created = unsafe {
+        CreateProcessW(
+            app_name_w.as_mut_ptr(),
+            cmdline_w.as_mut_ptr(),
+            null_mut(),
+            null_mut(),
+            1,
+            EXTENDED_STARTUPINFO_PRESENT | CREATE_NO_WINDOW | CREATE_UNICODE_ENVIRONMENT,
+            if env_pairs.is_empty() {
+                null_mut()
+            } else {
+                env_w.as_ptr().cast::<c_void>()
+            },
+            cwd_w.as_ref().map_or(null_mut(), |v| v.as_ptr()),
+            &si,
+            &mut pi,
+        )
+    };
+    let last_err = std::io::Error::last_os_error();
+    unsafe {
+        DeleteProcThreadAttributeList(attr_list);
+        CloseHandle(out_w);
+        CloseHandle(err_w);
+    }
+    if created == 0 {
+        unsafe {
+            CloseHandle(out_r);
+            CloseHandle(err_r);
+        }
+        drop(acl_guards);
+        if !net_sid.is_null() {
+            unsafe { LocalFree(net_sid) };
+        }
+        unsafe { FreeSid(app_sid) };
+        return Err(format!(
+            "AppContainer CreateProcessW('{}') failed: {}",
+            bin, last_err
+        ));
+    }
+    unsafe {
+        CloseHandle(pi.h_thread);
+    }
+
+    let job = JobObject::new_kill_on_close();
+    if let Some(ref j) = job {
+        unsafe {
+            AssignProcessToJobObject(j.handle, pi.h_process);
+        }
+    }
+
+    let stdout_file = unsafe { std::fs::File::from_raw_handle(out_r) };
+    let stderr_file = unsafe { std::fs::File::from_raw_handle(err_r) };
+    Ok(AppContainerChild {
+        process: pi.h_process,
+        stdout: Some(stdout_file),
+        stderr: Some(stderr_file),
+        _job: job,
+        _acl_guards: acl_guards,
+        app_sid,
+        net_sid,
+    })
+}
+
 /// Enables UTF-8 console code pages and ANSI escape processing on Windows.
 /// No-op on non-Windows or when stdout is not a console.
 pub fn enable_console_utf8_and_ansi() {

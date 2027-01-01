@@ -41,7 +41,7 @@ usage:\n\
   ward sandbox\n\
   ward shell-profile\n\
   ward eval [flags] <code|-> [-- <args>...]\n\
-  ward run [--dry-run] [--allow-all] [--time] [--exec-timeout-ms <ms>]\n\
+  ward run [--dry-run] [--allow-all] [--appcontainer] [--time] [--exec-timeout-ms <ms>]\n\
            [--max-fs-read-mb <n>] [--max-exec-output-mb <n>]\n\
            [--allow-fs-read <path>] [--allow-fs-write <path>]\n\
            [--allow-env <key>] [--allow-env-pass <key>]\n\
@@ -130,7 +130,7 @@ fn run_program(program: &Program, flags: &RunFlags, t0: Instant) -> Result<i32, 
     if !flags.dry_run {
         check_grants(&program.caps, &flags.grants)?;
     }
-    let eff = effects::Effects::from_decls_with_limits(
+    let mut eff = effects::Effects::from_decls_with_limits(
         &program.caps,
         flags.dry_run,
         flags.exec_timeout_ms,
@@ -138,6 +138,7 @@ fn run_program(program: &Program, flags: &RunFlags, t0: Instant) -> Result<i32, 
         flags.max_exec_output_bytes,
     )
     .map_err(|e| e.to_string())?;
+    eff.set_appcontainer(flags.appcontainer);
     let result = vm::eval_program(program, &eff, &flags.script_args);
     if flags.show_time {
         eprintln!("[ward-time] {:.3} ms", t0.elapsed().as_secs_f64() * 1000.0);
@@ -215,6 +216,7 @@ fn run_repl() -> Result<i32, String> {
         exec_timeout_ms: DEFAULT_EXEC_TIMEOUT_MS,
         max_fs_read_bytes: effects::DEFAULT_MAX_FILE_READ_BYTES,
         max_exec_output_bytes: effects::DEFAULT_MAX_EXEC_OUTPUT_BYTES,
+        appcontainer: false,
         grants: Grants::default(),
         target: None,
         script_args: Vec::new(),
@@ -312,6 +314,7 @@ struct RunFlags {
     exec_timeout_ms: u64,
     max_fs_read_bytes: u64,
     max_exec_output_bytes: u64,
+    appcontainer: bool,
     grants: Grants,
     target: Option<String>,
     script_args: Vec<String>,
@@ -323,6 +326,7 @@ fn parse_run_flags(args: &[String]) -> Result<RunFlags, String> {
     let mut exec_timeout_ms = DEFAULT_EXEC_TIMEOUT_MS;
     let mut max_fs_read_bytes = effects::DEFAULT_MAX_FILE_READ_BYTES;
     let mut max_exec_output_bytes = effects::DEFAULT_MAX_EXEC_OUTPUT_BYTES;
+    let mut appcontainer = false;
     let mut grants = Grants::default();
     let mut target: Option<String> = None;
     let mut script_args: Vec<String> = Vec::new();
@@ -336,6 +340,7 @@ fn parse_run_flags(args: &[String]) -> Result<RunFlags, String> {
             }
             "--dry-run" => dry_run = true,
             "--allow-all" => grants.allow_all = true,
+            "--appcontainer" => appcontainer = true,
             "--time" => show_time = true,
             "--exec-timeout-ms" => {
                 let v = take_value(args, &mut i, "--exec-timeout-ms")?;
@@ -423,6 +428,7 @@ fn parse_run_flags(args: &[String]) -> Result<RunFlags, String> {
         exec_timeout_ms,
         max_fs_read_bytes,
         max_exec_output_bytes,
+        appcontainer,
         grants,
         target,
         script_args,

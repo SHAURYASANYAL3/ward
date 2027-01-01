@@ -12,25 +12,35 @@ pub struct SandboxReport {
 
 /// Detects host platform and reports actual sandbox enforcement status.
 pub fn detect() -> SandboxReport {
-    let backend = if cfg!(target_os = "linux") {
-        "none (Landlock/seccomp not yet implemented)"
+    let (backend, enforced) = if cfg!(target_os = "linux") {
+        ("none (Landlock/seccomp not yet implemented)", false)
     } else if cfg!(target_os = "windows") {
-        if crate::win_sandbox::job_objects_available() {
-            "partial (Job Objects kill-on-close active; AppContainer FS/net isolation not yet implemented)"
+        let jobs = crate::win_sandbox::job_objects_available();
+        let ac = crate::win_sandbox::appcontainer_available();
+        if ac && jobs {
+            (
+                "AppContainer + Job Objects (opt-in via --appcontainer; Job Objects always active)",
+                false,
+            )
+        } else if jobs {
+            (
+                "partial (Job Objects kill-on-close active; AppContainer unavailable)",
+                false,
+            )
         } else {
-            "none (AppContainer/Job Objects unavailable)"
+            ("none (AppContainer/Job Objects unavailable)", false)
         }
     } else if cfg!(target_os = "macos") {
-        "none (Seatbelt/sandbox_init not yet implemented)"
+        ("none (Seatbelt/sandbox_init not yet implemented)", false)
     } else {
-        "none (unsupported OS isolation target)"
+        ("none (unsupported OS isolation target)", false)
     };
 
     SandboxReport {
         os: env::consts::OS,
         arch: env::consts::ARCH,
         os_isolation_backend: backend,
-        os_isolation_enforced: false,
+        os_isolation_enforced: enforced,
         language_guards: &[
             "deny-by-default capability headers + CLI grants",
             "dry-run interception for side-effecting builtins",
@@ -41,6 +51,8 @@ pub fn detect() -> SandboxReport {
             "exec uses direct argv spawning (no shell interpolation)",
             #[cfg(windows)]
             "Windows Job Object (KILL_ON_JOB_CLOSE) attached to exec child processes",
+            #[cfg(windows)]
+            "Windows AppContainer (--appcontainer) grants FS ACLs only for declared paths and internetClient only when allow net.get is present",
         ],
     }
 }

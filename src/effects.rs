@@ -42,6 +42,7 @@ pub struct Effects {
     exec_timeout: Duration,
     max_file_read_bytes: u64,
     max_exec_output_bytes: u64,
+    appcontainer: bool,
     pub dry_run: bool,
 }
 
@@ -117,8 +118,14 @@ impl Effects {
             exec_timeout: Duration::from_millis(exec_timeout_ms),
             max_file_read_bytes: max_file_read_bytes.max(1),
             max_exec_output_bytes: max_exec_output_bytes.max(1),
+            appcontainer: false,
             dry_run,
         })
+    }
+
+    /// Enables Windows AppContainer isolation for child processes spawned via `exec`.
+    pub fn set_appcontainer(&mut self, enabled: bool) {
+        self.appcontainer = enabled;
     }
 
     fn check_path_allowed(
@@ -805,6 +812,11 @@ impl Effects {
             });
         }
 
+        #[cfg(windows)]
+        if self.appcontainer {
+            return self.exec_appcontainer(bin, args, None, None, timeout);
+        }
+
         let mut cmd = Command::new(bin);
         cmd.args(args).stdout(Stdio::piped()).stderr(Stdio::piped());
         cmd.env_clear();
@@ -839,7 +851,7 @@ impl Effects {
         let ov_err = std::sync::Arc::clone(&overflowed);
         let out_h = thread::spawn(move || {
             let mut b = Vec::new();
-            let _ = out_pipe.by_ref().take(out_limit + 1).read_to_end(&mut b);
+            let _ = Read::take(&mut out_pipe, out_limit + 1).read_to_end(&mut b);
             let truncated = (b.len() as u64) > out_limit;
             if truncated {
                 ov_out.store(true, std::sync::atomic::Ordering::Relaxed);
@@ -849,7 +861,7 @@ impl Effects {
         });
         let err_h = thread::spawn(move || {
             let mut b = Vec::new();
-            let _ = err_pipe.by_ref().take(out_limit + 1).read_to_end(&mut b);
+            let _ = Read::take(&mut err_pipe, out_limit + 1).read_to_end(&mut b);
             let truncated = (b.len() as u64) > out_limit;
             if truncated {
                 ov_err.store(true, std::sync::atomic::Ordering::Relaxed);
@@ -925,6 +937,121 @@ impl Effects {
             code,
             stdout: String::from_utf8_lossy(&stdout).into_owned(),
             stderr: String::from_utf8_lossy(&stderr).into_owned(),
+        })
+    }
+
+    #[cfg(windows)]
+    fn exec_appcontainer(
+        &self,
+        bin: &str,
+        args: &[String],
+        cancel: Option<&std::sync::atomic::AtomicBool>,
+        deadline: Option<Instant>,
+        timeout: Duration,
+    ) -> Result<ExecOutput, WardError> {
+        let mut env_vars = Vec::new();
+        for key in minimal_os_env_keys() {
+            if let Ok(val) = env::var(key) {
+                env_vars.push((key.to_string(), val));
+            }
+        }
+        for key in &self.env_pass {
+            if let Ok(val) = env::var(key) {
+                env_vars.push((key.clone(), val));
+            }
+        }
+        let allow_net = !self.net_get.is_empty();
+        let mut child = crate::win_sandbox::spawn_in_appcontainer(
+            bin,
+            args,
+            &env_vars,
+            &self.fs_read,
+            &self.fs_write,
+            allow_net,
+        )
+        .map_err(|e| WardError::runtime("exec", e))?;
+
+        let out_limit = self.max_exec_output_bytes;
+        let mut out_pipe = child.stdout.take().unwrap();
+        let mut err_pipe = child.stderr.take().unwrap();
+        let overflowed = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let ov_out = std::sync::Arc::clone(&overflowed);
+        let ov_err = std::sync::Arc::clone(&overflowed);
+        let out_h = thread::spawn(move || {
+            let mut b = Vec::new();
+            let _ = Read::take(&mut out_pipe, out_limit + 1).read_to_end(&mut b);
+            let truncated = (b.len() as u64) > out_limit;
+            if truncated {
+                ov_out.store(true, std::sync::atomic::Ordering::Relaxed);
+                b.truncate(out_limit as usize);
+            }
+            (b, truncated)
+        });
+        let err_h = thread::spawn(move || {
+            let mut b = Vec::new();
+            let _ = Read::take(&mut err_pipe, out_limit + 1).read_to_end(&mut b);
+            let truncated = (b.len() as u64) > out_limit;
+            if truncated {
+                ov_err.store(true, std::sync::atomic::Ordering::Relaxed);
+                b.truncate(out_limit as usize);
+            }
+            (b, truncated)
+        });
+
+        let start = Instant::now();
+        let code = loop {
+            if overflowed.load(std::sync::atomic::Ordering::Relaxed) {
+                child.kill();
+                let _ = child.wait();
+                let _ = out_h.join();
+                let _ = err_h.join();
+                return Err(WardError::runtime(
+                    "limit",
+                    format!(
+                        "exec('{}') output exceeded {} bytes cap",
+                        bin, self.max_exec_output_bytes
+                    ),
+                ));
+            }
+            if cancel.is_some_and(|c| c.load(std::sync::atomic::Ordering::Relaxed)) {
+                child.kill();
+                let _ = child.wait();
+                let _ = out_h.join();
+                let _ = err_h.join();
+                return Err(WardError::runtime("par", "task cancelled"));
+            }
+            if let Some(code) = child.try_wait() {
+                break code;
+            }
+            if start.elapsed() >= timeout || deadline.is_some_and(|d| Instant::now() >= d) {
+                child.kill();
+                let _ = child.wait();
+                let _ = out_h.join();
+                let _ = err_h.join();
+                return Err(WardError::runtime(
+                    "exec",
+                    format!("exec('{}') timed out after {} ms", bin, timeout.as_millis()),
+                ));
+            }
+            thread::sleep(Duration::from_millis(5));
+        };
+
+        let (stdout_b, out_trunc) = out_h.join().unwrap_or_default();
+        let (stderr_b, err_trunc) = err_h.join().unwrap_or_default();
+        if out_trunc || err_trunc {
+            return Err(WardError::runtime(
+                "limit",
+                format!(
+                    "exec('{}') output exceeded {} bytes cap",
+                    bin, self.max_exec_output_bytes
+                ),
+            ));
+        }
+        Ok(ExecOutput {
+            ok: code == 0,
+            code: code as i64,
+            stdout: String::from_utf8_lossy(&stdout_b).into_owned(),
+            stderr: String::from_utf8_lossy(&stderr_b).into_owned(),
         })
     }
 }

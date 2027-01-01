@@ -445,3 +445,67 @@ fn help_and_version_write_to_stdout_070() {
     assert!(String::from_utf8_lossy(&v.stderr).is_empty());
     let _ = fs::remove_dir_all(&dir);
 }
+
+#[cfg(windows)]
+#[test]
+fn appcontainer_isolates_exec_child_from_ungranted_files() {
+    let dir = temp_dir("appcontainer");
+    let allowed = dir.join("allowed");
+    fs::create_dir_all(&allowed).unwrap();
+    let pub_file = allowed.join("pub.txt");
+    fs::write(&pub_file, "allowed_ok").unwrap();
+    let secret = dir.join("secret.txt");
+    fs::write(&secret, "CANARY_SECRET_AC").unwrap();
+
+    // Verify sandbox reports AppContainer + Job Objects.
+    let sb = run_ward(&["sandbox"], &dir);
+    assert!(sb.status.success());
+    let st = String::from_utf8_lossy(&sb.stdout);
+    assert!(
+        st.contains("AppContainer + Job Objects"),
+        "expected AppContainer + Job Objects in sandbox report: {st}"
+    );
+
+    // 1. Child in AppContainer CANNOT read ungranted secret.txt (exec itself runs inside AppContainer).
+    let deny_code = format!(
+        "allow fs.read(\"{}\")\nallow exec(\"cmd\")\nlet r = exec(\"cmd\", [\"/c\", \"type\", \"{}\"])\nprint(\"code=\" + json.stringify(r.code) + \" out=\" + r.stdout)\n",
+        allowed.to_string_lossy().replace('\\', "/"),
+        secret.to_string_lossy().replace('\\', "\\\\")
+    );
+    let deny = run_ward(&["eval", "--appcontainer", "--allow-all", &deny_code], &dir);
+    assert!(
+        deny.status.success(),
+        "AppContainer failed to spawn cmd: stderr={}",
+        String::from_utf8_lossy(&deny.stderr)
+    );
+    let deny_out = String::from_utf8_lossy(&deny.stdout);
+    assert!(
+        !deny_out.contains("CANARY_SECRET_AC"),
+        "AppContainer leaked secret.txt! stdout={deny_out}"
+    );
+    assert!(
+        !deny_out.contains("code=0 "),
+        "expected non-zero exit code for denied read inside AppContainer: {deny_out}"
+    );
+
+    // 2. Child in AppContainer CAN read explicitly granted allowed/pub.txt.
+    let ok_code = format!(
+        "allow fs.read(\"{}\")\nallow exec(\"cmd\")\nlet r = exec(\"cmd\", [\"/c\", \"type\", \"{}\"])\nprint(r.stdout)\n",
+        allowed.to_string_lossy().replace('\\', "/"),
+        pub_file.to_string_lossy().replace('\\', "\\\\")
+    );
+    let ok = run_ward(&["eval", "--appcontainer", "--allow-all", &ok_code], &dir);
+    assert!(
+        ok.status.success(),
+        "AppContainer failed granted read: stderr={}",
+        String::from_utf8_lossy(&ok.stderr)
+    );
+    let ok_out = String::from_utf8_lossy(&ok.stdout);
+    assert!(
+        ok_out.contains("allowed_ok"),
+        "AppContainer could not read granted file: stdout={ok_out} stderr={}",
+        String::from_utf8_lossy(&ok.stderr)
+    );
+
+    let _ = fs::remove_dir_all(&dir);
+}
