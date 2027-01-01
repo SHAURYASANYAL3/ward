@@ -15,7 +15,11 @@ pub fn detect() -> SandboxReport {
     let backend = if cfg!(target_os = "linux") {
         "none (Landlock/seccomp not yet implemented)"
     } else if cfg!(target_os = "windows") {
-        "none (AppContainer/Job Objects not yet implemented)"
+        if crate::win_sandbox::job_objects_available() {
+            "partial (Job Objects kill-on-close active; AppContainer FS/net isolation not yet implemented)"
+        } else {
+            "none (AppContainer/Job Objects unavailable)"
+        }
     } else if cfg!(target_os = "macos") {
         "none (Seatbelt/sandbox_init not yet implemented)"
     } else {
@@ -31,10 +35,12 @@ pub fn detect() -> SandboxReport {
             "deny-by-default capability headers + CLI grants",
             "dry-run interception for side-effecting builtins",
             "component-wise path normalization + dangling symlink resolution",
-            "fs.read capped at 16 MB; exec stdout/stderr capped at 4 MB with kill",
-            "http.get SSRF IP validation (loopback, private, link-local, IPv4-mapped IPv6, NAT64)",
+            "fs.read capped at 16 MB by default (--max-fs-read-mb configurable); exec stdout/stderr capped at 4 MB by default (--max-exec-output-mb configurable)",
+            "http.get/request SSRF IP validation (loopback, private, link-local, IPv4-mapped IPv6, NAT64)",
             "exec clears child environment (minimal OS vars + allow env.pass)",
             "exec uses direct argv spawning (no shell interpolation)",
+            #[cfg(windows)]
+            "Windows Job Object (KILL_ON_JOB_CLOSE) attached to exec child processes",
         ],
     }
 }

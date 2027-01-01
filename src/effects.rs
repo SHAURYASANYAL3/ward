@@ -11,8 +11,8 @@ use std::time::{Duration, Instant};
 use crate::ast::{Cap, CapDecl, WardError};
 
 const MAX_HTTP_BYTES: u64 = 4 * 1024 * 1024;
-const MAX_EXEC_OUTPUT_BYTES: u64 = 4 * 1024 * 1024;
-const MAX_FILE_READ_BYTES: u64 = 16 * 1024 * 1024;
+pub const DEFAULT_MAX_EXEC_OUTPUT_BYTES: u64 = 4 * 1024 * 1024;
+pub const DEFAULT_MAX_FILE_READ_BYTES: u64 = 16 * 1024 * 1024;
 const HTTP_TIMEOUT_SECS: u64 = 15;
 
 pub struct FileStat {
@@ -40,6 +40,8 @@ pub struct Effects {
     proc_kill: bool,
     exec_bins: HashSet<String>,
     exec_timeout: Duration,
+    max_file_read_bytes: u64,
+    max_exec_output_bytes: u64,
     pub dry_run: bool,
 }
 
@@ -48,6 +50,22 @@ impl Effects {
         decls: &[CapDecl],
         dry_run: bool,
         exec_timeout_ms: u64,
+    ) -> Result<Self, WardError> {
+        Self::from_decls_with_limits(
+            decls,
+            dry_run,
+            exec_timeout_ms,
+            DEFAULT_MAX_FILE_READ_BYTES,
+            DEFAULT_MAX_EXEC_OUTPUT_BYTES,
+        )
+    }
+
+    pub fn from_decls_with_limits(
+        decls: &[CapDecl],
+        dry_run: bool,
+        exec_timeout_ms: u64,
+        max_file_read_bytes: u64,
+        max_exec_output_bytes: u64,
     ) -> Result<Self, WardError> {
         let mut fs_read = Vec::new();
         let mut fs_write = Vec::new();
@@ -97,6 +115,8 @@ impl Effects {
             proc_kill,
             exec_bins,
             exec_timeout: Duration::from_millis(exec_timeout_ms),
+            max_file_read_bytes: max_file_read_bytes.max(1),
+            max_exec_output_bytes: max_exec_output_bytes.max(1),
             dry_run,
         })
     }
@@ -131,17 +151,15 @@ impl Effects {
         }
         let f = fs::File::open(&target)
             .map_err(|e| WardError::runtime("io", format!("fs.read('{}') failed: {}", raw, e)))?;
+        let limit = self.max_file_read_bytes;
         let mut buf = Vec::new();
-        f.take(MAX_FILE_READ_BYTES + 1)
+        f.take(limit + 1)
             .read_to_end(&mut buf)
             .map_err(|e| WardError::runtime("io", format!("fs.read('{}') failed: {}", raw, e)))?;
-        if (buf.len() as u64) > MAX_FILE_READ_BYTES {
+        if (buf.len() as u64) > limit {
             return Err(WardError::runtime(
                 "limit",
-                format!(
-                    "fs.read('{}') exceeded limit ({} bytes)",
-                    raw, MAX_FILE_READ_BYTES
-                ),
+                format!("fs.read('{}') exceeded limit ({} bytes)", raw, limit),
             ));
         }
         String::from_utf8(buf).map_err(|e| {
@@ -342,6 +360,32 @@ impl Effects {
     }
 
     pub fn http_get(&self, url: &str) -> Result<ExecOutput, WardError> {
+        self.http_request("GET", url, "", "")
+    }
+
+    pub fn http_request(
+        &self,
+        method: &str,
+        url: &str,
+        body: &str,
+        content_type: &str,
+    ) -> Result<ExecOutput, WardError> {
+        let method_up = method.to_ascii_uppercase();
+        if !matches!(
+            method_up.as_str(),
+            "GET" | "HEAD" | "POST" | "PUT" | "PATCH" | "DELETE"
+        ) {
+            return Err(WardError::runtime(
+                "net",
+                format!("unsupported HTTP method '{}'", method),
+            ));
+        }
+        if content_type.bytes().any(|b| b < 0x20 || b == 0x7f) {
+            return Err(WardError::runtime(
+                "net",
+                "content-type must not contain control characters or CRLF",
+            ));
+        }
         if url.bytes().any(|b| b < 0x20 || b == 0x7f) {
             return Err(WardError::runtime(
                 "net",
@@ -463,12 +507,35 @@ impl Effects {
         let _ = stream.set_read_timeout(Some(timeout));
         let _ = stream.set_write_timeout(Some(timeout));
 
-        let req = format!(
-            "GET {} HTTP/1.1\r\nHost: {}\r\nConnection: close\r\nUser-Agent: ward/{}\r\n\r\n",
-            path,
-            host_port,
-            env!("CARGO_PKG_VERSION")
-        );
+        let req = if body.is_empty()
+            && method_up != "POST"
+            && method_up != "PUT"
+            && method_up != "PATCH"
+        {
+            format!(
+                "{} {} HTTP/1.1\r\nHost: {}\r\nConnection: close\r\nUser-Agent: ward/{}\r\n\r\n",
+                method_up,
+                path,
+                host_port,
+                env!("CARGO_PKG_VERSION")
+            )
+        } else {
+            let ctype = if content_type.is_empty() {
+                "text/plain; charset=utf-8"
+            } else {
+                content_type
+            };
+            format!(
+                "{} {} HTTP/1.1\r\nHost: {}\r\nContent-Type: {}\r\nContent-Length: {}\r\nConnection: close\r\nUser-Agent: ward/{}\r\n\r\n{}",
+                method_up,
+                path,
+                host_port,
+                ctype,
+                body.len(),
+                env!("CARGO_PKG_VERSION"),
+                body
+            )
+        };
         stream
             .write_all(req.as_bytes())
             .map_err(|e| WardError::runtime("net", format!("request write failed: {}", e)))?;
@@ -756,7 +823,15 @@ impl Effects {
             .spawn()
             .map_err(|e| WardError::runtime("exec", format!("exec('{}') failed: {}", bin, e)))?;
 
+        #[cfg(windows)]
+        let job = crate::win_sandbox::JobObject::new_kill_on_close();
+        #[cfg(windows)]
+        if let Some(ref j) = job {
+            let _ = j.assign(&child);
+        }
+
         // Drain stdout/stderr on threads with hard byte caps; flag overflow to kill immediately.
+        let out_limit = self.max_exec_output_bytes;
         let mut out_pipe = child.stdout.take().unwrap();
         let mut err_pipe = child.stderr.take().unwrap();
         let overflowed = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
@@ -764,27 +839,21 @@ impl Effects {
         let ov_err = std::sync::Arc::clone(&overflowed);
         let out_h = thread::spawn(move || {
             let mut b = Vec::new();
-            let _ = out_pipe
-                .by_ref()
-                .take(MAX_EXEC_OUTPUT_BYTES + 1)
-                .read_to_end(&mut b);
-            let truncated = (b.len() as u64) > MAX_EXEC_OUTPUT_BYTES;
+            let _ = out_pipe.by_ref().take(out_limit + 1).read_to_end(&mut b);
+            let truncated = (b.len() as u64) > out_limit;
             if truncated {
                 ov_out.store(true, std::sync::atomic::Ordering::Relaxed);
-                b.truncate(MAX_EXEC_OUTPUT_BYTES as usize);
+                b.truncate(out_limit as usize);
             }
             (b, truncated)
         });
         let err_h = thread::spawn(move || {
             let mut b = Vec::new();
-            let _ = err_pipe
-                .by_ref()
-                .take(MAX_EXEC_OUTPUT_BYTES + 1)
-                .read_to_end(&mut b);
-            let truncated = (b.len() as u64) > MAX_EXEC_OUTPUT_BYTES;
+            let _ = err_pipe.by_ref().take(out_limit + 1).read_to_end(&mut b);
+            let truncated = (b.len() as u64) > out_limit;
             if truncated {
                 ov_err.store(true, std::sync::atomic::Ordering::Relaxed);
-                b.truncate(MAX_EXEC_OUTPUT_BYTES as usize);
+                b.truncate(out_limit as usize);
             }
             (b, truncated)
         });
@@ -792,6 +861,10 @@ impl Effects {
         let start = Instant::now();
         let status = loop {
             if overflowed.load(std::sync::atomic::Ordering::Relaxed) {
+                #[cfg(windows)]
+                if let Some(ref j) = job {
+                    let _ = j.terminate(1);
+                }
                 kill_process_tree(&mut child);
                 let _ = child.wait();
                 let _ = out_h.join();
@@ -800,7 +873,7 @@ impl Effects {
                     "limit",
                     format!(
                         "exec('{}') output exceeded limit ({} bytes)",
-                        bin, MAX_EXEC_OUTPUT_BYTES
+                        bin, out_limit
                     ),
                 ));
             }
@@ -808,6 +881,10 @@ impl Effects {
                 Ok(Some(s)) => break s,
                 Ok(None) => {
                     if start.elapsed() >= timeout {
+                        #[cfg(windows)]
+                        if let Some(ref j) = job {
+                            let _ = j.terminate(1);
+                        }
                         kill_process_tree(&mut child);
                         let _ = child.wait();
                         let _ = out_h.join();
@@ -838,7 +915,7 @@ impl Effects {
                 "limit",
                 format!(
                     "exec('{}') output exceeded limit ({} bytes)",
-                    bin, MAX_EXEC_OUTPUT_BYTES
+                    bin, out_limit
                 ),
             ));
         }

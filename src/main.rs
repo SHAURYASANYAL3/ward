@@ -1,4 +1,6 @@
-use ward::{ast, checker, effects, fmt, lexer, lint, parser, sandbox, vm};
+use ward::{
+    ast, checker, effects, fmt, lexer, lint, modules, parser, sandbox, shell, vm, win_sandbox,
+};
 
 use std::collections::HashSet;
 use std::env;
@@ -21,8 +23,7 @@ fn parse_and_check_src(src: &str) -> Result<Program, WardError> {
 }
 
 fn load_and_check(path: &str) -> Result<Program, WardError> {
-    let src = fs::read_to_string(path)
-        .map_err(|e| WardError::runtime("io", format!("cannot read '{}': {}", path, e)))?;
+    let src = modules::load_with_imports(Path::new(path))?;
     parse_and_check_src(&src)
 }
 
@@ -37,8 +38,10 @@ fn print_usage() {
     eprintln!("  ward fmt [--check] <script.ward>");
     eprintln!("  ward lint [--deny-warnings] <script.ward>");
     eprintln!("  ward sandbox");
+    eprintln!("  ward shell-profile");
     eprintln!("  ward eval [flags] <code|-> [-- <args>...]");
     eprintln!("  ward run [--dry-run] [--allow-all] [--time] [--exec-timeout-ms <ms>]");
+    eprintln!("           [--max-fs-read-mb <n>] [--max-exec-output-mb <n>]");
     eprintln!("           [--allow-fs-read <path>] [--allow-fs-write <path>]");
     eprintln!("           [--allow-env <key>] [--allow-env-pass <key>]");
     eprintln!("           [--allow-net <host>] [--allow-net-serve <port>] [--allow-exec <bin>]");
@@ -116,22 +119,20 @@ fn take_value(args: &[String], idx: &mut usize, flag: &str) -> Result<String, St
         .ok_or_else(|| format!("flag '{}' requires a value", flag))
 }
 
-fn run_program(
-    program: &Program,
-    dry_run: bool,
-    grants: &Grants,
-    exec_timeout_ms: u64,
-    script_args: &[String],
-    show_time: bool,
-    t0: Instant,
-) -> Result<i32, String> {
-    if !dry_run {
-        check_grants(&program.caps, grants)?;
+fn run_program(program: &Program, flags: &RunFlags, t0: Instant) -> Result<i32, String> {
+    if !flags.dry_run {
+        check_grants(&program.caps, &flags.grants)?;
     }
-    let eff = effects::Effects::from_decls(&program.caps, dry_run, exec_timeout_ms)
-        .map_err(|e| e.to_string())?;
-    let result = vm::eval_program(program, &eff, script_args);
-    if show_time {
+    let eff = effects::Effects::from_decls_with_limits(
+        &program.caps,
+        flags.dry_run,
+        flags.exec_timeout_ms,
+        flags.max_fs_read_bytes,
+        flags.max_exec_output_bytes,
+    )
+    .map_err(|e| e.to_string())?;
+    let result = vm::eval_program(program, &eff, &flags.script_args);
+    if flags.show_time {
         eprintln!("[ward-time] {:.3} ms", t0.elapsed().as_secs_f64() * 1000.0);
     }
     match result {
@@ -192,160 +193,38 @@ fn print_repl_banner(color: bool) {
     }
 }
 
-fn repl_shell_cmd(trimmed: &str, color: bool) -> bool {
-    let mut parts = trimmed.splitn(2, char::is_whitespace);
-    let cmd = parts.next().unwrap_or("");
-    let rest = parts.next().unwrap_or("").trim();
-
-    match cmd {
-        "ls" | "dir" => {
-            let target = if rest.is_empty() { "." } else { rest };
-            match fs::read_dir(target) {
-                Ok(entries) => {
-                    let mut rows: Vec<(bool, String, u64)> = Vec::new();
-                    for entry in entries.flatten() {
-                        let name = entry.file_name().to_string_lossy().into_owned();
-                        let meta = fs::symlink_metadata(entry.path()).ok();
-                        let is_dir = meta.as_ref().is_some_and(|m| m.is_dir());
-                        let size = meta.as_ref().map(|m| m.len()).unwrap_or(0);
-                        rows.push((is_dir, name, size));
-                    }
-                    rows.sort_by(|a, b| {
-                        (!a.0, a.1.to_lowercase()).cmp(&(!b.0, b.1.to_lowercase()))
-                    });
-                    for (is_dir, name, size) in rows {
-                        if is_dir {
-                            if color {
-                                println!("  \x1b[1;38;5;75m{name}/\x1b[0m");
-                            } else {
-                                println!("  {name}/");
-                            }
-                        } else {
-                            let sz = if size < 1024 {
-                                format!("{size} B")
-                            } else if size < 1024 * 1024 {
-                                format!("{:.1} KB", size as f64 / 1024.0)
-                            } else {
-                                format!("{:.1} MB", size as f64 / (1024.0 * 1024.0))
-                            };
-                            if color {
-                                println!("  {name:<32} \x1b[2m{sz}\x1b[0m");
-                            } else {
-                                println!("  {name:<32} {sz}");
-                            }
-                        }
-                    }
-                }
-                Err(e) => repl_err(color, &e),
-            }
-            true
-        }
-        "mkdir" => {
-            if rest.is_empty() {
-                repl_err(color, &"usage: mkdir <dir>");
-            } else if let Err(e) = fs::create_dir_all(rest) {
-                repl_err(color, &e);
-            }
-            true
-        }
-        "cat" | "type" => {
-            if rest.is_empty() {
-                repl_err(color, &"usage: cat <file>");
-            } else {
-                match fs::read_to_string(rest) {
-                    Ok(text) => print!("{text}"),
-                    Err(e) => repl_err(color, &e),
-                }
-            }
-            true
-        }
-        "touch" => {
-            if rest.is_empty() {
-                repl_err(color, &"usage: touch <file>");
-            } else if let Err(e) = fs::OpenOptions::new().create(true).append(true).open(rest) {
-                repl_err(color, &e);
-            }
-            true
-        }
-        "rm" => {
-            let (recursive, target) = if let Some(r) = rest.strip_prefix("-r ") {
-                (true, r.trim())
-            } else if let Some(r) = rest.strip_prefix("-rf ") {
-                (true, r.trim())
-            } else {
-                (false, rest)
-            };
-            if target.is_empty() {
-                repl_err(color, &"usage: rm [-r] <path>");
-            } else {
-                let p = Path::new(target);
-                let res = match fs::symlink_metadata(p) {
-                    Ok(m) if m.is_dir() && recursive => fs::remove_dir_all(p),
-                    Ok(m) if m.is_dir() => {
-                        Err(io::Error::other("target is a directory (use: rm -r <dir>)"))
-                    }
-                    Ok(_) => fs::remove_file(p),
-                    Err(e) => Err(e),
-                };
-                if let Err(e) = res {
-                    repl_err(color, &e);
-                }
-            }
-            true
-        }
-        "cp" => {
-            let args: Vec<&str> = rest.split_whitespace().collect();
-            if args.len() != 2 {
-                repl_err(color, &"usage: cp <src> <dst>");
-            } else if let Err(e) = fs::copy(args[0], args[1]) {
-                repl_err(color, &e);
-            }
-            true
-        }
-        "mv" => {
-            let args: Vec<&str> = rest.split_whitespace().collect();
-            if args.len() != 2 {
-                repl_err(color, &"usage: mv <src> <dst>");
-            } else if let Err(e) = fs::rename(args[0], args[1]) {
-                repl_err(color, &e);
-            }
-            true
-        }
-        "echo" => {
-            println!("{rest}");
-            true
-        }
-        "cd" => {
-            let dest = if rest.is_empty() {
-                env::var("USERPROFILE")
-                    .or_else(|_| env::var("HOME"))
-                    .unwrap_or_else(|_| ".".to_string())
-            } else {
-                rest.to_string()
-            };
-            if let Err(e) = env::set_current_dir(&dest) {
-                repl_err(color, &e);
-            }
-            true
-        }
-        _ => false,
-    }
-}
-
 fn run_repl() -> Result<i32, String> {
     let color = use_color();
     print_repl_banner(color);
+    let mut sh = shell::ShellState::new(color);
+    sh.load_profile();
     let stdin = io::stdin();
     let mut stdout = io::stdout();
     let mut line = String::new();
-    let grants = Grants::default();
+    let mut pending = String::new();
+    let repl_flags = RunFlags {
+        dry_run: false,
+        show_time: false,
+        exec_timeout_ms: DEFAULT_EXEC_TIMEOUT_MS,
+        max_fs_read_bytes: effects::DEFAULT_MAX_FILE_READ_BYTES,
+        max_exec_output_bytes: effects::DEFAULT_MAX_EXEC_OUTPUT_BYTES,
+        grants: Grants::default(),
+        target: None,
+        script_args: Vec::new(),
+    };
 
     loop {
         let dir = short_cwd();
-        if color {
-            print!("\x1b[1;38;5;75mward\x1b[0m \x1b[2m[{dir}]\x1b[0m\x1b[38;5;39m❯\x1b[0m ");
+        if pending.is_empty() {
+            if color {
+                print!("\x1b[1;38;5;75mward\x1b[0m \x1b[2m[{dir}]\x1b[0m\x1b[38;5;39m❯\x1b[0m ");
+            } else {
+                print!("ward [{dir}]> ");
+            }
+        } else if color {
+            print!("\x1b[2m...>\x1b[0m ");
         } else {
-            print!("ward [{dir}]> ");
+            print!("...> ");
         }
         let _ = stdout.flush();
         line.clear();
@@ -357,10 +236,22 @@ fn run_repl() -> Result<i32, String> {
         {
             break;
         }
-        let trimmed = line.trim();
+        let raw_trimmed = line
+            .trim_start_matches('\u{feff}')
+            .trim_end_matches(['\r', '\n']);
+        if raw_trimmed == "\\" || raw_trimmed.ends_with(" \\") {
+            let cont = raw_trimmed.strip_suffix('\\').unwrap_or(raw_trimmed);
+            pending.push_str(cont);
+            pending.push(' ');
+            continue;
+        }
+        pending.push_str(raw_trimmed);
+        let full = std::mem::take(&mut pending);
+        let trimmed = full.trim_start_matches('\u{feff}').trim();
         if trimmed.is_empty() {
             continue;
         }
+        sh.record_history(trimmed);
         if trimmed == "exit" || trimmed == "quit" {
             break;
         }
@@ -375,50 +266,56 @@ fn run_repl() -> Result<i32, String> {
             println!("ward {}", env!("CARGO_PKG_VERSION"));
             continue;
         }
-        if trimmed == "help" {
-            println!("  Shell:  ls [dir]  cd [dir]  pwd  mkdir <dir>  cat <file>");
-            println!("          touch <f> rm [-r] <p> cp <a> <b>  mv <a> <b>  echo <txt>");
-            println!("  REPL:   clear/cls  version  help  exit/quit");
-            println!("  Ward:   enter any pure Ward statement (e.g. print(1 + 2))");
-            continue;
-        }
-        if trimmed == "pwd" {
-            match env::current_dir() {
-                Ok(d) => println!("{}", d.display()),
-                Err(e) => repl_err(color, &e),
+        match sh.exec_line(trimmed) {
+            Ok(true) => continue,
+            Ok(false) => {}
+            Err(e) => {
+                sh.last_exit_code = 1;
+                sh.last_ok = false;
+                repl_err(color, &e);
+                continue;
             }
-            continue;
-        }
-        if repl_shell_cmd(trimmed, color) {
-            continue;
         }
         let t0 = Instant::now();
         match parse_and_check_src(trimmed) {
-            Ok(prog) => {
-                if let Err(e) = run_program(
-                    &prog,
-                    false,
-                    &grants,
-                    DEFAULT_EXEC_TIMEOUT_MS,
-                    &[],
-                    false,
-                    t0,
-                ) {
+            Ok(prog) => match run_program(&prog, &repl_flags, t0) {
+                Ok(code) => {
+                    sh.last_exit_code = code;
+                    sh.last_ok = code == 0;
+                }
+                Err(e) => {
+                    sh.last_exit_code = 1;
+                    sh.last_ok = false;
                     repl_err(color, &e);
                 }
+            },
+            Err(e) => {
+                sh.last_exit_code = 1;
+                sh.last_ok = false;
+                repl_err(color, &e);
             }
-            Err(e) => repl_err(color, &e),
         }
     }
     Ok(0)
 }
 
-type RunFlags = (bool, bool, u64, Grants, Option<String>, Vec<String>);
+struct RunFlags {
+    dry_run: bool,
+    show_time: bool,
+    exec_timeout_ms: u64,
+    max_fs_read_bytes: u64,
+    max_exec_output_bytes: u64,
+    grants: Grants,
+    target: Option<String>,
+    script_args: Vec<String>,
+}
 
 fn parse_run_flags(args: &[String]) -> Result<RunFlags, String> {
     let mut dry_run = false;
     let mut show_time = false;
     let mut exec_timeout_ms = DEFAULT_EXEC_TIMEOUT_MS;
+    let mut max_fs_read_bytes = effects::DEFAULT_MAX_FILE_READ_BYTES;
+    let mut max_exec_output_bytes = effects::DEFAULT_MAX_EXEC_OUTPUT_BYTES;
     let mut grants = Grants::default();
     let mut target: Option<String> = None;
     let mut script_args: Vec<String> = Vec::new();
@@ -438,6 +335,26 @@ fn parse_run_flags(args: &[String]) -> Result<RunFlags, String> {
                 exec_timeout_ms = v
                     .parse::<u64>()
                     .map_err(|_| format!("invalid --exec-timeout-ms '{}'", v))?;
+            }
+            "--max-fs-read-mb" => {
+                let v = take_value(args, &mut i, "--max-fs-read-mb")?;
+                let mb = v
+                    .parse::<u64>()
+                    .map_err(|_| format!("invalid --max-fs-read-mb '{}'", v))?;
+                if mb == 0 {
+                    return Err("--max-fs-read-mb must be >= 1".into());
+                }
+                max_fs_read_bytes = mb.saturating_mul(1024 * 1024);
+            }
+            "--max-exec-output-mb" => {
+                let v = take_value(args, &mut i, "--max-exec-output-mb")?;
+                let mb = v
+                    .parse::<u64>()
+                    .map_err(|_| format!("invalid --max-exec-output-mb '{}'", v))?;
+                if mb == 0 {
+                    return Err("--max-exec-output-mb must be >= 1".into());
+                }
+                max_exec_output_bytes = mb.saturating_mul(1024 * 1024);
             }
             "--allow-fs-read" => {
                 let p = take_value(args, &mut i, "--allow-fs-read")?;
@@ -493,14 +410,16 @@ fn parse_run_flags(args: &[String]) -> Result<RunFlags, String> {
         i += 1;
     }
 
-    Ok((
+    Ok(RunFlags {
         dry_run,
         show_time,
         exec_timeout_ms,
+        max_fs_read_bytes,
+        max_exec_output_bytes,
         grants,
         target,
         script_args,
-    ))
+    })
 }
 
 fn run_cli() -> Result<i32, String> {
@@ -622,10 +541,19 @@ fn run_cli() -> Result<i32, String> {
             print!("{}", sandbox::format_report(&sandbox::detect()));
             Ok(0)
         }
+        "shell-profile" => {
+            let exe = env::current_exe()
+                .map(|p| p.display().to_string().replace('\\', "\\\\"))
+                .unwrap_or_else(|_| "ward.exe".to_string());
+            println!("// Windows Terminal profiles.list entry:");
+            println!("{{ \"name\": \"Ward\", \"commandline\": \"\\\"{exe}\\\" repl\", \"startingDirectory\": \"%USERPROFILE%\" }}");
+            println!("\n// VS Code settings.json entry:");
+            println!("{{ \"terminal.integrated.profiles.windows\": {{ \"Ward\": {{ \"path\": \"{exe}\", \"args\": [\"repl\"] }} }} }}");
+            Ok(0)
+        }
         "eval" => {
-            let (dry_run, show_time, exec_timeout_ms, grants, target, script_args) =
-                parse_run_flags(&args)?;
-            let code_arg = target.ok_or_else(|| {
+            let flags = parse_run_flags(&args)?;
+            let code_arg = flags.target.as_deref().ok_or_else(|| {
                 print_usage();
                 "missing code string for eval (use '-' to read from stdin)".to_string()
             })?;
@@ -636,38 +564,21 @@ fn run_cli() -> Result<i32, String> {
                     .map_err(|e| format!("failed to read stdin: {}", e))?;
                 buf
             } else {
-                code_arg
+                code_arg.to_string()
             };
             let t0 = Instant::now();
             let program = parse_and_check_src(&code).map_err(|e| e.to_string())?;
-            run_program(
-                &program,
-                dry_run,
-                &grants,
-                exec_timeout_ms,
-                &script_args,
-                show_time,
-                t0,
-            )
+            run_program(&program, &flags, t0)
         }
         "run" => {
-            let (dry_run, show_time, exec_timeout_ms, grants, target, script_args) =
-                parse_run_flags(&args)?;
-            let path = target.ok_or_else(|| {
+            let flags = parse_run_flags(&args)?;
+            let path = flags.target.as_deref().ok_or_else(|| {
                 print_usage();
                 "missing script file".to_string()
             })?;
             let t0 = Instant::now();
-            let program = load_and_check(&path).map_err(|e| e.to_string())?;
-            run_program(
-                &program,
-                dry_run,
-                &grants,
-                exec_timeout_ms,
-                &script_args,
-                show_time,
-                t0,
-            )
+            let program = load_and_check(path).map_err(|e| e.to_string())?;
+            run_program(&program, &flags, t0)
         }
         other => {
             print_usage();
@@ -677,6 +588,7 @@ fn run_cli() -> Result<i32, String> {
 }
 
 fn main() {
+    win_sandbox::enable_console_utf8_and_ansi();
     match run_cli() {
         Ok(code) => {
             if code != 0 {

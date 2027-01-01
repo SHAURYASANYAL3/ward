@@ -115,6 +115,10 @@ enum Builtin {
     FsGlob,
     EnvGet,
     HttpGet,
+    HttpPost,
+    HttpPut,
+    HttpDelete,
+    HttpRequest,
     HttpServe,
     JsonParse,
     JsonStringify,
@@ -679,6 +683,10 @@ impl<'c> FnBuilder<'c> {
                     "fs.glob" => Some(Builtin::FsGlob),
                     "env.get" => Some(Builtin::EnvGet),
                     "http.get" => Some(Builtin::HttpGet),
+                    "http.post" => Some(Builtin::HttpPost),
+                    "http.put" => Some(Builtin::HttpPut),
+                    "http.delete" => Some(Builtin::HttpDelete),
+                    "http.request" => Some(Builtin::HttpRequest),
                     "http.serve" => Some(Builtin::HttpServe),
                     "json.parse" => Some(Builtin::JsonParse),
                     "json.stringify" => Some(Builtin::JsonStringify),
@@ -1827,6 +1835,57 @@ fn call_builtin(b: Builtin, args: Vec<Value>, effects: &Effects) -> Result<Value
         }),
         Builtin::HttpGet => {
             let res = effects.http_get(expect_str(&args[0])?)?;
+            Ok(Value::Result {
+                ok: res.ok,
+                code: res.code,
+                stdout: res.stdout,
+                stderr: res.stderr,
+            })
+        }
+        Builtin::HttpPost => {
+            let res = effects.http_request(
+                "POST",
+                expect_str(&args[0])?,
+                expect_str(&args[1])?,
+                "application/json",
+            )?;
+            Ok(Value::Result {
+                ok: res.ok,
+                code: res.code,
+                stdout: res.stdout,
+                stderr: res.stderr,
+            })
+        }
+        Builtin::HttpPut => {
+            let res = effects.http_request(
+                "PUT",
+                expect_str(&args[0])?,
+                expect_str(&args[1])?,
+                "application/json",
+            )?;
+            Ok(Value::Result {
+                ok: res.ok,
+                code: res.code,
+                stdout: res.stdout,
+                stderr: res.stderr,
+            })
+        }
+        Builtin::HttpDelete => {
+            let res = effects.http_request("DELETE", expect_str(&args[0])?, "", "")?;
+            Ok(Value::Result {
+                ok: res.ok,
+                code: res.code,
+                stdout: res.stdout,
+                stderr: res.stderr,
+            })
+        }
+        Builtin::HttpRequest => {
+            let res = effects.http_request(
+                expect_str(&args[0])?,
+                expect_str(&args[1])?,
+                expect_str(&args[2])?,
+                expect_str(&args[3])?,
+            )?;
             Ok(Value::Result {
                 ok: res.ok,
                 code: res.code,

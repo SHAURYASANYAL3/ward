@@ -1,0 +1,399 @@
+use std::fs;
+use std::io::Write;
+use std::path::PathBuf;
+use std::process::{Command, Output, Stdio};
+use std::sync::atomic::{AtomicUsize, Ordering};
+
+static TEST_COUNTER: AtomicUsize = AtomicUsize::new(0);
+
+fn ward_bin() -> &'static str {
+    env!("CARGO_BIN_EXE_ward")
+}
+
+fn temp_dir(name: &str) -> PathBuf {
+    let id = TEST_COUNTER.fetch_add(1, Ordering::SeqCst);
+    let dir =
+        std::env::temp_dir().join(format!("ward_plat_{}_{}_{}", name, std::process::id(), id));
+    let _ = fs::remove_dir_all(&dir);
+    fs::create_dir_all(&dir).unwrap();
+    dir
+}
+
+fn run_repl(lines: &str, cwd: &PathBuf) -> Output {
+    let mut child = Command::new(ward_bin())
+        .arg("repl")
+        .env("NO_COLOR", "1")
+        .current_dir(cwd)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    child
+        .stdin
+        .as_mut()
+        .unwrap()
+        .write_all(lines.as_bytes())
+        .unwrap();
+    child.wait_with_output().unwrap()
+}
+
+fn run_ward(args: &[&str], cwd: &PathBuf) -> Output {
+    Command::new(ward_bin())
+        .args(args)
+        .current_dir(cwd)
+        .output()
+        .unwrap()
+}
+
+#[test]
+fn repl_pipes_redirection_and_chaining() {
+    let dir = temp_dir("pipes_redir");
+    fs::write(dir.join("a.txt"), "alpha\nbeta\ngamma\ndelta\n").unwrap();
+    let script = "\
+cat a.txt | head -n 2
+echo hi > nul
+echo one > out.txt
+echo two >> out.txt
+cat < out.txt | wc -l
+echo first && echo second
+echo ok ; echo $?
+echo $LASTEXITCODE
+exit
+";
+    let res = run_repl(script, &dir);
+    let stdout = String::from_utf8_lossy(&res.stdout);
+    let stderr = String::from_utf8_lossy(&res.stderr);
+    assert!(res.status.success(), "stderr: {stderr}");
+    assert!(
+        stdout.contains("alpha") && stdout.contains("beta"),
+        "stdout: {stdout}"
+    );
+    assert!(
+        !stdout.contains("gamma"),
+        "head -n 2 leaked gamma: {stdout}"
+    );
+    assert!(
+        !stdout.contains("hi > nul"),
+        "redirection printed literally: {stdout}"
+    );
+    assert!(
+        stdout.contains("first") && stdout.contains("second"),
+        "stdout: {stdout}"
+    );
+    assert!(stdout.contains("true"), "$? should be true: {stdout}");
+    let out_txt = fs::read_to_string(dir.join("out.txt")).unwrap();
+    assert!(
+        out_txt.contains("one") && out_txt.contains("two"),
+        "out.txt: {out_txt}"
+    );
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn repl_quoting_env_brackets_and_globbing() {
+    let dir = temp_dir("quote_glob");
+    let special = dir.join("dir with spaces [videoId]");
+    fs::create_dir_all(&special).unwrap();
+    fs::write(special.join("clip.txt"), "inside-brackets").unwrap();
+    fs::write(dir.join("one.log"), "1").unwrap();
+    fs::write(dir.join("two.log"), "2").unwrap();
+
+    let script = format!(
+        "\
+export WARD_TEST_VAR=hello_world
+echo \"$WARD_TEST_VAR\"
+echo '$WARD_TEST_VAR'
+echo \"$env:WARD_TEST_VAR\"
+echo *.log
+cat \"{}/clip.txt\"
+exit
+",
+        special.display()
+    );
+    let res = run_repl(&script, &dir);
+    let stdout = String::from_utf8_lossy(&res.stdout);
+    let stderr = String::from_utf8_lossy(&res.stderr);
+    assert!(res.status.success(), "stderr: {stderr}");
+    assert!(
+        stdout.contains("hello_world"),
+        "env expansion failed: {stdout}"
+    );
+    assert!(
+        stdout.contains("$WARD_TEST_VAR"),
+        "single quote should stay literal: {stdout}"
+    );
+    assert!(
+        stdout.contains("one.log") && stdout.contains("two.log"),
+        "glob failed: {stdout}"
+    );
+    assert!(
+        stdout.contains("inside-brackets"),
+        "bracket path failed: {stdout}"
+    );
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn repl_structured_object_pipeline() {
+    let dir = temp_dir("obj_pipe");
+    let input = r#"[{\"name\":\"b\",\"score\":10},{\"name\":\"a\",\"score\":30},{\"name\":\"c\",\"score\":20}]"#;
+    let script = format!(
+        "\
+echo \"{input}\" | Where-Object score >= 20 | Sort-Object score -desc | Select-Object name,score | Format-Table
+alias greet=echo hello
+greet world
+man pipes
+exit
+"
+    );
+    let res = run_repl(&script, &dir);
+    let stdout = String::from_utf8_lossy(&res.stdout);
+    let stderr = String::from_utf8_lossy(&res.stderr);
+    assert!(res.status.success(), "stderr: {stderr}");
+    assert!(
+        stdout.contains("name") && stdout.contains("score"),
+        "table header missing: {stdout}"
+    );
+    assert!(
+        stdout.contains("30") && stdout.contains("20"),
+        "filtered rows missing: {stdout}"
+    );
+    assert!(stdout.contains("hello world"), "alias failed: {stdout}");
+    assert!(stdout.contains("Pipes (|)"), "man pipes failed: {stdout}");
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn configurable_fs_read_limit_flag() {
+    let dir = temp_dir("cfg_limit");
+    let big = dir.join("big.txt");
+    fs::write(&big, vec![b'x'; 16 * 1024 * 1024 + 64]).unwrap();
+    let script = dir.join("r.ward");
+    fs::write(
+        &script,
+        "allow fs.read(\".\")\nlet s = fs.read(\"./big.txt\")\nprint(s.len())\n",
+    )
+    .unwrap();
+
+    // Raised cap allows reading > 16 MB.
+    let ok_res = run_ward(
+        &[
+            "run",
+            "--allow-fs-read",
+            ".",
+            "--max-fs-read-mb",
+            "20",
+            script.to_str().unwrap(),
+        ],
+        &dir,
+    );
+    assert!(
+        ok_res.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&ok_res.stderr)
+    );
+    assert_eq!(
+        String::from_utf8_lossy(&ok_res.stdout).trim(),
+        (16 * 1024 * 1024 + 64).to_string()
+    );
+
+    // Invalid zero cap is rejected.
+    let bad = run_ward(
+        &["run", "--max-fs-read-mb", "0", script.to_str().unwrap()],
+        &dir,
+    );
+    assert!(!bad.status.success());
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn module_imports_and_cycle_rejection() {
+    let dir = temp_dir("imports");
+    fs::write(
+        dir.join("helper.ward"),
+        "fn greet(name) {\n  return \"hi \" + name\n}\n",
+    )
+    .unwrap();
+    fs::write(
+        dir.join("main.ward"),
+        "import \"./helper.ward\"\nprint(greet(\"ward\"))\n",
+    )
+    .unwrap();
+    let res = run_ward(&["run", dir.join("main.ward").to_str().unwrap()], &dir);
+    assert!(
+        res.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&res.stderr)
+    );
+    assert_eq!(String::from_utf8_lossy(&res.stdout).trim(), "hi ward");
+
+    // Cyclic imports fail cleanly.
+    fs::write(dir.join("c1.ward"), "import \"./c2.ward\"\n").unwrap();
+    fs::write(dir.join("c2.ward"), "import \"./c1.ward\"\n").unwrap();
+    let cyc = run_ward(&["check", dir.join("c1.ward").to_str().unwrap()], &dir);
+    assert!(!cyc.status.success());
+    assert!(String::from_utf8_lossy(&cyc.stderr).contains("cyclic"));
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn http_verbs_require_capability_and_keep_ssrf_guard() {
+    let dir = temp_dir("http_verbs");
+    let no_cap = run_ward(
+        &["eval", "print(http.post(\"http://example.com\", \"{}\"))"],
+        &dir,
+    );
+    assert!(!no_cap.status.success());
+    assert!(String::from_utf8_lossy(&no_cap.stderr).contains("[cap]"));
+
+    let ssrf = run_ward(
+        &[
+            "eval",
+            "--allow-net",
+            "localhost",
+            "allow net.get(\"localhost\")\nprint(http.post(\"http://localhost:80/\", \"{}\"))\n",
+        ],
+        &dir,
+    );
+    assert!(!ssrf.status.success());
+    assert!(String::from_utf8_lossy(&ssrf.stderr).contains("blocked"));
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn shell_profile_and_sandbox_report() {
+    let dir = temp_dir("profile_sb");
+    let prof = run_ward(&["shell-profile"], &dir);
+    assert!(prof.status.success());
+    let pt = String::from_utf8_lossy(&prof.stdout);
+    assert!(pt.contains("Windows Terminal") && pt.contains("VS Code"));
+
+    let sb = run_ward(&["sandbox"], &dir);
+    assert!(sb.status.success());
+    let st = String::from_utf8_lossy(&sb.stdout);
+    assert!(st.contains("os-level child isolation: NOT enforced"));
+    #[cfg(windows)]
+    assert!(
+        st.contains("Job Objects"),
+        "expected Job Objects status: {st}"
+    );
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn repl_ward_expressions_with_operators_and_bom() {
+    let dir = temp_dir("ward_ops_bom");
+    let script = "\u{feff}print(5 > 3)\nprint(true && false)\nprint(1 < 2)\nexit\n";
+    let res = run_repl(script, &dir);
+    let stdout = String::from_utf8_lossy(&res.stdout);
+    let stderr = String::from_utf8_lossy(&res.stderr);
+    assert!(res.status.success(), "stderr: {stderr}");
+    assert!(
+        stdout.contains("true") && stdout.contains("false"),
+        "stdout: {stdout}"
+    );
+    assert!(
+        !stdout.contains("program not found") && !stderr.contains("program not found"),
+        "Ward expression misrouted to shell: stdout={stdout} stderr={stderr}"
+    );
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn repl_redirection_stderr_and_short_circuit_and_no_ansi_in_pipe() {
+    let dir = temp_dir("redir_sc");
+    let err_file = dir.join("err.txt");
+    let ls_file = dir.join("ls.txt");
+    #[cfg(windows)]
+    let script = format!(
+        "\
+cmd /c \"echo out_msg & echo err_msg 1>&2\" 2> \"{}\"
+cmd /c \"echo out2 & echo err2 1>&2\" 2>&1 | grep err2
+cmd /c exit 1 && echo BAD_AND
+cmd /c exit 1 || echo GOOD_OR
+ls > \"{}\"
+exit
+",
+        err_file.display(),
+        ls_file.display()
+    );
+    #[cfg(not(windows))]
+    let script = format!(
+        "\
+sh -c \"echo out_msg; echo err_msg >&2\" 2> \"{}\"
+sh -c \"echo out2; echo err2 >&2\" 2>&1 | grep err2
+false && echo BAD_AND
+false || echo GOOD_OR
+ls > \"{}\"
+exit
+",
+        err_file.display(),
+        ls_file.display()
+    );
+    let mut child = Command::new(ward_bin())
+        .arg("repl")
+        .env("FORCE_COLOR", "1")
+        .current_dir(&dir)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    child
+        .stdin
+        .as_mut()
+        .unwrap()
+        .write_all(script.as_bytes())
+        .unwrap();
+    let res = child.wait_with_output().unwrap();
+    let stdout = String::from_utf8_lossy(&res.stdout);
+    assert!(res.status.success());
+    assert!(stdout.contains("out_msg"), "stdout: {stdout}");
+    assert!(stdout.contains("err2"), "2>&1 merge failed: {stdout}");
+    assert!(!stdout.contains("BAD_AND"), "&& did not short-circuit");
+    assert!(stdout.contains("GOOD_OR"), "|| did not run fallback");
+    let err_txt = fs::read_to_string(&err_file).unwrap();
+    assert!(err_txt.contains("err_msg"), "err.txt: {err_txt}");
+    let ls_bytes = fs::read(&ls_file).unwrap();
+    assert!(
+        !ls_bytes.contains(&0x1b),
+        "redirected ls output leaked ANSI escape codes"
+    );
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn module_import_before_allow_and_late_allow_rejected() {
+    let dir = temp_dir("imp_allow");
+    fs::write(dir.join("h.ward"), "fn hi() {\n  return \"ok\"\n}\n").unwrap();
+    fs::write(
+        dir.join("m.ward"),
+        "import \"./h.ward\"\nallow fs.read(\".\")\nprint(hi())\n",
+    )
+    .unwrap();
+    let ok = run_ward(
+        &[
+            "run",
+            "--allow-fs-read",
+            ".",
+            dir.join("m.ward").to_str().unwrap(),
+        ],
+        &dir,
+    );
+    assert!(
+        ok.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&ok.stderr)
+    );
+    assert_eq!(String::from_utf8_lossy(&ok.stdout).trim(), "ok");
+
+    fs::write(
+        dir.join("late.ward"),
+        "import \"./h.ward\"\nprint(hi())\nallow fs.read(\".\")\n",
+    )
+    .unwrap();
+    let bad = run_ward(&["check", dir.join("late.ward").to_str().unwrap()], &dir);
+    assert!(!bad.status.success());
+    let _ = fs::remove_dir_all(&dir);
+}

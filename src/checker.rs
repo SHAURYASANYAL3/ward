@@ -361,6 +361,39 @@ impl<'a> CheckCtx<'a> {
                         }
                         Ok(())
                     }
+                    "http.post" | "http.put" => {
+                        self.require_arity(callee, args.len(), 2, *span)?;
+                        if !self.has_net_get {
+                            return Err(WardError::new(
+                                *span,
+                                "cap",
+                                format!("'{}' requires an allow net.get(...) declaration", callee),
+                            ));
+                        }
+                        Ok(())
+                    }
+                    "http.delete" => {
+                        self.require_arity(callee, args.len(), 1, *span)?;
+                        if !self.has_net_get {
+                            return Err(WardError::new(
+                                *span,
+                                "cap",
+                                "'http.delete' requires an allow net.get(...) declaration",
+                            ));
+                        }
+                        Ok(())
+                    }
+                    "http.request" => {
+                        self.require_arity(callee, args.len(), 4, *span)?;
+                        if !self.has_net_get {
+                            return Err(WardError::new(
+                                *span,
+                                "cap",
+                                "'http.request' requires an allow net.get(...) declaration",
+                            ));
+                        }
+                        Ok(())
+                    }
                     "http.serve" => {
                         self.require_arity(callee, args.len(), 2, *span)?;
                         if !self.has_net_serve || !self.has_fs_read {
