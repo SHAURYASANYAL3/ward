@@ -1,7 +1,7 @@
 use std::collections::HashSet;
 use std::env;
 use std::fs;
-use std::io::{Read, Write};
+use std::io::{Read, Seek, SeekFrom, Write};
 use std::net::{TcpStream, ToSocketAddrs};
 use std::path::{Component, Path, PathBuf};
 use std::process::{Command, Stdio};
@@ -171,6 +171,75 @@ impl Effects {
         }
         String::from_utf8(buf).map_err(|e| {
             WardError::runtime("io", format!("fs.read('{}') invalid UTF-8: {}", raw, e))
+        })
+    }
+
+    pub fn fs_read_chunk(&self, raw: &str, offset: i64, length: i64) -> Result<Vec<u8>, WardError> {
+        let target = Self::check_path_allowed(&self.fs_read, raw, "fs.read")?;
+        if offset < 0 {
+            return Err(WardError::runtime(
+                "value",
+                "fs.read_chunk offset must be >= 0",
+            ));
+        }
+        if length < 0 {
+            return Err(WardError::runtime(
+                "value",
+                "fs.read_chunk length must be >= 0",
+            ));
+        }
+        let len = length as u64;
+        if len > self.max_file_read_bytes {
+            return Err(WardError::runtime(
+                "limit",
+                format!(
+                    "fs.read_chunk('{}') requested {} bytes, exceeding limit ({} bytes)",
+                    raw, len, self.max_file_read_bytes
+                ),
+            ));
+        }
+        if self.dry_run {
+            println!(
+                "[dry-run] fs.read_chunk(\"{}\", {}, {})",
+                raw, offset, length
+            );
+            return Ok(Vec::new());
+        }
+        let mut f = fs::File::open(&target).map_err(|e| {
+            WardError::runtime("io", format!("fs.read_chunk('{}') failed: {}", raw, e))
+        })?;
+        f.seek(SeekFrom::Start(offset as u64)).map_err(|e| {
+            WardError::runtime("io", format!("fs.read_chunk('{}') seek failed: {}", raw, e))
+        })?;
+        let mut buf = Vec::new();
+        f.take(len).read_to_end(&mut buf).map_err(|e| {
+            WardError::runtime("io", format!("fs.read_chunk('{}') failed: {}", raw, e))
+        })?;
+        Ok(buf)
+    }
+
+    pub fn fs_write_bytes(&self, raw: &str, data: &[u8]) -> Result<(), WardError> {
+        let target = Self::check_path_allowed(&self.fs_write, raw, "fs.write")?;
+        if self.dry_run {
+            println!(
+                "[dry-run] fs.write_bytes(\"{}\", {} bytes)",
+                raw,
+                data.len()
+            );
+            return Ok(());
+        }
+        if let Some(parent) = target.parent() {
+            if !parent.as_os_str().is_empty() {
+                fs::create_dir_all(parent).map_err(|e| {
+                    WardError::runtime(
+                        "io",
+                        format!("fs.write_bytes('{}') mkdir failed: {}", raw, e),
+                    )
+                })?;
+            }
+        }
+        fs::write(&target, data).map_err(|e| {
+            WardError::runtime("io", format!("fs.write_bytes('{}') failed: {}", raw, e))
         })
     }
 

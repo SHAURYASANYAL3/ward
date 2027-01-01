@@ -114,7 +114,9 @@ enum Builtin {
     Cwd,
     Which,
     FsRead,
+    FsReadChunk,
     FsWrite,
+    FsWriteBytes,
     FsList,
     FsExists,
     FsMkdir,
@@ -690,7 +692,9 @@ impl<'c> FnBuilder<'c> {
                     "cwd" => Some(Builtin::Cwd),
                     "which" => Some(Builtin::Which),
                     "fs.read" => Some(Builtin::FsRead),
+                    "fs.read_chunk" => Some(Builtin::FsReadChunk),
                     "fs.write" => Some(Builtin::FsWrite),
+                    "fs.write_bytes" => Some(Builtin::FsWriteBytes),
                     "fs.list" => Some(Builtin::FsList),
                     "fs.exists" => Some(Builtin::FsExists),
                     "fs.mkdir" => Some(Builtin::FsMkdir),
@@ -1928,6 +1932,43 @@ fn call_builtin(b: Builtin, args: Vec<Value>, effects: &Effects) -> Result<Value
             None => Ok(Value::Null),
         },
         Builtin::FsRead => Ok(Value::Str(effects.fs_read(expect_str(&args[0])?)?)),
+        Builtin::FsReadChunk => {
+            let bytes = effects.fs_read_chunk(
+                expect_str(&args[0])?,
+                expect_int(&args[1])?,
+                expect_int(&args[2])?,
+            )?;
+            Ok(Value::List(
+                bytes.into_iter().map(|b| Value::Int(b as i64)).collect(),
+            ))
+        }
+        Builtin::FsWriteBytes => {
+            let list = match &args[1] {
+                Value::List(items) => items,
+                other => {
+                    return Err(WardError::runtime(
+                        "type",
+                        format!(
+                            "fs.write_bytes expects list of byte ints, got {}",
+                            other.type_name()
+                        ),
+                    ));
+                }
+            };
+            let mut bytes = Vec::with_capacity(list.len());
+            for item in list {
+                let n = expect_int(item)?;
+                if !(0..=255).contains(&n) {
+                    return Err(WardError::runtime(
+                        "value",
+                        format!("fs.write_bytes byte out of range 0..=255: {n}"),
+                    ));
+                }
+                bytes.push(n as u8);
+            }
+            effects.fs_write_bytes(expect_str(&args[0])?, &bytes)?;
+            Ok(Value::Null)
+        }
         Builtin::FsExists => Ok(Value::Bool(effects.fs_exists(expect_str(&args[0])?)?)),
         Builtin::FsList => {
             let list = effects.fs_list(expect_str(&args[0])?)?;

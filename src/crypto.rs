@@ -11,7 +11,11 @@ const K: [u32; 64] = [
 ];
 
 pub fn sha256_hex(input: &str) -> String {
-    let mut msg = input.as_bytes().to_vec();
+    sha256_bytes(input.as_bytes())
+}
+
+pub fn sha256_bytes(input: &[u8]) -> String {
+    let mut msg = input.to_vec();
     let bit_len = (msg.len() as u64).wrapping_mul(8);
     msg.push(0x80);
     while (msg.len() % 64) != 56 {

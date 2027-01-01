@@ -1,0 +1,30 @@
+# yaml-language-server: $schema=https://aka.ms/winget-manifest.singleton.1.6.0.schema.json
+# Not yet submitted to microsoft/winget-pkgs.
+# SHA256 hash verified against https://github.com/SHAURYASANYAL3/ward/releases/download/v0.7.0/SHA256SUMS.txt
+PackageIdentifier: SHAURYASANYAL3.Ward
+PackageVersion: 0.7.0
+PackageLocale: en-US
+Publisher: Shaurya Sanyal
+PublisherUrl: https://github.com/SHAURYASANYAL3
+PackageName: Ward
+PackageUrl: https://github.com/SHAURYASANYAL3/ward
+License: MIT
+LicenseUrl: https://github.com/SHAURYASANYAL3/ward/blob/v0.7.0/LICENSE
+ShortDescription: Capability-locked, dry-run-first automation scripting language
+Tags:
+  - cli
+  - scripting
+  - shell
+  - security
+  - capabilities
+Installers:
+  - Architecture: x64
+    InstallerType: zip
+    NestedInstallerType: portable
+    NestedInstallerFiles:
+      - RelativeFilePath: ward.exe
+        PortableCommandAlias: ward
+    InstallerUrl: https://github.com/SHAURYASANYAL3/ward/releases/download/v0.7.0/ward-windows-x86_64.zip
+    InstallerSha256: EABC149B46866647136C09A3E0F5316353505BB42F70E4E55767A85022988E4B
+ManifestType: singleton
+ManifestVersion: 1.6.0

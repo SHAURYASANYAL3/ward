@@ -298,7 +298,18 @@ impl<'a> CheckCtx<'a> {
                         }
                         Ok(())
                     }
-                    "fs.write" | "fs.append" => {
+                    "fs.read_chunk" => {
+                        self.require_arity(callee, args.len(), 3, *span)?;
+                        if !self.has_fs_read {
+                            return Err(WardError::new(
+                                *span,
+                                "cap",
+                                "'fs.read_chunk' requires an allow fs.read(...) declaration",
+                            ));
+                        }
+                        Ok(())
+                    }
+                    "fs.write" | "fs.append" | "fs.write_bytes" => {
                         self.require_arity(callee, args.len(), 2, *span)?;
                         if !self.has_fs_write {
                             return Err(WardError::new(

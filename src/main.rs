@@ -1,5 +1,6 @@
 use ward::{
-    ast, checker, effects, fmt, lexer, lint, modules, parser, sandbox, shell, vm, win_sandbox,
+    ast, checker, crypto, effects, fmt, lexer, lint, modules, parser, sandbox, shell, vm,
+    win_sandbox,
 };
 
 use std::collections::HashSet;
@@ -38,10 +39,12 @@ usage:\n\
   ward check <script.ward>\n\
   ward fmt [--check] <script.ward>\n\
   ward lint [--deny-warnings] <script.ward>\n\
+  ward verify <script.ward> <sha256>\n\
   ward sandbox\n\
   ward shell-profile\n\
   ward eval [flags] <code|-> [-- <args>...]\n\
   ward run [--dry-run] [--allow-all] [--appcontainer] [--time] [--exec-timeout-ms <ms>]\n\
+           [--verify-sha256 <hex>]\n\
            [--max-fs-read-mb <n>] [--max-exec-output-mb <n>]\n\
            [--allow-fs-read <path>] [--allow-fs-write <path>]\n\
            [--allow-env <key>] [--allow-env-pass <key>]\n\
@@ -557,6 +560,7 @@ fn run_repl() -> Result<i32, String> {
         max_fs_read_bytes: effects::DEFAULT_MAX_FILE_READ_BYTES,
         max_exec_output_bytes: effects::DEFAULT_MAX_EXEC_OUTPUT_BYTES,
         appcontainer: false,
+        verify_sha256: None,
         grants: Grants::default(),
         target: None,
         script_args: Vec::new(),
@@ -673,9 +677,34 @@ struct RunFlags {
     max_fs_read_bytes: u64,
     max_exec_output_bytes: u64,
     appcontainer: bool,
+    verify_sha256: Option<String>,
     grants: Grants,
     target: Option<String>,
     script_args: Vec<String>,
+}
+
+fn verify_file_sha256(path: &str, expected: &str) -> Result<String, String> {
+    let exp = expected.trim().to_ascii_lowercase();
+    if exp.len() != 64 || !exp.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return Err(format!(
+            "invalid SHA-256 digest '{}': expected 64 hex characters",
+            expected
+        ));
+    }
+    let bytes = fs::read(path).map_err(|e| format!("cannot read '{}': {}", path, e))?;
+    let actual = crypto::sha256_bytes(&bytes);
+    // Constant-time comparison on fixed 64-byte ASCII hex strings.
+    let diff = actual
+        .bytes()
+        .zip(exp.bytes())
+        .fold(0u8, |acc, (a, b)| acc | (a ^ b));
+    if diff != 0 {
+        return Err(format!(
+            "SHA-256 mismatch for '{}': expected {}, got {}",
+            path, exp, actual
+        ));
+    }
+    Ok(actual)
 }
 
 fn parse_run_flags(args: &[String]) -> Result<RunFlags, String> {
@@ -685,6 +714,7 @@ fn parse_run_flags(args: &[String]) -> Result<RunFlags, String> {
     let mut max_fs_read_bytes = effects::DEFAULT_MAX_FILE_READ_BYTES;
     let mut max_exec_output_bytes = effects::DEFAULT_MAX_EXEC_OUTPUT_BYTES;
     let mut appcontainer = false;
+    let mut verify_sha256: Option<String> = None;
     let mut grants = Grants::default();
     let mut target: Option<String> = None;
     let mut script_args: Vec<String> = Vec::new();
@@ -699,6 +729,9 @@ fn parse_run_flags(args: &[String]) -> Result<RunFlags, String> {
             "--dry-run" => dry_run = true,
             "--allow-all" => grants.allow_all = true,
             "--appcontainer" => appcontainer = true,
+            "--verify-sha256" => {
+                verify_sha256 = Some(take_value(args, &mut i, "--verify-sha256")?);
+            }
             "--time" => show_time = true,
             "--exec-timeout-ms" => {
                 let v = take_value(args, &mut i, "--exec-timeout-ms")?;
@@ -787,6 +820,7 @@ fn parse_run_flags(args: &[String]) -> Result<RunFlags, String> {
         max_fs_read_bytes,
         max_exec_output_bytes,
         appcontainer,
+        verify_sha256,
         grants,
         target,
         script_args,
@@ -904,6 +938,15 @@ fn run_cli() -> Result<i32, String> {
                 Ok(0)
             }
         }
+        "verify" => {
+            if args.len() != 3 {
+                print_usage();
+                return Err("verify expects <script.ward> <sha256>".into());
+            }
+            let actual = verify_file_sha256(&args[1], &args[2])?;
+            println!("ok ({actual})");
+            Ok(0)
+        }
         "sandbox" => {
             if args.len() != 1 {
                 print_usage();
@@ -947,6 +990,9 @@ fn run_cli() -> Result<i32, String> {
                 print_usage();
                 "missing script file".to_string()
             })?;
+            if let Some(ref expected) = flags.verify_sha256 {
+                verify_file_sha256(path, expected)?;
+            }
             let t0 = Instant::now();
             let program = load_and_check(path).map_err(|e| e.to_string())?;
             run_program(&program, &flags, t0)

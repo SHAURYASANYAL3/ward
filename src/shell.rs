@@ -86,11 +86,104 @@ pub struct ShellState {
     pub last_ok: bool,
     pub color: bool,
     pub aliases: HashMap<String, String>,
+    pub completions: HashMap<String, Vec<String>>,
     pub history: Vec<String>,
     pub jobs: Vec<Job>,
     next_job_id: usize,
     history_path: Option<PathBuf>,
     profile_path: Option<PathBuf>,
+}
+
+fn default_completions() -> HashMap<String, Vec<String>> {
+    let mut m = HashMap::new();
+    m.insert(
+        "git".to_string(),
+        vec![
+            "add",
+            "branch",
+            "checkout",
+            "clone",
+            "commit",
+            "diff",
+            "fetch",
+            "init",
+            "log",
+            "merge",
+            "pull",
+            "push",
+            "rebase",
+            "remote",
+            "reset",
+            "restore",
+            "show",
+            "stash",
+            "status",
+            "switch",
+            "tag",
+            "--help",
+            "--version",
+        ]
+        .into_iter()
+        .map(String::from)
+        .collect(),
+    );
+    m.insert(
+        "cargo".to_string(),
+        vec![
+            "add",
+            "bench",
+            "build",
+            "check",
+            "clean",
+            "clippy",
+            "doc",
+            "fmt",
+            "init",
+            "install",
+            "new",
+            "publish",
+            "run",
+            "search",
+            "test",
+            "update",
+            "--release",
+            "--all-targets",
+            "--help",
+            "--version",
+        ]
+        .into_iter()
+        .map(String::from)
+        .collect(),
+    );
+    m.insert(
+        "docker".to_string(),
+        vec![
+            "build",
+            "compose",
+            "exec",
+            "images",
+            "inspect",
+            "logs",
+            "network",
+            "ps",
+            "pull",
+            "push",
+            "restart",
+            "rm",
+            "rmi",
+            "run",
+            "start",
+            "stop",
+            "system",
+            "volume",
+            "--help",
+            "--version",
+        ]
+        .into_iter()
+        .map(String::from)
+        .collect(),
+    );
+    m
 }
 
 impl ShellState {
@@ -115,6 +208,7 @@ impl ShellState {
             last_ok: true,
             color,
             aliases: HashMap::new(),
+            completions: default_completions(),
             history,
             jobs: Vec::new(),
             next_job_id: 1,
@@ -166,7 +260,7 @@ impl ShellState {
         }
     }
 
-    /// Completes a command name, alias, or filesystem path prefix.
+    /// Completes a command name, alias, registered subcommand/flag, or filesystem path prefix.
     pub fn complete(&self, prefix: &str) -> Vec<String> {
         let mut out = Vec::new();
         let has_space = prefix.contains(' ');
@@ -187,6 +281,17 @@ impl ShellState {
         } else {
             prefix
         };
+        if has_space {
+            if let Some(cmd) = prefix.split_whitespace().next() {
+                if let Some(items) = self.completions.get(&cmd.to_ascii_lowercase()) {
+                    for item in items {
+                        if item.starts_with(target) {
+                            out.push(item.clone());
+                        }
+                    }
+                }
+            }
+        }
         let (dir_str, file_prefix) = match target.rfind(['/', '\\']) {
             Some(i) => (&target[..=i], &target[i + 1..]),
             None => (".", target),
@@ -748,6 +853,28 @@ impl ShellState {
                 return Ok((0, out.into_bytes(), Vec::new()));
             }
             "complete" => {
+                if rest.first().map(|s| s.as_str()) == Some("--set") {
+                    if rest.len() < 3 {
+                        return Ok((
+                            1,
+                            Vec::new(),
+                            b"usage: complete --set <cmd> <word1> [word2 ...]\n".to_vec(),
+                        ));
+                    }
+                    let cmd = rest[1].to_ascii_lowercase();
+                    let words: Vec<String> = rest[2..].to_vec();
+                    self.completions.insert(cmd, words);
+                    return Ok((0, Vec::new(), Vec::new()));
+                }
+                if rest.first().map(|s| s.as_str()) == Some("--list") {
+                    let mut keys: Vec<&String> = self.completions.keys().collect();
+                    keys.sort();
+                    let mut out = String::new();
+                    for k in keys {
+                        out.push_str(&format!("{k}: {}\n", self.completions[k].join(" ")));
+                    }
+                    return Ok((0, out.into_bytes(), Vec::new()));
+                }
                 let pref = rest.join(" ");
                 let mut out = String::new();
                 for c in self.complete(&pref) {

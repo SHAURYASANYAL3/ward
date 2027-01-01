@@ -1060,3 +1060,111 @@ fn check_catches_compile_errors_and_timeout_bounds() {
 
     let _ = fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn verify_sha256_cli_and_run_flag() {
+    let dir = temp_dir("verify_sha256");
+    let src = "print(\"verified\")\n";
+    let s = write_script(&dir, "v.ward", src);
+    let good_hash = ward::crypto::sha256_hex(src);
+    let bad_hash = "0".repeat(64);
+
+    let ok = run_ward(&["verify", s.to_str().unwrap(), &good_hash], Some(&dir));
+    assert!(
+        ok.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&ok.stderr)
+    );
+    assert!(String::from_utf8_lossy(&ok.stdout).contains(&good_hash));
+
+    let mismatch = run_ward(&["verify", s.to_str().unwrap(), &bad_hash], Some(&dir));
+    assert!(!mismatch.status.success());
+    assert!(String::from_utf8_lossy(&mismatch.stderr).contains("SHA-256 mismatch"));
+
+    let malformed = run_ward(&["verify", s.to_str().unwrap(), "not-a-hash"], Some(&dir));
+    assert!(!malformed.status.success());
+    assert!(String::from_utf8_lossy(&malformed.stderr).contains("invalid SHA-256"));
+
+    let run_ok = run_ward(
+        &["run", "--verify-sha256", &good_hash, s.to_str().unwrap()],
+        Some(&dir),
+    );
+    assert!(
+        run_ok.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&run_ok.stderr)
+    );
+    assert_eq!(String::from_utf8_lossy(&run_ok.stdout).trim(), "verified");
+
+    let run_bad = run_ward(
+        &["run", "--verify-sha256", &bad_hash, s.to_str().unwrap()],
+        Some(&dir),
+    );
+    assert!(!run_bad.status.success());
+    assert!(String::from_utf8_lossy(&run_bad.stdout).is_empty());
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn fs_read_chunk_and_write_bytes_roundtrip() {
+    let dir = temp_dir("fs_chunk");
+    let s = write_script(
+        &dir,
+        "bin.ward",
+        "allow fs.write(\"./out.bin\")\nallow fs.read(\"./out.bin\")\nfs.write_bytes(\"./out.bin\", [0, 127, 255, 128, 42])\nprint(fs.read_chunk(\"./out.bin\", 1, 3))\n",
+    );
+
+    let dry = run_ward(&["run", "--dry-run", s.to_str().unwrap()], Some(&dir));
+    assert!(
+        dry.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&dry.stderr)
+    );
+    let dry_out = String::from_utf8_lossy(&dry.stdout);
+    assert!(dry_out.contains("[dry-run] fs.write_bytes"));
+    assert!(dry_out.contains("[dry-run] fs.read_chunk"));
+    assert!(!dir.join("out.bin").exists());
+
+    let real = run_ward(&["run", "--allow-all", s.to_str().unwrap()], Some(&dir));
+    assert!(
+        real.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&real.stderr)
+    );
+    assert_eq!(
+        String::from_utf8_lossy(&real.stdout).trim(),
+        "[127, 255, 128]"
+    );
+
+    let bad_byte = write_script(
+        &dir,
+        "bad_byte.ward",
+        "allow fs.write(\"./x.bin\")\nfs.write_bytes(\"./x.bin\", [256])\n",
+    );
+    let rb = run_ward(
+        &["run", "--allow-all", bad_byte.to_str().unwrap()],
+        Some(&dir),
+    );
+    assert!(!rb.status.success());
+    assert!(String::from_utf8_lossy(&rb.stderr).contains("out of range"));
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn programmable_shell_tab_completion() {
+    let mut sh = ward::shell::ShellState::new(false);
+    let git_matches = sh.complete("git st");
+    assert!(git_matches.contains(&"status".to_string()));
+    assert!(git_matches.contains(&"stash".to_string()));
+
+    let cargo_matches = sh.complete("cargo cl");
+    assert!(cargo_matches.contains(&"clippy".to_string()));
+
+    assert!(sh
+        .exec_line("complete --set mytool deploy rollback")
+        .unwrap());
+    let custom = sh.complete("mytool de");
+    assert_eq!(custom, vec!["deploy".to_string()]);
+}
