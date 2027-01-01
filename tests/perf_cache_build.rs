@@ -140,6 +140,28 @@ fn codegen_c_emits_clean_c_and_rejects_caps() {
     let with_cap = "allow fs.read(\"a.txt\")\nprint(\"hi\")\n";
     let prog_cap = parser::parse(lexer::tokenize(with_cap).unwrap()).unwrap();
     assert!(codegen_c::emit_c(&prog_cap).is_err());
+
+    let chained =
+        "fn a() { return b() }\nfn b() { return c() }\nfn c() { return 42 }\nprint(a())\n";
+    let prog_chain = parser::parse(lexer::tokenize(chained).unwrap()).unwrap();
+    checker::check(&prog_chain).unwrap();
+    let c_chain = codegen_c::emit_c(&prog_chain).unwrap();
+    assert!(
+        c_chain.contains("static int64_t wf_a()"),
+        "expected int64_t return for wf_a, got:\n{c_chain}"
+    );
+    assert!(
+        c_chain.contains("static int64_t wf_b()"),
+        "expected int64_t return for wf_b, got:\n{c_chain}"
+    );
+    assert!(
+        c_chain.contains("PRId64"),
+        "expected int printf in main, got:\n{c_chain}"
+    );
+    assert!(
+        !c_chain.contains("printf(\"null\\n\")"),
+        "must not print null for int-returning wrapper fn, got:\n{c_chain}"
+    );
 }
 
 #[test]

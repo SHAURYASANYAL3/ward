@@ -101,12 +101,12 @@ def build_blood_benchmarks(fs_file: str) -> dict[str, tuple[str, object]]:
             lambda o: o.strip() == "2584",
         ),
         "FS-01": (
-            'namespace {ns}\n\npub fn main() needs {{ std.sys.Stdio, std.fs.Fs }} fails {{ std.sys.IoError }} {{\n'
-            f'    std.fs.Fs.write_text("{fs_file}", "ward-bench-line\\n")?\n'
-            f'    let data = std.fs.Fs.read_text("{fs_file}")?\n'
+            'namespace {ns}\n\npub fn main() needs {{ std.sys.Stdio, std.sys.Fs }} fails {{ std.sys.IoError }} {{\n'
+            f'    std.sys.write_text("{fs_file}", "{"ward-bench-line\\n" * 50}")?\n'
+            f'    let data = std.sys.Fs.read_text("{fs_file}")?\n'
             '    std.sys.Stdio.write_out("$data")\n'
             '}}\n',
-            lambda o: "ward-bench-line" in o,
+            lambda o: o.count("ward-bench-line") == 50,
         ),
         "JSN-01": (
             'namespace {ns}\n\npub fn main() needs {{ std.sys.Stdio }} fails {{ std.sys.IoError }} {{\n'

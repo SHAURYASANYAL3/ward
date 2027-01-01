@@ -566,39 +566,60 @@ pub fn emit_c(program: &Program) -> Result<String, WardError> {
         }
     }
 
-    // Refine return types based on body return expressions.
-    for (name, params, body) in &fn_defs {
-        let mut probe = Emitter {
-            out: String::new(),
-            indent: 0,
-            fn_sigs: HashMap::new(),
-            scopes: vec![params
-                .iter()
-                .map(|p| (p.clone(), CTy::Int))
-                .collect::<HashMap<_, _>>()],
-        };
-        for s in *body {
-            if let Stmt::Let { name: vn, expr, .. } = s {
-                if let Ok(ty) = probe.infer_expr(expr) {
-                    probe.define_var(vn, ty);
+    // Refine return types based on body return expressions (fixed-point so
+    // functions returning calls to other functions resolve accurately).
+    for _ in 0..=fn_defs.len() {
+        let mut changed = false;
+        for (name, params, body) in &fn_defs {
+            let mut probe = Emitter {
+                out: String::new(),
+                indent: 0,
+                fn_sigs: fn_sigs
+                    .iter()
+                    .map(|(k, v)| {
+                        (
+                            k.clone(),
+                            FnSig {
+                                params: v.params.clone(),
+                                ret: v.ret,
+                            },
+                        )
+                    })
+                    .collect(),
+                scopes: vec![params
+                    .iter()
+                    .map(|p| (p.clone(), CTy::Int))
+                    .collect::<HashMap<_, _>>()],
+            };
+            for s in *body {
+                if let Stmt::Let { name: vn, expr, .. } = s {
+                    if let Ok(ty) = probe.infer_expr(expr) {
+                        probe.define_var(vn, ty);
+                    }
+                }
+            }
+            let mut rets = Vec::new();
+            collect_return_types(body, &probe, &mut rets);
+            let ret_ty = if rets.is_empty() {
+                CTy::Void
+            } else if rets.contains(&CTy::Float) {
+                CTy::Float
+            } else if rets.iter().all(|t| *t == CTy::Bool) {
+                CTy::Bool
+            } else if rets.iter().all(|t| *t == CTy::Str) {
+                CTy::Str
+            } else {
+                CTy::Int
+            };
+            if let Some(sig) = fn_sigs.get_mut(*name) {
+                if sig.ret != ret_ty {
+                    sig.ret = ret_ty;
+                    changed = true;
                 }
             }
         }
-        let mut rets = Vec::new();
-        collect_return_types(body, &probe, &mut rets);
-        let ret_ty = if rets.is_empty() {
-            CTy::Void
-        } else if rets.contains(&CTy::Float) {
-            CTy::Float
-        } else if rets.iter().all(|t| *t == CTy::Bool) {
-            CTy::Bool
-        } else if rets.iter().all(|t| *t == CTy::Str) {
-            CTy::Str
-        } else {
-            CTy::Int
-        };
-        if let Some(sig) = fn_sigs.get_mut(*name) {
-            sig.ret = ret_ty;
+        if !changed {
+            break;
         }
     }
 
