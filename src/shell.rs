@@ -1984,6 +1984,7 @@ fn builtin_format_table(stdin_data: &[u8]) -> (i32, Vec<u8>, Vec<u8>) {
     (0, out.into_bytes(), Vec::new())
 }
 
+#[cfg(windows)]
 fn translate_reg_path(raw: &str) -> String {
     if let Some(rest) = raw
         .strip_prefix("HKCU:\\")
