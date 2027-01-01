@@ -1,5 +1,13 @@
 # Changelog
 
+## 0.7.0 — 2027-01-01
+- Adopted `MIT` license (`LICENSE`, `Cargo.toml`).
+- Added floating-point literals and exact int/float comparisons (`src/json.rs`, RFC 8259 leading-zero rejection).
+- Added native zero-dependency regex builtins: `regex.match`, `regex.find`, `regex.find_all`, `regex.replace` (with `MAX_STRING_BYTES` replace limit).
+- Added opt-in Windows AppContainer isolation (`--appcontainer`) with per-invocation profiles, cross-process ACL mutex, self-read ACL, Job Objects, and crash cleanup (Linux Landlock not yet implemented).
+- Upgraded interactive REPL to raw-mode with streaming pipes, wide-char / ZWJ / skin-tone cursor width, ANSI color gating (`NO_COLOR`/`FORCE_COLOR`), alias expansion, quoted exe paths, Ctrl+C handling, and UTF-8 BOM stripping.
+- Added `.github/workflows/release.yml` (prebuilt binaries + `SHA256SUMS.txt` on `v*` tags), `.github/workflows/benchmark.yml` (manual 30-rep USLBS runs on Linux/macOS/Windows), `docs/CHEAT_SHEET.md`, and CI `ward check` across all `examples/**/*.ward`.
+
 ## 0.6.0 — 2026-12-31
 - Security hardening: `fs.glob` skips symlinks (`symlink_metadata`), `normalize_for_policy` resolves dangling symlinks (16-hop cap), `http.get` validates resolved IPs against SSRF (incl. IPv4-mapped IPv6, NAT64, CGNAT, TEST-NET-1/2/3), rejects CRLF/userinfo, handles `[::1]` and `?query` without `/`, enforces 4 MB response cap, `exec` kills immediately on 4 MB stdout/stderr overflow with `child.kill()` fallback on Windows.
 - Added `fs.read` 16 MB cap, `MAX_STRING_BYTES` 16 MB concat cap, `MAX_TIMEOUT_MS` (600 s) fail-closed bound, `i128` `range()` overflow guard, `try/catch` unwind on `break`/`continue`/`return`, per-task `par.*` globals isolation, immutable global & `args` redeclaration guards, `par.*` 1-arg arity check, and `ward check` full compile-time scope verification.

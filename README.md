@@ -26,6 +26,8 @@ A capability-based automation scripting language and bytecode VM written in pure
 
 **Development status:** `0.7.0` (active pre-`1.0` development; not yet tagged `v1.0.0`). Automated CI covers `ubuntu-latest`, `macos-latest`, and `windows-latest`. WARD is **not** a production-certified sandbox and has not undergone an external third-party security audit.
 
+> **Read before relying on WARD:** [Known Limitations](KNOWN_LIMITATIONS.md) · [Security Model & Threat Boundaries](WARD_SECURITY_MODEL.md) · [Bash / PowerShell → Ward Cheat Sheet](docs/CHEAT_SHEET.md)
+
 ## Why WARD Exists
 
 Conventional automation scripts (Bash, PowerShell, ad-hoc Python) run with **ambient authority**: a script meant to organize `./src` can silently read unrelated files, inspect environment secrets, contact arbitrary hosts, or break via raw shell-string interpolation (`sh -c` / `cmd /c`).
