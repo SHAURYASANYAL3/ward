@@ -255,6 +255,35 @@ fn read_line_raw(prompt: &str, sh: &shell::ShellState) -> Option<LineRead> {
     let mut draft = String::new();
     let mut search_mode = false;
     let mut search_query = String::new();
+    let mut search_offset: usize = 0;
+
+    let update_search = |buf: &mut Vec<char>,
+                         cursor: &mut usize,
+                         search_query: &str,
+                         search_offset: &mut usize,
+                         draft: &str| {
+        if search_query.is_empty() {
+            *search_offset = 0;
+            *buf = draft.chars().collect();
+            *cursor = buf.len();
+            let sp = "(reverse-i-search)'': ";
+            redraw_line(sp, buf, *cursor);
+            return;
+        }
+        let matches = sh.search_history(search_query);
+        if matches.is_empty() {
+            *search_offset = 0;
+            let sp = format!("(failed reverse-i-search)'{search_query}': ");
+            redraw_line(&sp, buf, *cursor);
+            return;
+        }
+        let idx = (*search_offset).min(matches.len() - 1);
+        *search_offset = idx;
+        *buf = matches[idx].chars().collect();
+        *cursor = buf.len();
+        let sp = format!("(reverse-i-search)'{search_query}': ");
+        redraw_line(&sp, buf, *cursor);
+    };
 
     loop {
         let Some(key) = raw.read_key() else {
@@ -270,36 +299,42 @@ fn read_line_raw(prompt: &str, sh: &shell::ShellState) -> Option<LineRead> {
                 win_sandbox::ConsoleKey::Escape | win_sandbox::ConsoleKey::Ctrl('c') => {
                     search_mode = false;
                     search_query.clear();
+                    search_offset = 0;
                     buf = draft.chars().collect();
                     cursor = buf.len();
                     redraw_line(prompt, &buf, cursor);
                 }
+                win_sandbox::ConsoleKey::Ctrl('r') => {
+                    search_offset = search_offset.saturating_add(1);
+                    update_search(
+                        &mut buf,
+                        &mut cursor,
+                        &search_query,
+                        &mut search_offset,
+                        &draft,
+                    );
+                }
                 win_sandbox::ConsoleKey::Backspace => {
                     search_query.pop();
-                    let best = if search_query.is_empty() {
-                        draft.clone()
-                    } else {
-                        sh.search_history(&search_query)
-                            .into_iter()
-                            .next()
-                            .unwrap_or_default()
-                    };
-                    buf = best.chars().collect();
-                    cursor = buf.len();
-                    let sp = format!("(reverse-i-search)'{search_query}': ");
-                    redraw_line(&sp, &buf, cursor);
+                    search_offset = 0;
+                    update_search(
+                        &mut buf,
+                        &mut cursor,
+                        &search_query,
+                        &mut search_offset,
+                        &draft,
+                    );
                 }
                 win_sandbox::ConsoleKey::Char(c) => {
                     search_query.push(c);
-                    let best = sh
-                        .search_history(&search_query)
-                        .into_iter()
-                        .next()
-                        .unwrap_or_default();
-                    buf = best.chars().collect();
-                    cursor = buf.len();
-                    let sp = format!("(reverse-i-search)'{search_query}': ");
-                    redraw_line(&sp, &buf, cursor);
+                    search_offset = 0;
+                    update_search(
+                        &mut buf,
+                        &mut cursor,
+                        &search_query,
+                        &mut search_offset,
+                        &draft,
+                    );
                 }
                 _ => {}
             }
@@ -332,16 +367,19 @@ fn read_line_raw(prompt: &str, sh: &shell::ShellState) -> Option<LineRead> {
                 draft = buf.iter().collect();
                 search_mode = true;
                 search_query.clear();
+                search_offset = 0;
                 let sp = "(reverse-i-search)'': ";
                 redraw_line(sp, &buf, cursor);
             }
             win_sandbox::ConsoleKey::Char(c) => {
+                hist_idx = None;
                 buf.insert(cursor, c);
                 cursor += 1;
                 redraw_line(prompt, &buf, cursor);
             }
             win_sandbox::ConsoleKey::Backspace => {
                 if cursor > 0 {
+                    hist_idx = None;
                     cursor -= 1;
                     buf.remove(cursor);
                     redraw_line(prompt, &buf, cursor);
@@ -349,6 +387,7 @@ fn read_line_raw(prompt: &str, sh: &shell::ShellState) -> Option<LineRead> {
             }
             win_sandbox::ConsoleKey::Delete => {
                 if cursor < buf.len() {
+                    hist_idx = None;
                     buf.remove(cursor);
                     redraw_line(prompt, &buf, cursor);
                 }

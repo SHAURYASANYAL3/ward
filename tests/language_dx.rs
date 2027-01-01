@@ -117,13 +117,19 @@ fn json_supports_floats_and_vm_arithmetic() {
     assert!(rt.contains("\"sci\":150"), "round-trip: {rt}");
     assert!(rt.contains("\"whole\":42"), "round-trip: {rt}");
 
-    // Malformed / non-finite numbers must error.
+    // Malformed / non-finite numbers and leading zeros (RFC 8259) must error.
     assert!(json::parse("1.").is_err());
     assert!(json::parse("1e").is_err());
     assert!(json::parse("1e9999").is_err());
+    assert!(json::parse("01").is_err());
+    assert!(json::parse("-01").is_err());
+    assert!(json::parse("00.5").is_err());
+    assert_eq!(json::stringify(&json::parse("0").unwrap()), "0");
+    assert_eq!(json::stringify(&json::parse("0.5").unwrap()), "0.5");
+    assert_eq!(json::stringify(&json::parse("0e0").unwrap()), "0");
     assert_eq!(json::stringify(&Value::Float(f64::NAN)), "null");
 
-    // End-to-end VM eval with parsed JSON floats.
+    // End-to-end VM eval with parsed JSON floats and exact large int/float comparison.
     let dir = temp_dir("json_float_vm");
     let res = run_ward(
         &[
@@ -134,6 +140,8 @@ print(d["a"] + d["b"])
 print(d["a"] < d["b"])
 print(d["a"] == json.parse("1.5"))
 print(json.stringify(d))
+print(9007199254740993 == json.parse("9007199254740992.0"))
+print(9007199254740993 > json.parse("9007199254740992.0"))
 "#,
         ],
         &dir,
@@ -146,6 +154,8 @@ print(json.stringify(d))
     assert_eq!(lines[1], "true");
     assert_eq!(lines[2], "true");
     assert!(lines[3].contains("1.5"), "stringify: {}", lines[3]);
+    assert_eq!(lines[4], "false");
+    assert_eq!(lines[5], "true");
     let _ = fs::remove_dir_all(&dir);
 }
 

@@ -82,8 +82,12 @@ impl Value {
         match (self, other) {
             (Value::Int(a), Value::Int(b)) => a == b,
             (Value::Float(a), Value::Float(b)) => a == b,
-            (Value::Int(a), Value::Float(b)) => (*a as f64) == *b,
-            (Value::Float(a), Value::Int(b)) => *a == (*b as f64),
+            (Value::Int(a), Value::Float(b)) => {
+                cmp_int_float(*a, *b) == Some(std::cmp::Ordering::Equal)
+            }
+            (Value::Float(a), Value::Int(b)) => {
+                cmp_int_float(*b, *a) == Some(std::cmp::Ordering::Equal)
+            }
             (Value::Bool(a), Value::Bool(b)) => a == b,
             (Value::Str(a), Value::Str(b)) => a == b,
             (Value::Null, Value::Null) => true,
@@ -1756,6 +1760,36 @@ fn run_vm(
     }
 }
 
+/// Exact ordering between an `i64` and an `f64` without precision loss on large integers.
+fn cmp_int_float(i: i64, f: f64) -> Option<std::cmp::Ordering> {
+    if f.is_nan() {
+        return None;
+    }
+    // i64::MIN (-2^63) is exact in f64; i64::MAX + 1 (2^63) is exact in f64.
+    const MIN_F: f64 = -9223372036854775808.0; // -2^63
+    const MAX_EXCL_F: f64 = 9223372036854775808.0; // 2^63
+    if f < MIN_F {
+        return Some(std::cmp::Ordering::Greater);
+    }
+    if f >= MAX_EXCL_F {
+        return Some(std::cmp::Ordering::Less);
+    }
+    let trunc = f.trunc() as i64;
+    match i.cmp(&trunc) {
+        std::cmp::Ordering::Equal => {
+            let frac = f - f.trunc();
+            if frac > 0.0 {
+                Some(std::cmp::Ordering::Less)
+            } else if frac < 0.0 {
+                Some(std::cmp::Ordering::Greater)
+            } else {
+                Some(std::cmp::Ordering::Equal)
+            }
+        }
+        ord => Some(ord),
+    }
+}
+
 fn int_cmp<F: Fn(f64, f64) -> bool>(
     stack: &mut Vec<Value>,
     f: F,
@@ -1763,17 +1797,21 @@ fn int_cmp<F: Fn(f64, f64) -> bool>(
 ) -> Result<(), WardError> {
     let r = stack.pop().unwrap();
     let l = stack.pop().unwrap();
+    let ord_res = |ord: Option<std::cmp::Ordering>| -> bool {
+        match ord {
+            Some(o) => match op {
+                "<" => o.is_lt(),
+                "<=" => o.is_le(),
+                ">" => o.is_gt(),
+                ">=" => o.is_ge(),
+                _ => false,
+            },
+            None => false,
+        }
+    };
     match (l, r) {
         (Value::Int(a), Value::Int(b)) => {
-            let ord = a.cmp(&b);
-            let res = match op {
-                "<" => ord.is_lt(),
-                "<=" => ord.is_le(),
-                ">" => ord.is_gt(),
-                ">=" => ord.is_ge(),
-                _ => f(a as f64, b as f64),
-            };
-            stack.push(Value::Bool(res));
+            stack.push(Value::Bool(ord_res(Some(a.cmp(&b)))));
             Ok(())
         }
         (Value::Float(a), Value::Float(b)) => {
@@ -1781,11 +1819,13 @@ fn int_cmp<F: Fn(f64, f64) -> bool>(
             Ok(())
         }
         (Value::Int(a), Value::Float(b)) => {
-            stack.push(Value::Bool(f(a as f64, b)));
+            stack.push(Value::Bool(ord_res(cmp_int_float(a, b))));
             Ok(())
         }
         (Value::Float(a), Value::Int(b)) => {
-            stack.push(Value::Bool(f(a, b as f64)));
+            stack.push(Value::Bool(ord_res(
+                cmp_int_float(b, a).map(|o| o.reverse()),
+            )));
             Ok(())
         }
         (a, b) => Err(WardError::runtime(

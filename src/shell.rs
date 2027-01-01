@@ -410,19 +410,23 @@ impl ShellState {
                 .filter(|c| !c.args.is_empty())
                 .map(|c| (self.expand_alias(&c.args), c.redirs.as_slice()))
                 .collect();
+            let last_stage = expanded_stages.len().saturating_sub(1);
             let all_external = !expanded_stages.is_empty()
-                && expanded_stages.iter().all(|(args, redirs)| {
-                    let lc = args[0].to_ascii_lowercase();
-                    !BUILTIN_NAMES.iter().any(|b| b.eq_ignore_ascii_case(&lc))
-                        && !redirs.iter().any(|r| {
-                            matches!(
-                                r.kind,
-                                RedirKind::StderrToStdout
-                                    | RedirKind::StdoutTrunc
-                                    | RedirKind::StdoutAppend
-                            )
-                        })
-                })
+                && expanded_stages
+                    .iter()
+                    .enumerate()
+                    .all(|(i, (args, redirs))| {
+                        let lc = args[0].to_ascii_lowercase();
+                        !BUILTIN_NAMES.iter().any(|b| b.eq_ignore_ascii_case(&lc))
+                            && !redirs.iter().any(|r| {
+                                matches!(r.kind, RedirKind::StderrToStdout)
+                                    || (i < last_stage
+                                        && matches!(
+                                            r.kind,
+                                            RedirKind::StdoutTrunc | RedirKind::StdoutAppend
+                                        ))
+                            })
+                    })
                 && expanded_stages
                     .iter()
                     .skip(1)
@@ -1217,6 +1221,13 @@ fn exec_single_external_streaming(
     Ok(status.code().unwrap_or(1))
 }
 
+fn reap_children(children: &mut Vec<Child>) {
+    for mut c in children.drain(..) {
+        let _ = c.kill();
+        let _ = c.wait();
+    }
+}
+
 fn exec_external_pipeline_streaming(stages: &[(Vec<String>, &[Redir])]) -> Result<i32, String> {
     let mut children: Vec<Child> = Vec::with_capacity(stages.len());
     let mut prev_stdout: Option<std::process::ChildStdout> = None;
@@ -1228,35 +1239,55 @@ fn exec_external_pipeline_streaming(stages: &[(Vec<String>, &[Redir])]) -> Resul
             Some(out) => Stdio::from(out),
             None => Stdio::inherit(),
         };
-        let mut stderr_stdio = Stdio::inherit();
-
-        for r in *redirs {
-            match r.kind {
-                RedirKind::Stdin => {
-                    let f = fs::File::open(&r.target)
-                        .map_err(|e| format!("cannot open '{}' for input: {}", r.target, e))?;
-                    stdin_stdio = Stdio::from(f);
-                }
-                RedirKind::StderrTrunc | RedirKind::StderrAppend => {
-                    let lc = r.target.to_ascii_lowercase();
-                    stderr_stdio = if lc == "nul" || lc == "/dev/null" {
-                        Stdio::null()
-                    } else {
-                        Stdio::from(open_target_file(
-                            &r.target,
-                            matches!(r.kind, RedirKind::StderrAppend),
-                        )?)
-                    };
-                }
-                _ => {}
-            }
-        }
-
-        let stdout_stdio = if idx == last_idx {
+        let mut stdout_stdio = if idx == last_idx {
             Stdio::inherit()
         } else {
             Stdio::piped()
         };
+        let mut stderr_stdio = Stdio::inherit();
+
+        for r in *redirs {
+            match r.kind {
+                RedirKind::Stdin => match fs::File::open(&r.target) {
+                    Ok(f) => stdin_stdio = Stdio::from(f),
+                    Err(e) => {
+                        reap_children(&mut children);
+                        return Err(format!("cannot open '{}' for input: {}", r.target, e));
+                    }
+                },
+                RedirKind::StdoutTrunc | RedirKind::StdoutAppend if idx == last_idx => {
+                    let lc = r.target.to_ascii_lowercase();
+                    if lc == "nul" || lc == "/dev/null" {
+                        stdout_stdio = Stdio::null();
+                    } else {
+                        match open_target_file(&r.target, matches!(r.kind, RedirKind::StdoutAppend))
+                        {
+                            Ok(f) => stdout_stdio = Stdio::from(f),
+                            Err(e) => {
+                                reap_children(&mut children);
+                                return Err(e);
+                            }
+                        }
+                    }
+                }
+                RedirKind::StderrTrunc | RedirKind::StderrAppend => {
+                    let lc = r.target.to_ascii_lowercase();
+                    if lc == "nul" || lc == "/dev/null" {
+                        stderr_stdio = Stdio::null();
+                    } else {
+                        match open_target_file(&r.target, matches!(r.kind, RedirKind::StderrAppend))
+                        {
+                            Ok(f) => stderr_stdio = Stdio::from(f),
+                            Err(e) => {
+                                reap_children(&mut children);
+                                return Err(e);
+                            }
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
 
         let mut child = cmd
             .stdin(stdin_stdio)
@@ -1265,10 +1296,7 @@ fn exec_external_pipeline_streaming(stages: &[(Vec<String>, &[Redir])]) -> Resul
             .spawn()
             .map_err(|e| {
                 // Reap any already-spawned upstream stages before returning error.
-                for mut c in children.drain(..) {
-                    let _ = c.kill();
-                    let _ = c.wait();
-                }
+                reap_children(&mut children);
                 format!("{}: {e}", args[0])
             })?;
 

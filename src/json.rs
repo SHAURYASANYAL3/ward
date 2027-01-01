@@ -215,8 +215,23 @@ impl<'a> JsonParser<'a> {
             self.pos += 1;
         }
         let int_start = self.pos;
-        while let Some(b'0'..=b'9') = self.peek() {
-            self.pos += 1;
+        match self.peek() {
+            Some(b'0') => {
+                self.pos += 1;
+                if matches!(self.peek(), Some(b'0'..=b'9')) {
+                    return Err(WardError::runtime(
+                        "json",
+                        "leading zeros are not allowed in JSON numbers",
+                    ));
+                }
+            }
+            Some(b'1'..=b'9') => {
+                self.pos += 1;
+                while let Some(b'0'..=b'9') = self.peek() {
+                    self.pos += 1;
+                }
+            }
+            _ => {}
         }
         if self.pos == int_start {
             return Err(WardError::runtime("json", "invalid number in JSON"));

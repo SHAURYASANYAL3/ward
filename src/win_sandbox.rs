@@ -492,13 +492,19 @@ pub enum ConsoleKey {
     End,
 }
 
-/// RAII guard switching Windows stdin into raw input mode (disabling line/echo/processed input)
-/// and restoring the exact original console mode on drop.
+/// RAII guard switching Windows stdin into raw input mode (disabling line/echo/processed input),
+/// enabling VT processing on stdout when available, and restoring exact original console modes on drop.
 pub struct ConsoleRawGuard {
     #[cfg(windows)]
     handle: *mut c_void,
     #[cfg(windows)]
     orig_mode: u32,
+    #[cfg(windows)]
+    out_handle: *mut c_void,
+    #[cfg(windows)]
+    orig_out_mode: Option<u32>,
+    #[cfg(windows)]
+    pending: std::cell::Cell<Option<(ConsoleKey, u16)>>,
     #[cfg(windows)]
     active: bool,
 }
@@ -520,9 +526,25 @@ impl ConsoleRawGuard {
             if unsafe { SetConsoleMode(h, raw) } == 0 {
                 return None;
             }
+            // Best-effort: enable ANSI VT escape processing on stdout so redraw_line works in legacy conhost.
+            let out_h = unsafe { GetStdHandle(STD_OUTPUT_HANDLE) };
+            let mut orig_out_mode = None;
+            if !out_h.is_null() && out_h != (-1isize as *mut c_void) {
+                let mut om: u32 = 0;
+                if unsafe { GetConsoleMode(out_h, &mut om) } != 0
+                    && (om & ENABLE_VIRTUAL_TERMINAL_PROCESSING) == 0
+                    && unsafe { SetConsoleMode(out_h, om | ENABLE_VIRTUAL_TERMINAL_PROCESSING) }
+                        != 0
+                {
+                    orig_out_mode = Some(om);
+                }
+            }
             Some(Self {
                 handle: h,
                 orig_mode: mode,
+                out_handle: out_h,
+                orig_out_mode,
+                pending: std::cell::Cell::new(None),
                 active: true,
             })
         }
@@ -537,6 +559,14 @@ impl ConsoleRawGuard {
         {
             if !self.active {
                 return None;
+            }
+            if let Some((k, rem)) = self.pending.get() {
+                if rem > 1 {
+                    self.pending.set(Some((k, rem - 1)));
+                } else {
+                    self.pending.set(None);
+                }
+                return Some(k);
             }
             loop {
                 let mut rec = InputRecord {
@@ -564,36 +594,43 @@ impl ConsoleRawGuard {
                 let ctrl = (rec.key_event.dw_control_key_state
                     & (LEFT_CTRL_PRESSED | RIGHT_CTRL_PRESSED))
                     != 0;
-                match vk {
-                    0x08 => return Some(ConsoleKey::Backspace),
-                    0x09 => return Some(ConsoleKey::Tab),
-                    0x0D => return Some(ConsoleKey::Enter),
-                    0x1B => return Some(ConsoleKey::Escape),
-                    0x23 => return Some(ConsoleKey::End),
-                    0x24 => return Some(ConsoleKey::Home),
-                    0x25 => return Some(ConsoleKey::Left),
-                    0x26 => return Some(ConsoleKey::Up),
-                    0x27 => return Some(ConsoleKey::Right),
-                    0x28 => return Some(ConsoleKey::Down),
-                    0x2E => return Some(ConsoleKey::Delete),
+                let key = match vk {
+                    0x08 => Some(ConsoleKey::Backspace),
+                    0x09 => Some(ConsoleKey::Tab),
+                    0x0D => Some(ConsoleKey::Enter),
+                    0x1B => Some(ConsoleKey::Escape),
+                    0x23 => Some(ConsoleKey::End),
+                    0x24 => Some(ConsoleKey::Home),
+                    0x25 => Some(ConsoleKey::Left),
+                    0x26 => Some(ConsoleKey::Up),
+                    0x27 => Some(ConsoleKey::Right),
+                    0x28 => Some(ConsoleKey::Down),
+                    0x2E => Some(ConsoleKey::Delete),
                     _ => {
                         let ch_u = rec.key_event.unicode_char;
                         if ctrl {
                             if (1..=26).contains(&ch_u) {
                                 let c = (b'a' + (ch_u as u8 - 1)) as char;
-                                return Some(ConsoleKey::Ctrl(c));
-                            }
-                            if (b'A' as u16..=b'Z' as u16).contains(&vk) {
+                                Some(ConsoleKey::Ctrl(c))
+                            } else if (b'A' as u16..=b'Z' as u16).contains(&vk) {
                                 let c = (vk as u8 as char).to_ascii_lowercase();
-                                return Some(ConsoleKey::Ctrl(c));
+                                Some(ConsoleKey::Ctrl(c))
+                            } else {
+                                None
                             }
-                        }
-                        if ch_u >= 0x20 {
-                            if let Some(c) = char::from_u32(ch_u as u32) {
-                                return Some(ConsoleKey::Char(c));
-                            }
+                        } else if ch_u >= 0x20 {
+                            char::from_u32(ch_u as u32).map(ConsoleKey::Char)
+                        } else {
+                            None
                         }
                     }
+                };
+                if let Some(k) = key {
+                    let rep = rec.key_event.w_repeat_count;
+                    if rep > 1 {
+                        self.pending.set(Some((k, rep - 1)));
+                    }
+                    return Some(k);
                 }
             }
         }
@@ -610,6 +647,9 @@ impl Drop for ConsoleRawGuard {
         if self.active {
             unsafe {
                 let _ = SetConsoleMode(self.handle, self.orig_mode);
+                if let Some(om) = self.orig_out_mode {
+                    let _ = SetConsoleMode(self.out_handle, om);
+                }
             }
         }
     }
