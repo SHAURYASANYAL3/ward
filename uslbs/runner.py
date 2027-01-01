@@ -6,6 +6,7 @@ import hashlib
 import json
 import os
 import platform
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -34,7 +35,10 @@ PROFILES = {
 
 
 def detect_environment() -> dict[str, Any]:
-    mem_note = "N/A (Windows stdlib lacks getrusage)" if os.name == "nt" else "POSIX getrusage available"
+    if os.name == "nt":
+        mem_note = "N/A (Windows stdlib lacks getrusage)"
+    else:
+        mem_note = "POSIX getrusage(RUSAGE_CHILDREN) peak RSS"
     return {
         "os": platform.platform(),
         "system": platform.system(),
@@ -44,6 +48,45 @@ def detect_environment() -> dict[str, Any]:
         "memory_rss_mb": None,
         "memory_note": mem_note,
     }
+
+
+def measure_native_noop_ms(root: Path, warmups: int, reps: int) -> float | None:
+    """Compile and time a minimal C noop binary to measure the host OS spawn floor."""
+    cc = shutil.which("gcc") or shutil.which("cc") or shutil.which("clang")
+    if not cc:
+        return None
+    src = root / "noop.c"
+    exe = root / ("noop.exe" if os.name == "nt" else "noop")
+    src.write_text('#include <stdio.h>\nint main(void){puts("ok");return 0;}\n', encoding="utf-8")
+    try:
+        comp = subprocess.run([cc, "-O2", str(src), "-o", str(exe)], capture_output=True, timeout=15)
+        if comp.returncode != 0 or not exe.exists():
+            return None
+        for _ in range(max(1, warmups)):
+            run_once([str(exe)], root, 5.0)
+        samples = []
+        for _ in range(max(1, reps)):
+            rc, ms, _out, _err, timed_out = run_once([str(exe)], root, 5.0)
+            if not timed_out and rc == 0:
+                samples.append(ms)
+        if not samples:
+            return None
+        return stats.compute_stats(samples)["median_ms"]
+    except Exception:
+        return None
+
+
+def measure_peak_rss_mb() -> float | None:
+    if os.name == "nt":
+        return None
+    try:
+        import resource
+        ru = resource.getrusage(resource.RUSAGE_CHILDREN).ru_maxrss
+        # macOS reports bytes; Linux reports kilobytes.
+        mb = (ru / (1024.0 * 1024.0)) if sys.platform == "darwin" else (ru / 1024.0)
+        return round(mb, 2)
+    except Exception:
+        return None
 
 
 def compute_fingerprint(
@@ -124,9 +167,13 @@ def execute_suite(
 
     results: list[dict[str, Any]] = []
     sec_results: list[dict[str, Any]] = []
+    native_baseline_ms: float | None = None
 
     with tempfile.TemporaryDirectory(prefix="uslbs_") as tmp:
         root = Path(tmp)
+        native_baseline_ms = measure_native_noop_ms(root, warmups, reps)
+        if native_baseline_ms is not None:
+            print(f"  [NOOP]   native-c    -> {native_baseline_ms:.2f} ms (OS spawn floor)", flush=True)
         data = datasets.generate_datasets(
             root,
             log_lines=prof["log_lines"],
@@ -234,6 +281,9 @@ def execute_suite(
                 "returncode": rc,
             })
 
+    peak_rss_mb = measure_peak_rss_mb()
+    if peak_rss_mb is not None:
+        env_info["memory_rss_mb"] = peak_rss_mb
     scoring = stats.score_results(results, available_langs, sec_results, memory_measured=False)
     fingerprint = compute_fingerprint(env_info, runtimes, profile_name, reps, [b.id for b in selected])
 
@@ -264,6 +314,8 @@ def execute_suite(
         },
         "results": results,
         "security_results": sec_results,
+        "capability_matrix": benchmarks.CAPABILITY_MATRIX,
+        "native_baseline_ms": native_baseline_ms,
         "scoring": scoring,
         "regressions": regressions,
     }
@@ -320,7 +372,7 @@ def main() -> int:
     print(f"Wrote reports to: {args.out}")
     for row in payload["scoring"]["overall_leaderboard"]:
         print(
-            f"  {row['lang']:<11} total={row['total_score']:5.2f}/90  "
+            f"  {row['lang']:<11} total={row['total_score']:5.2f}/{row['max_possible']:.0f}  "
             f"perf={row['performance_score']:5.2f}/45  pass={row['capability_pass']}/{row['total_benchmarks']}"
         )
     sec_pass = sum(1 for s in payload["security_results"] if s["status"] == "pass")

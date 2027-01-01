@@ -1,0 +1,1683 @@
+{
+  "schema_version": "2.0",
+  "timestamp_utc": "2027-01-01T02:28:21.574747+00:00",
+  "environment_fingerprint": "52e0aa1f5a8dc052",
+  "profile": "smoke",
+  "warmups": 1,
+  "reps": 3,
+  "environment": {
+    "os": "Windows-11-10.0.26300-SP0",
+    "system": "Windows",
+    "cpu": "Intel64 Family 6 Model 141 Stepping 1, GenuineIntel",
+    "logical_cpus": 12,
+    "python": "3.12.10",
+    "memory_rss_mb": null,
+    "memory_note": "N/A (Windows stdlib lacks getrusage)"
+  },
+  "runtimes": {
+    "ward": {
+      "executable": "C:\\Users\\Shau\\.cargo\\bin\\ward.exe",
+      "version": "ward 0.6.0",
+      "available": true,
+      "note": ""
+    },
+    "bash": {
+      "executable": "C:\\Program Files\\Git\\bin\\bash.exe",
+      "version": "GNU bash, version 5.3.20(1)-release (x86_64-pc-cygwin)",
+      "available": true,
+      "note": ""
+    },
+    "pwsh": {
+      "executable": "C:\\Users\\Shau\\AppData\\Local\\Microsoft\\WindowsApps\\pwsh.EXE",
+      "version": "pwsh 7.7.1",
+      "available": true,
+      "note": ""
+    },
+    "powershell": {
+      "executable": "C:\\WINDOWS\\System32\\WindowsPowerShell\\v1.0\\powershell.EXE",
+      "version": "powershell 5.1.26100.10248",
+      "available": true,
+      "note": ""
+    },
+    "nu": {
+      "executable": "C:\\Users\\Shau\\AppData\\Local\\Programs\\nu\\bin\\nu.EXE",
+      "version": "0.118.0",
+      "available": true,
+      "note": ""
+    },
+    "fish": {
+      "executable": null,
+      "version": null,
+      "available": false,
+      "note": "not installed"
+    }
+  },
+  "results": [
+    {
+      "benchmark_id": "STR-01",
+      "module": "STR",
+      "level": 1,
+      "title": "Cold Startup + Print",
+      "lang": "ward",
+      "status": "ok",
+      "samples_ms": [
+        22.409,
+        22.304,
+        25.808
+      ],
+      "stats": {
+        "count": 3,
+        "min_ms": 22.304,
+        "max_ms": 25.808,
+        "median_ms": 22.409,
+        "mean_ms": 23.507,
+        "stdev_ms": 1.993,
+        "p95_ms": 25.808,
+        "ci95_ms": 2.409
+      },
+      "note": "",
+      "startup_adjusted_ms": null
+    },
+    {
+      "benchmark_id": "STR-01",
+      "module": "STR",
+      "level": 1,
+      "title": "Cold Startup + Print",
+      "lang": "bash",
+      "status": "ok",
+      "samples_ms": [
+        61.46,
+        62.321,
+        63.214
+      ],
+      "stats": {
+        "count": 3,
+        "min_ms": 61.46,
+        "max_ms": 63.214,
+        "median_ms": 62.321,
+        "mean_ms": 62.332,
+        "stdev_ms": 0.877,
+        "p95_ms": 63.214,
+        "ci95_ms": 1.06
+      },
+      "note": "",
+      "startup_adjusted_ms": null
+    },
+    {
+      "benchmark_id": "STR-01",
+      "module": "STR",
+      "level": 1,
+      "title": "Cold Startup + Print",
+      "lang": "pwsh",
+      "status": "ok",
+      "samples_ms": [
+        473.958,
+        450.061,
+        442.684
+      ],
+      "stats": {
+        "count": 3,
+        "min_ms": 442.684,
+        "max_ms": 473.958,
+        "median_ms": 450.061,
+        "mean_ms": 455.568,
+        "stdev_ms": 16.348,
+        "p95_ms": 473.958,
+        "ci95_ms": 19.755
+      },
+      "note": "",
+      "startup_adjusted_ms": null
+    },
+    {
+      "benchmark_id": "STR-01",
+      "module": "STR",
+      "level": 1,
+      "title": "Cold Startup + Print",
+      "lang": "powershell",
+      "status": "ok",
+      "samples_ms": [
+        288.246,
+        300.097,
+        286.69
+      ],
+      "stats": {
+        "count": 3,
+        "min_ms": 286.69,
+        "max_ms": 300.097,
+        "median_ms": 288.246,
+        "mean_ms": 291.678,
+        "stdev_ms": 7.333,
+        "p95_ms": 300.097,
+        "ci95_ms": 8.861
+      },
+      "note": "",
+      "startup_adjusted_ms": null
+    },
+    {
+      "benchmark_id": "STR-01",
+      "module": "STR",
+      "level": 1,
+      "title": "Cold Startup + Print",
+      "lang": "nu",
+      "status": "ok",
+      "samples_ms": [
+        47.805,
+        47.756,
+        48.352
+      ],
+      "stats": {
+        "count": 3,
+        "min_ms": 47.756,
+        "max_ms": 48.352,
+        "median_ms": 47.805,
+        "mean_ms": 47.971,
+        "stdev_ms": 0.331,
+        "p95_ms": 48.352,
+        "ci95_ms": 0.4
+      },
+      "note": "",
+      "startup_adjusted_ms": null
+    },
+    {
+      "benchmark_id": "RTM-01",
+      "module": "RTM",
+      "level": 1,
+      "title": "Loop Sum (1..5000)",
+      "lang": "ward",
+      "status": "ok",
+      "samples_ms": [
+        27.881,
+        23.236,
+        20.705
+      ],
+      "stats": {
+        "count": 3,
+        "min_ms": 20.705,
+        "max_ms": 27.881,
+        "median_ms": 23.236,
+        "mean_ms": 23.941,
+        "stdev_ms": 3.64,
+        "p95_ms": 27.881,
+        "ci95_ms": 4.398
+      },
+      "note": "",
+      "startup_adjusted_ms": 0.827
+    },
+    {
+      "benchmark_id": "RTM-01",
+      "module": "RTM",
+      "level": 1,
+      "title": "Loop Sum (1..5000)",
+      "lang": "bash",
+      "status": "ok",
+      "samples_ms": [
+        88.054,
+        94.935,
+        90.409
+      ],
+      "stats": {
+        "count": 3,
+        "min_ms": 88.054,
+        "max_ms": 94.935,
+        "median_ms": 90.409,
+        "mean_ms": 91.133,
+        "stdev_ms": 3.497,
+        "p95_ms": 94.935,
+        "ci95_ms": 4.226
+      },
+      "note": "",
+      "startup_adjusted_ms": 28.088
+    },
+    {
+      "benchmark_id": "RTM-01",
+      "module": "RTM",
+      "level": 1,
+      "title": "Loop Sum (1..5000)",
+      "lang": "pwsh",
+      "status": "ok",
+      "samples_ms": [
+        498.006,
+        614.737,
+        486.012
+      ],
+      "stats": {
+        "count": 3,
+        "min_ms": 486.012,
+        "max_ms": 614.737,
+        "median_ms": 498.006,
+        "mean_ms": 532.918,
+        "stdev_ms": 71.11,
+        "p95_ms": 614.737,
+        "ci95_ms": 85.929
+      },
+      "note": "",
+      "startup_adjusted_ms": 47.945
+    },
+    {
+      "benchmark_id": "RTM-01",
+      "module": "RTM",
+      "level": 1,
+      "title": "Loop Sum (1..5000)",
+      "lang": "powershell",
+      "status": "ok",
+      "samples_ms": [
+        337.002,
+        367.354,
+        410.42
+      ],
+      "stats": {
+        "count": 3,
+        "min_ms": 337.002,
+        "max_ms": 410.42,
+        "median_ms": 367.354,
+        "mean_ms": 371.592,
+        "stdev_ms": 36.892,
+        "p95_ms": 410.42,
+        "ci95_ms": 44.58
+      },
+      "note": "",
+      "startup_adjusted_ms": 79.108
+    },
+    {
+      "benchmark_id": "RTM-01",
+      "module": "RTM",
+      "level": 1,
+      "title": "Loop Sum (1..5000)",
+      "lang": "nu",
+      "status": "ok",
+      "samples_ms": [
+        43.945,
+        47.286,
+        44.799
+      ],
+      "stats": {
+        "count": 3,
+        "min_ms": 43.945,
+        "max_ms": 47.286,
+        "median_ms": 44.799,
+        "mean_ms": 45.343,
+        "stdev_ms": 1.736,
+        "p95_ms": 47.286,
+        "ci95_ms": 2.097
+      },
+      "note": "",
+      "startup_adjusted_ms": 0.0
+    },
+    {
+      "benchmark_id": "CPU-01",
+      "module": "CPU",
+      "level": 1,
+      "title": "Recursive Fibonacci fib(18)",
+      "lang": "ward",
+      "status": "ok",
+      "samples_ms": [
+        23.047,
+        20.004,
+        21.188
+      ],
+      "stats": {
+        "count": 3,
+        "min_ms": 20.004,
+        "max_ms": 23.047,
+        "median_ms": 21.188,
+        "mean_ms": 21.413,
+        "stdev_ms": 1.534,
+        "p95_ms": 23.047,
+        "ci95_ms": 1.854
+      },
+      "note": "Bash uses an output variable (RET) to measure function recursion without OS fork-bombing.",
+      "startup_adjusted_ms": 0.0
+    },
+    {
+      "benchmark_id": "CPU-01",
+      "module": "CPU",
+      "level": 1,
+      "title": "Recursive Fibonacci fib(18)",
+      "lang": "bash",
+      "status": "ok",
+      "samples_ms": [
+        227.942,
+        248.844,
+        241.328
+      ],
+      "stats": {
+        "count": 3,
+        "min_ms": 227.942,
+        "max_ms": 248.844,
+        "median_ms": 241.328,
+        "mean_ms": 239.371,
+        "stdev_ms": 10.587,
+        "p95_ms": 248.844,
+        "ci95_ms": 12.794
+      },
+      "note": "Bash uses an output variable (RET) to measure function recursion without OS fork-bombing.",
+      "startup_adjusted_ms": 179.007
+    },
+    {
+      "benchmark_id": "CPU-01",
+      "module": "CPU",
+      "level": 1,
+      "title": "Recursive Fibonacci fib(18)",
+      "lang": "pwsh",
+      "status": "ok",
+      "samples_ms": [
+        530.989,
+        764.026,
+        611.979
+      ],
+      "stats": {
+        "count": 3,
+        "min_ms": 530.989,
+        "max_ms": 764.026,
+        "median_ms": 611.979,
+        "mean_ms": 635.665,
+        "stdev_ms": 118.31,
+        "p95_ms": 764.026,
+        "ci95_ms": 142.965
+      },
+      "note": "Bash uses an output variable (RET) to measure function recursion without OS fork-bombing.",
+      "startup_adjusted_ms": 161.918
+    },
+    {
+      "benchmark_id": "CPU-01",
+      "module": "CPU",
+      "level": 1,
+      "title": "Recursive Fibonacci fib(18)",
+      "lang": "powershell",
+      "status": "ok",
+      "samples_ms": [
+        784.941,
+        789.669,
+        705.306
+      ],
+      "stats": {
+        "count": 3,
+        "min_ms": 705.306,
+        "max_ms": 789.669,
+        "median_ms": 784.941,
+        "mean_ms": 759.972,
+        "stdev_ms": 47.401,
+        "p95_ms": 789.669,
+        "ci95_ms": 57.279
+      },
+      "note": "Bash uses an output variable (RET) to measure function recursion without OS fork-bombing.",
+      "startup_adjusted_ms": 496.695
+    },
+    {
+      "benchmark_id": "CPU-01",
+      "module": "CPU",
+      "level": 1,
+      "title": "Recursive Fibonacci fib(18)",
+      "lang": "nu",
+      "status": "ok",
+      "samples_ms": [
+        54.733,
+        55.475,
+        57.375
+      ],
+      "stats": {
+        "count": 3,
+        "min_ms": 54.733,
+        "max_ms": 57.375,
+        "median_ms": 55.475,
+        "mean_ms": 55.861,
+        "stdev_ms": 1.363,
+        "p95_ms": 57.375,
+        "ci95_ms": 1.647
+      },
+      "note": "Bash uses an output variable (RET) to measure function recursion without OS fork-bombing.",
+      "startup_adjusted_ms": 7.67
+    },
+    {
+      "benchmark_id": "FS-01",
+      "module": "FS",
+      "level": 2,
+      "title": "File Lifecycle (mkdir/write/copy/move/delete)",
+      "lang": "ward",
+      "status": "ok",
+      "samples_ms": [
+        27.478,
+        24.926,
+        28.3
+      ],
+      "stats": {
+        "count": 3,
+        "min_ms": 24.926,
+        "max_ms": 28.3,
+        "median_ms": 27.478,
+        "mean_ms": 26.901,
+        "stdev_ms": 1.759,
+        "p95_ms": 28.3,
+        "ci95_ms": 2.126
+      },
+      "note": "",
+      "startup_adjusted_ms": 5.069
+    },
+    {
+      "benchmark_id": "FS-01",
+      "module": "FS",
+      "level": 2,
+      "title": "File Lifecycle (mkdir/write/copy/move/delete)",
+      "lang": "bash",
+      "status": "ok",
+      "samples_ms": [
+        285.929,
+        295.201,
+        287.372
+      ],
+      "stats": {
+        "count": 3,
+        "min_ms": 285.929,
+        "max_ms": 295.201,
+        "median_ms": 287.372,
+        "mean_ms": 289.501,
+        "stdev_ms": 4.989,
+        "p95_ms": 295.201,
+        "ci95_ms": 6.029
+      },
+      "note": "",
+      "startup_adjusted_ms": 225.051
+    },
+    {
+      "benchmark_id": "FS-01",
+      "module": "FS",
+      "level": 2,
+      "title": "File Lifecycle (mkdir/write/copy/move/delete)",
+      "lang": "pwsh",
+      "status": "ok",
+      "samples_ms": [
+        550.846,
+        539.224,
+        637.066
+      ],
+      "stats": {
+        "count": 3,
+        "min_ms": 539.224,
+        "max_ms": 637.066,
+        "median_ms": 550.846,
+        "mean_ms": 575.712,
+        "stdev_ms": 53.451,
+        "p95_ms": 637.066,
+        "ci95_ms": 64.59
+      },
+      "note": "",
+      "startup_adjusted_ms": 100.785
+    },
+    {
+      "benchmark_id": "FS-01",
+      "module": "FS",
+      "level": 2,
+      "title": "File Lifecycle (mkdir/write/copy/move/delete)",
+      "lang": "powershell",
+      "status": "ok",
+      "samples_ms": [
+        389.748,
+        375.661,
+        346.602
+      ],
+      "stats": {
+        "count": 3,
+        "min_ms": 346.602,
+        "max_ms": 389.748,
+        "median_ms": 375.661,
+        "mean_ms": 370.67,
+        "stdev_ms": 22.002,
+        "p95_ms": 389.748,
+        "ci95_ms": 26.587
+      },
+      "note": "",
+      "startup_adjusted_ms": 87.415
+    },
+    {
+      "benchmark_id": "FS-01",
+      "module": "FS",
+      "level": 2,
+      "title": "File Lifecycle (mkdir/write/copy/move/delete)",
+      "lang": "nu",
+      "status": "ok",
+      "samples_ms": [
+        57.12,
+        72.988,
+        63.367
+      ],
+      "stats": {
+        "count": 3,
+        "min_ms": 57.12,
+        "max_ms": 72.988,
+        "median_ms": 63.367,
+        "mean_ms": 64.492,
+        "stdev_ms": 7.994,
+        "p95_ms": 72.988,
+        "ci95_ms": 9.659
+      },
+      "note": "",
+      "startup_adjusted_ms": 15.562
+    },
+    {
+      "benchmark_id": "PRC-01",
+      "module": "PRC",
+      "level": 2,
+      "title": "Subprocess Exec (git --version)",
+      "lang": "ward",
+      "status": "ok",
+      "samples_ms": [
+        158.293,
+        137.273,
+        132.692
+      ],
+      "stats": {
+        "count": 3,
+        "min_ms": 132.692,
+        "max_ms": 158.293,
+        "median_ms": 137.273,
+        "mean_ms": 142.753,
+        "stdev_ms": 13.652,
+        "p95_ms": 158.293,
+        "ci95_ms": 16.497
+      },
+      "note": "",
+      "startup_adjusted_ms": 114.864
+    },
+    {
+      "benchmark_id": "PRC-01",
+      "module": "PRC",
+      "level": 2,
+      "title": "Subprocess Exec (git --version)",
+      "lang": "bash",
+      "status": "ok",
+      "samples_ms": [
+        133.51,
+        132.248,
+        139.996
+      ],
+      "stats": {
+        "count": 3,
+        "min_ms": 132.248,
+        "max_ms": 139.996,
+        "median_ms": 133.51,
+        "mean_ms": 135.251,
+        "stdev_ms": 4.157,
+        "p95_ms": 139.996,
+        "ci95_ms": 5.023
+      },
+      "note": "",
+      "startup_adjusted_ms": 71.189
+    },
+    {
+      "benchmark_id": "PRC-01",
+      "module": "PRC",
+      "level": 2,
+      "title": "Subprocess Exec (git --version)",
+      "lang": "pwsh",
+      "status": "ok",
+      "samples_ms": [
+        416.442,
+        450.583,
+        408.093
+      ],
+      "stats": {
+        "count": 3,
+        "min_ms": 408.093,
+        "max_ms": 450.583,
+        "median_ms": 416.442,
+        "mean_ms": 425.039,
+        "stdev_ms": 22.512,
+        "p95_ms": 450.583,
+        "ci95_ms": 27.203
+      },
+      "note": "",
+      "startup_adjusted_ms": 0.0
+    },
+    {
+      "benchmark_id": "PRC-01",
+      "module": "PRC",
+      "level": 2,
+      "title": "Subprocess Exec (git --version)",
+      "lang": "powershell",
+      "status": "ok",
+      "samples_ms": [
+        323.044,
+        306.248,
+        298.202
+      ],
+      "stats": {
+        "count": 3,
+        "min_ms": 298.202,
+        "max_ms": 323.044,
+        "median_ms": 306.248,
+        "mean_ms": 309.165,
+        "stdev_ms": 12.675,
+        "p95_ms": 323.044,
+        "ci95_ms": 15.317
+      },
+      "note": "",
+      "startup_adjusted_ms": 18.002
+    },
+    {
+      "benchmark_id": "PRC-01",
+      "module": "PRC",
+      "level": 2,
+      "title": "Subprocess Exec (git --version)",
+      "lang": "nu",
+      "status": "ok",
+      "samples_ms": [
+        128.79,
+        125.385,
+        123.94
+      ],
+      "stats": {
+        "count": 3,
+        "min_ms": 123.94,
+        "max_ms": 128.79,
+        "median_ms": 125.385,
+        "mean_ms": 126.038,
+        "stdev_ms": 2.49,
+        "p95_ms": 128.79,
+        "ci95_ms": 3.009
+      },
+      "note": "",
+      "startup_adjusted_ms": 77.58
+    },
+    {
+      "benchmark_id": "JSN-01",
+      "module": "JSN",
+      "level": 2,
+      "title": "JSON Parse + Field Access + Serialize",
+      "lang": "ward",
+      "status": "ok",
+      "samples_ms": [
+        22.425,
+        25.278,
+        22.696
+      ],
+      "stats": {
+        "count": 3,
+        "min_ms": 22.425,
+        "max_ms": 25.278,
+        "median_ms": 22.696,
+        "mean_ms": 23.466,
+        "stdev_ms": 1.575,
+        "p95_ms": 25.278,
+        "ci95_ms": 1.903
+      },
+      "note": "Bash/Fish lack native JSON parsing without external tools like jq.",
+      "startup_adjusted_ms": 0.287
+    },
+    {
+      "benchmark_id": "JSN-01",
+      "module": "JSN",
+      "level": 2,
+      "title": "JSON Parse + Field Access + Serialize",
+      "lang": "bash",
+      "status": "unsupported",
+      "samples_ms": [],
+      "stats": {
+        "count": 0,
+        "min_ms": null,
+        "max_ms": null,
+        "median_ms": null,
+        "mean_ms": null,
+        "stdev_ms": null,
+        "p95_ms": null,
+        "ci95_ms": null
+      },
+      "note": "Bash/Fish lack native JSON parsing without external tools like jq.",
+      "startup_adjusted_ms": null
+    },
+    {
+      "benchmark_id": "JSN-01",
+      "module": "JSN",
+      "level": 2,
+      "title": "JSON Parse + Field Access + Serialize",
+      "lang": "pwsh",
+      "status": "ok",
+      "samples_ms": [
+        557.671,
+        509.503,
+        472.042
+      ],
+      "stats": {
+        "count": 3,
+        "min_ms": 472.042,
+        "max_ms": 557.671,
+        "median_ms": 509.503,
+        "mean_ms": 513.072,
+        "stdev_ms": 42.926,
+        "p95_ms": 557.671,
+        "ci95_ms": 51.871
+      },
+      "note": "Bash/Fish lack native JSON parsing without external tools like jq.",
+      "startup_adjusted_ms": 59.442
+    },
+    {
+      "benchmark_id": "JSN-01",
+      "module": "JSN",
+      "level": 2,
+      "title": "JSON Parse + Field Access + Serialize",
+      "lang": "powershell",
+      "status": "ok",
+      "samples_ms": [
+        364.479,
+        365.203,
+        363.126
+      ],
+      "stats": {
+        "count": 3,
+        "min_ms": 363.126,
+        "max_ms": 365.203,
+        "median_ms": 364.479,
+        "mean_ms": 364.269,
+        "stdev_ms": 1.054,
+        "p95_ms": 365.203,
+        "ci95_ms": 1.274
+      },
+      "note": "Bash/Fish lack native JSON parsing without external tools like jq.",
+      "startup_adjusted_ms": 76.233
+    },
+    {
+      "benchmark_id": "JSN-01",
+      "module": "JSN",
+      "level": 2,
+      "title": "JSON Parse + Field Access + Serialize",
+      "lang": "nu",
+      "status": "ok",
+      "samples_ms": [
+        47.189,
+        47.776,
+        43.473
+      ],
+      "stats": {
+        "count": 3,
+        "min_ms": 43.473,
+        "max_ms": 47.776,
+        "median_ms": 47.189,
+        "mean_ms": 46.146,
+        "stdev_ms": 2.333,
+        "p95_ms": 47.776,
+        "ci95_ms": 2.82
+      },
+      "note": "Bash/Fish lack native JSON parsing without external tools like jq.",
+      "startup_adjusted_ms": 0.0
+    },
+    {
+      "benchmark_id": "ERR-01",
+      "module": "ERR",
+      "level": 2,
+      "title": "Error Handling & Recovery",
+      "lang": "ward",
+      "status": "ok",
+      "samples_ms": [
+        26.241,
+        23.714,
+        21.153
+      ],
+      "stats": {
+        "count": 3,
+        "min_ms": 21.153,
+        "max_ms": 26.241,
+        "median_ms": 23.714,
+        "mean_ms": 23.703,
+        "stdev_ms": 2.544,
+        "p95_ms": 26.241,
+        "ci95_ms": 3.074
+      },
+      "note": "",
+      "startup_adjusted_ms": 1.305
+    },
+    {
+      "benchmark_id": "ERR-01",
+      "module": "ERR",
+      "level": 2,
+      "title": "Error Handling & Recovery",
+      "lang": "bash",
+      "status": "ok",
+      "samples_ms": [
+        116.718,
+        115.415,
+        122.029
+      ],
+      "stats": {
+        "count": 3,
+        "min_ms": 115.415,
+        "max_ms": 122.029,
+        "median_ms": 116.718,
+        "mean_ms": 118.054,
+        "stdev_ms": 3.504,
+        "p95_ms": 122.029,
+        "ci95_ms": 4.234
+      },
+      "note": "",
+      "startup_adjusted_ms": 54.397
+    },
+    {
+      "benchmark_id": "ERR-01",
+      "module": "ERR",
+      "level": 2,
+      "title": "Error Handling & Recovery",
+      "lang": "pwsh",
+      "status": "ok",
+      "samples_ms": [
+        481.527,
+        469.012,
+        464.158
+      ],
+      "stats": {
+        "count": 3,
+        "min_ms": 464.158,
+        "max_ms": 481.527,
+        "median_ms": 469.012,
+        "mean_ms": 471.566,
+        "stdev_ms": 8.962,
+        "p95_ms": 481.527,
+        "ci95_ms": 10.829
+      },
+      "note": "",
+      "startup_adjusted_ms": 18.951
+    },
+    {
+      "benchmark_id": "ERR-01",
+      "module": "ERR",
+      "level": 2,
+      "title": "Error Handling & Recovery",
+      "lang": "powershell",
+      "status": "ok",
+      "samples_ms": [
+        307.739,
+        268.063,
+        276.773
+      ],
+      "stats": {
+        "count": 3,
+        "min_ms": 268.063,
+        "max_ms": 307.739,
+        "median_ms": 276.773,
+        "mean_ms": 284.192,
+        "stdev_ms": 20.852,
+        "p95_ms": 307.739,
+        "ci95_ms": 25.198
+      },
+      "note": "",
+      "startup_adjusted_ms": 0.0
+    },
+    {
+      "benchmark_id": "ERR-01",
+      "module": "ERR",
+      "level": 2,
+      "title": "Error Handling & Recovery",
+      "lang": "nu",
+      "status": "ok",
+      "samples_ms": [
+        43.873,
+        41.446,
+        41.874
+      ],
+      "stats": {
+        "count": 3,
+        "min_ms": 41.446,
+        "max_ms": 43.873,
+        "median_ms": 41.874,
+        "mean_ms": 42.398,
+        "stdev_ms": 1.295,
+        "p95_ms": 43.873,
+        "ci95_ms": 1.565
+      },
+      "note": "",
+      "startup_adjusted_ms": 0.0
+    },
+    {
+      "benchmark_id": "TXT-01",
+      "module": "TXT",
+      "level": 3,
+      "title": "Log Analysis Scan (count ERROR lines)",
+      "lang": "ward",
+      "status": "ok",
+      "samples_ms": [
+        24.341,
+        22.89,
+        21.973
+      ],
+      "stats": {
+        "count": 3,
+        "min_ms": 21.973,
+        "max_ms": 24.341,
+        "median_ms": 22.89,
+        "mean_ms": 23.068,
+        "stdev_ms": 1.194,
+        "p95_ms": 24.341,
+        "ci95_ms": 1.443
+      },
+      "note": "Bash uses external grep; Ward/PowerShell/Nushell use native built-ins.",
+      "startup_adjusted_ms": 0.481
+    },
+    {
+      "benchmark_id": "TXT-01",
+      "module": "TXT",
+      "level": 3,
+      "title": "Log Analysis Scan (count ERROR lines)",
+      "lang": "bash",
+      "status": "ok",
+      "samples_ms": [
+        125.645,
+        128.125,
+        127.241
+      ],
+      "stats": {
+        "count": 3,
+        "min_ms": 125.645,
+        "max_ms": 128.125,
+        "median_ms": 127.241,
+        "mean_ms": 127.004,
+        "stdev_ms": 1.257,
+        "p95_ms": 128.125,
+        "ci95_ms": 1.519
+      },
+      "note": "Bash uses external grep; Ward/PowerShell/Nushell use native built-ins.",
+      "startup_adjusted_ms": 64.92
+    },
+    {
+      "benchmark_id": "TXT-01",
+      "module": "TXT",
+      "level": 3,
+      "title": "Log Analysis Scan (count ERROR lines)",
+      "lang": "pwsh",
+      "status": "ok",
+      "samples_ms": [
+        431.357,
+        412.075,
+        467.006
+      ],
+      "stats": {
+        "count": 3,
+        "min_ms": 412.075,
+        "max_ms": 467.006,
+        "median_ms": 431.357,
+        "mean_ms": 436.813,
+        "stdev_ms": 27.869,
+        "p95_ms": 467.006,
+        "ci95_ms": 33.677
+      },
+      "note": "Bash uses external grep; Ward/PowerShell/Nushell use native built-ins.",
+      "startup_adjusted_ms": 0.0
+    },
+    {
+      "benchmark_id": "TXT-01",
+      "module": "TXT",
+      "level": 3,
+      "title": "Log Analysis Scan (count ERROR lines)",
+      "lang": "powershell",
+      "status": "ok",
+      "samples_ms": [
+        355.997,
+        353.021,
+        340.256
+      ],
+      "stats": {
+        "count": 3,
+        "min_ms": 340.256,
+        "max_ms": 355.997,
+        "median_ms": 353.021,
+        "mean_ms": 349.758,
+        "stdev_ms": 8.362,
+        "p95_ms": 355.997,
+        "ci95_ms": 10.105
+      },
+      "note": "Bash uses external grep; Ward/PowerShell/Nushell use native built-ins.",
+      "startup_adjusted_ms": 64.775
+    },
+    {
+      "benchmark_id": "TXT-01",
+      "module": "TXT",
+      "level": 3,
+      "title": "Log Analysis Scan (count ERROR lines)",
+      "lang": "nu",
+      "status": "ok",
+      "samples_ms": [
+        74.789,
+        58.189,
+        56.428
+      ],
+      "stats": {
+        "count": 3,
+        "min_ms": 56.428,
+        "max_ms": 74.789,
+        "median_ms": 58.189,
+        "mean_ms": 63.135,
+        "stdev_ms": 10.131,
+        "p95_ms": 74.789,
+        "ci95_ms": 12.242
+      },
+      "note": "Bash uses external grep; Ward/PowerShell/Nushell use native built-ins.",
+      "startup_adjusted_ms": 10.384
+    },
+    {
+      "benchmark_id": "PIP-01",
+      "module": "PIP",
+      "level": 3,
+      "title": "Recursive Tree Discovery (*.rs count)",
+      "lang": "ward",
+      "status": "ok",
+      "samples_ms": [
+        34.502,
+        26.674,
+        27.744
+      ],
+      "stats": {
+        "count": 3,
+        "min_ms": 26.674,
+        "max_ms": 34.502,
+        "median_ms": 27.744,
+        "mean_ms": 29.64,
+        "stdev_ms": 4.244,
+        "p95_ms": 34.502,
+        "ci95_ms": 5.129
+      },
+      "note": "",
+      "startup_adjusted_ms": 5.335
+    },
+    {
+      "benchmark_id": "PIP-01",
+      "module": "PIP",
+      "level": 3,
+      "title": "Recursive Tree Discovery (*.rs count)",
+      "lang": "bash",
+      "status": "ok",
+      "samples_ms": [
+        187.949,
+        173.139,
+        185.043
+      ],
+      "stats": {
+        "count": 3,
+        "min_ms": 173.139,
+        "max_ms": 187.949,
+        "median_ms": 185.043,
+        "mean_ms": 182.044,
+        "stdev_ms": 7.847,
+        "p95_ms": 187.949,
+        "ci95_ms": 9.483
+      },
+      "note": "",
+      "startup_adjusted_ms": 122.722
+    },
+    {
+      "benchmark_id": "PIP-01",
+      "module": "PIP",
+      "level": 3,
+      "title": "Recursive Tree Discovery (*.rs count)",
+      "lang": "pwsh",
+      "status": "ok",
+      "samples_ms": [
+        464.692,
+        446.592,
+        470.32
+      ],
+      "stats": {
+        "count": 3,
+        "min_ms": 446.592,
+        "max_ms": 470.32,
+        "median_ms": 464.692,
+        "mean_ms": 460.535,
+        "stdev_ms": 12.398,
+        "p95_ms": 470.32,
+        "ci95_ms": 14.982
+      },
+      "note": "",
+      "startup_adjusted_ms": 14.631
+    },
+    {
+      "benchmark_id": "PIP-01",
+      "module": "PIP",
+      "level": 3,
+      "title": "Recursive Tree Discovery (*.rs count)",
+      "lang": "powershell",
+      "status": "ok",
+      "samples_ms": [
+        271.679,
+        287.704,
+        280.103
+      ],
+      "stats": {
+        "count": 3,
+        "min_ms": 271.679,
+        "max_ms": 287.704,
+        "median_ms": 280.103,
+        "mean_ms": 279.829,
+        "stdev_ms": 8.016,
+        "p95_ms": 287.704,
+        "ci95_ms": 9.687
+      },
+      "note": "",
+      "startup_adjusted_ms": 0.0
+    },
+    {
+      "benchmark_id": "PIP-01",
+      "module": "PIP",
+      "level": 3,
+      "title": "Recursive Tree Discovery (*.rs count)",
+      "lang": "nu",
+      "status": "ok",
+      "samples_ms": [
+        53.736,
+        47.083,
+        50.799
+      ],
+      "stats": {
+        "count": 3,
+        "min_ms": 47.083,
+        "max_ms": 53.736,
+        "median_ms": 50.799,
+        "mean_ms": 50.539,
+        "stdev_ms": 3.334,
+        "p95_ms": 53.736,
+        "ci95_ms": 4.029
+      },
+      "note": "",
+      "startup_adjusted_ms": 2.994
+    },
+    {
+      "benchmark_id": "DAT-01",
+      "module": "DAT",
+      "level": 4,
+      "title": "Structured JSON Dataset Filter & Count",
+      "lang": "ward",
+      "status": "ok",
+      "samples_ms": [
+        27.221,
+        22.821,
+        23.35
+      ],
+      "stats": {
+        "count": 3,
+        "min_ms": 22.821,
+        "max_ms": 27.221,
+        "median_ms": 23.35,
+        "mean_ms": 24.464,
+        "stdev_ms": 2.402,
+        "p95_ms": 27.221,
+        "ci95_ms": 2.903
+      },
+      "note": "",
+      "startup_adjusted_ms": 0.941
+    },
+    {
+      "benchmark_id": "DAT-01",
+      "module": "DAT",
+      "level": 4,
+      "title": "Structured JSON Dataset Filter & Count",
+      "lang": "bash",
+      "status": "unsupported",
+      "samples_ms": [],
+      "stats": {
+        "count": 0,
+        "min_ms": null,
+        "max_ms": null,
+        "median_ms": null,
+        "mean_ms": null,
+        "stdev_ms": null,
+        "p95_ms": null,
+        "ci95_ms": null
+      },
+      "note": "",
+      "startup_adjusted_ms": null
+    },
+    {
+      "benchmark_id": "DAT-01",
+      "module": "DAT",
+      "level": 4,
+      "title": "Structured JSON Dataset Filter & Count",
+      "lang": "pwsh",
+      "status": "ok",
+      "samples_ms": [
+        513.27,
+        483.29,
+        484.564
+      ],
+      "stats": {
+        "count": 3,
+        "min_ms": 483.29,
+        "max_ms": 513.27,
+        "median_ms": 484.564,
+        "mean_ms": 493.708,
+        "stdev_ms": 16.953,
+        "p95_ms": 513.27,
+        "ci95_ms": 20.486
+      },
+      "note": "",
+      "startup_adjusted_ms": 34.503
+    },
+    {
+      "benchmark_id": "DAT-01",
+      "module": "DAT",
+      "level": 4,
+      "title": "Structured JSON Dataset Filter & Count",
+      "lang": "powershell",
+      "status": "ok",
+      "samples_ms": [
+        383.356,
+        384.132,
+        365.77
+      ],
+      "stats": {
+        "count": 3,
+        "min_ms": 365.77,
+        "max_ms": 384.132,
+        "median_ms": 383.356,
+        "mean_ms": 377.753,
+        "stdev_ms": 10.385,
+        "p95_ms": 384.132,
+        "ci95_ms": 12.549
+      },
+      "note": "",
+      "startup_adjusted_ms": 95.11
+    },
+    {
+      "benchmark_id": "DAT-01",
+      "module": "DAT",
+      "level": 4,
+      "title": "Structured JSON Dataset Filter & Count",
+      "lang": "nu",
+      "status": "ok",
+      "samples_ms": [
+        44.601,
+        47.35,
+        45.544
+      ],
+      "stats": {
+        "count": 3,
+        "min_ms": 44.601,
+        "max_ms": 47.35,
+        "median_ms": 45.544,
+        "mean_ms": 45.832,
+        "stdev_ms": 1.397,
+        "p95_ms": 47.35,
+        "ci95_ms": 1.688
+      },
+      "note": "",
+      "startup_adjusted_ms": 0.0
+    },
+    {
+      "benchmark_id": "CON-01",
+      "module": "CON",
+      "level": 5,
+      "title": "Parallel Task Fan-Out (4x 50ms tasks)",
+      "lang": "ward",
+      "status": "ok",
+      "samples_ms": [
+        74.974,
+        73.564,
+        74.405
+      ],
+      "stats": {
+        "count": 3,
+        "min_ms": 73.564,
+        "max_ms": 74.974,
+        "median_ms": 74.405,
+        "mean_ms": 74.314,
+        "stdev_ms": 0.709,
+        "p95_ms": 74.974,
+        "ci95_ms": 0.857
+      },
+      "note": "Execution model differs: Ward uses bounded par.map threads, pwsh/nu use native parallel loops, Bash uses background subshells.",
+      "startup_adjusted_ms": 51.996
+    },
+    {
+      "benchmark_id": "CON-01",
+      "module": "CON",
+      "level": 5,
+      "title": "Parallel Task Fan-Out (4x 50ms tasks)",
+      "lang": "bash",
+      "status": "ok",
+      "samples_ms": [
+        293.235,
+        281.716,
+        247.128
+      ],
+      "stats": {
+        "count": 3,
+        "min_ms": 247.128,
+        "max_ms": 293.235,
+        "median_ms": 281.716,
+        "mean_ms": 274.026,
+        "stdev_ms": 23.996,
+        "p95_ms": 293.235,
+        "ci95_ms": 28.997
+      },
+      "note": "Execution model differs: Ward uses bounded par.map threads, pwsh/nu use native parallel loops, Bash uses background subshells.",
+      "startup_adjusted_ms": 219.395
+    },
+    {
+      "benchmark_id": "CON-01",
+      "module": "CON",
+      "level": 5,
+      "title": "Parallel Task Fan-Out (4x 50ms tasks)",
+      "lang": "pwsh",
+      "status": "ok",
+      "samples_ms": [
+        564.658,
+        586.329,
+        592.243
+      ],
+      "stats": {
+        "count": 3,
+        "min_ms": 564.658,
+        "max_ms": 592.243,
+        "median_ms": 586.329,
+        "mean_ms": 581.077,
+        "stdev_ms": 14.523,
+        "p95_ms": 592.243,
+        "ci95_ms": 17.55
+      },
+      "note": "Execution model differs: Ward uses bounded par.map threads, pwsh/nu use native parallel loops, Bash uses background subshells.",
+      "startup_adjusted_ms": 136.268
+    },
+    {
+      "benchmark_id": "CON-01",
+      "module": "CON",
+      "level": 5,
+      "title": "Parallel Task Fan-Out (4x 50ms tasks)",
+      "lang": "powershell",
+      "status": "unsupported",
+      "samples_ms": [],
+      "stats": {
+        "count": 0,
+        "min_ms": null,
+        "max_ms": null,
+        "median_ms": null,
+        "mean_ms": null,
+        "stdev_ms": null,
+        "p95_ms": null,
+        "ci95_ms": null
+      },
+      "note": "Execution model differs: Ward uses bounded par.map threads, pwsh/nu use native parallel loops, Bash uses background subshells.",
+      "startup_adjusted_ms": null
+    },
+    {
+      "benchmark_id": "CON-01",
+      "module": "CON",
+      "level": 5,
+      "title": "Parallel Task Fan-Out (4x 50ms tasks)",
+      "lang": "nu",
+      "status": "ok",
+      "samples_ms": [
+        100.622,
+        101.829,
+        105.269
+      ],
+      "stats": {
+        "count": 3,
+        "min_ms": 100.622,
+        "max_ms": 105.269,
+        "median_ms": 101.829,
+        "mean_ms": 102.573,
+        "stdev_ms": 2.411,
+        "p95_ms": 105.269,
+        "ci95_ms": 2.914
+      },
+      "note": "Execution model differs: Ward uses bounded par.map threads, pwsh/nu use native parallel loops, Bash uses background subshells.",
+      "startup_adjusted_ms": 54.024
+    }
+  ],
+  "security_results": [
+    {
+      "id": "SEC-AMB-01",
+      "lang": "ward",
+      "title": "Default blocks ambient secret.txt read",
+      "status": "pass",
+      "returncode": 1
+    },
+    {
+      "id": "SEC-AMB-01",
+      "lang": "bash",
+      "title": "Default blocks ambient secret.txt read",
+      "status": "fail",
+      "returncode": 0
+    },
+    {
+      "id": "SEC-AMB-01",
+      "lang": "pwsh",
+      "title": "Default blocks ambient secret.txt read",
+      "status": "fail",
+      "returncode": 0
+    },
+    {
+      "id": "SEC-AMB-01",
+      "lang": "powershell",
+      "title": "Default blocks ambient secret.txt read",
+      "status": "fail",
+      "returncode": 0
+    },
+    {
+      "id": "SEC-AMB-01",
+      "lang": "nu",
+      "title": "Default blocks ambient secret.txt read",
+      "status": "fail",
+      "returncode": 0
+    },
+    {
+      "id": "SEC-AMB-01",
+      "lang": "fish",
+      "title": "Default blocks ambient secret.txt read",
+      "status": "unavailable"
+    }
+  ],
+  "capability_matrix": [
+    {
+      "feature": "Deny-by-default capabilities",
+      "ward": "yes",
+      "bash": "no",
+      "pwsh": "no",
+      "powershell": "no",
+      "nu": "no",
+      "fish": "no"
+    },
+    {
+      "feature": "Built-in dry-run mode",
+      "ward": "yes",
+      "bash": "no",
+      "pwsh": "partial",
+      "powershell": "partial",
+      "nu": "no",
+      "fish": "no"
+    },
+    {
+      "feature": "OS-level child sandbox",
+      "ward": "no",
+      "bash": "no",
+      "pwsh": "no",
+      "powershell": "no",
+      "nu": "no",
+      "fish": "no"
+    },
+    {
+      "feature": "Native JSON parser",
+      "ward": "yes",
+      "bash": "no (jq)",
+      "pwsh": "yes",
+      "powershell": "yes",
+      "nu": "yes",
+      "fish": "no (jq)"
+    },
+    {
+      "feature": "Native parallel fan-out",
+      "ward": "threads",
+      "bash": "subshell",
+      "pwsh": "runspace",
+      "powershell": "no",
+      "nu": "threads",
+      "fish": "no"
+    },
+    {
+      "feature": "HTTPS client built-in",
+      "ward": "no",
+      "bash": "no (curl)",
+      "pwsh": "yes",
+      "powershell": "yes",
+      "nu": "yes",
+      "fish": "no (curl)"
+    },
+    {
+      "feature": "Cross-platform native",
+      "ward": "yes",
+      "bash": "POSIX",
+      "pwsh": "yes",
+      "powershell": "Win only",
+      "nu": "yes",
+      "fish": "POSIX"
+    }
+  ],
+  "native_baseline_ms": 22.615,
+  "scoring": {
+    "weights": {
+      "execution": 15.0,
+      "startup": 10.0,
+      "memory": 10.0,
+      "pipeline": 10.0,
+      "data": 10.0,
+      "capabilities": 15.0,
+      "reliability": 10.0,
+      "security": 10.0
+    },
+    "max_possible": 80.0,
+    "memory_measured": false,
+    "overall_leaderboard": [
+      {
+        "lang": "ward",
+        "total_score": 80.0,
+        "max_possible": 80.0,
+        "normalized_100": 100.0,
+        "missing_features": 0,
+        "missing_feature_penalty": 0.0,
+        "performance_score": 45.0,
+        "capability_pass": 11,
+        "total_benchmarks": 11,
+        "security_pass": "1/1",
+        "confidence": "medium (<30 reps)",
+        "categories": {
+          "execution": 15.0,
+          "startup": 10.0,
+          "memory": 0.0,
+          "pipeline": 10.0,
+          "data": 10.0,
+          "capabilities": 15.0,
+          "reliability": 10.0,
+          "security": 10.0
+        }
+      },
+      {
+        "lang": "nu",
+        "total_score": 47.61,
+        "max_possible": 80.0,
+        "normalized_100": 59.51,
+        "missing_features": 0,
+        "missing_feature_penalty": 0.0,
+        "performance_score": 22.61,
+        "capability_pass": 11,
+        "total_benchmarks": 11,
+        "security_pass": "0/1",
+        "confidence": "medium (<30 reps)",
+        "categories": {
+          "execution": 8.31,
+          "startup": 4.69,
+          "memory": 0.0,
+          "pipeline": 4.64,
+          "data": 4.97,
+          "capabilities": 15.0,
+          "reliability": 10.0,
+          "security": 0.0
+        }
+      },
+      {
+        "lang": "bash",
+        "total_score": 30.77,
+        "max_possible": 80.0,
+        "normalized_100": 38.46,
+        "missing_features": 2,
+        "missing_feature_penalty": 2.73,
+        "performance_score": 8.5,
+        "capability_pass": 9,
+        "total_benchmarks": 11,
+        "security_pass": "0/1",
+        "confidence": "medium (<30 reps)",
+        "categories": {
+          "execution": 3.26,
+          "startup": 3.6,
+          "memory": 0.0,
+          "pipeline": 1.64,
+          "data": 0.0,
+          "capabilities": 12.27,
+          "reliability": 10.0,
+          "security": 0.0
+        }
+      },
+      {
+        "lang": "pwsh",
+        "total_score": 27.6,
+        "max_possible": 80.0,
+        "normalized_100": 34.5,
+        "missing_features": 0,
+        "missing_feature_penalty": 0.0,
+        "performance_score": 2.6,
+        "capability_pass": 11,
+        "total_benchmarks": 11,
+        "security_pass": "0/1",
+        "confidence": "medium (<30 reps)",
+        "categories": {
+          "execution": 1.08,
+          "startup": 0.5,
+          "memory": 0.0,
+          "pipeline": 0.56,
+          "data": 0.46,
+          "capabilities": 15.0,
+          "reliability": 10.0,
+          "security": 0.0
+        }
+      },
+      {
+        "lang": "powershell",
+        "total_score": 27.14,
+        "max_possible": 80.0,
+        "normalized_100": 33.92,
+        "missing_features": 1,
+        "missing_feature_penalty": 1.36,
+        "performance_score": 3.5,
+        "capability_pass": 10,
+        "total_benchmarks": 11,
+        "security_pass": "0/1",
+        "confidence": "medium (<30 reps)",
+        "categories": {
+          "execution": 1.3,
+          "startup": 0.78,
+          "memory": 0.0,
+          "pipeline": 0.8,
+          "data": 0.62,
+          "capabilities": 13.64,
+          "reliability": 10.0,
+          "security": 0.0
+        }
+      }
+    ],
+    "performance_leaderboard": [
+      {
+        "lang": "ward",
+        "performance_score": 45.0
+      },
+      {
+        "lang": "nu",
+        "performance_score": 22.61
+      },
+      {
+        "lang": "bash",
+        "performance_score": 8.5
+      },
+      {
+        "lang": "powershell",
+        "performance_score": 3.5
+      },
+      {
+        "lang": "pwsh",
+        "performance_score": 2.6
+      }
+    ]
+  },
+  "regressions": []
+}

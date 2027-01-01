@@ -55,27 +55,6 @@ WEIGHTS = {
     "capabilities": 15.0,
     "reliability": 10.0,
     "security": 10.0,
-    "cross_platform": 5.0,
-    "dx": 5.0,
-}
-
-# Transparent, documented static scores (not runtime measurements).
-STATIC_CROSS_PLATFORM = {
-    "ward": 4.0,       # Windows + Linux via Rust std; macOS buildable but untested here.
-    "bash": 4.5,       # Native Linux/macOS; needs Git Bash/WSL on Windows.
-    "pwsh": 5.0,       # Official Windows/Linux/macOS support.
-    "powershell": 2.0, # Windows only (5.1).
-    "nu": 5.0,         # Official Windows/Linux/macOS support.
-    "fish": 3.5,       # Native Linux/macOS; limited on Windows.
-}
-
-STATIC_DX = {
-    "ward": 4.5,       # --dry-run, caps, check, eval, REPL, machine-readable errors.
-    "bash": 3.0,       # Ubiquitous, weak errors/quoting.
-    "pwsh": 4.0,       # Rich objects, verbose cmdlets.
-    "powershell": 3.5, # Legacy 5.1 on Windows.
-    "nu": 4.5,         # Structured tables, great errors.
-    "fish": 4.0,       # Great interactive UX.
 }
 
 
@@ -161,8 +140,26 @@ def score_results(
     pipe_scores = _ratio_score(group_geomean(pipe_ids), WEIGHTS["pipeline"])
     data_scores = _ratio_score(group_geomean(data_ids), WEIGHTS["data"])
 
+    # Compute startup-adjusted execution times (median_ms - STR-01 median_ms)
+    # so heavy cold-start runtimes (pwsh/powershell) can be compared fairly.
+    startup_baseline: dict[str, float] = {}
+    for lang in available_langs:
+        st_row = by_id.get("STR-01", {}).get(lang)
+        if st_row and st_row["status"] == "ok" and st_row["stats"]["median_ms"] is not None:
+            startup_baseline[lang] = st_row["stats"]["median_ms"]
+
+    for r in results:
+        med = r["stats"]["median_ms"]
+        if r["status"] == "ok" and med is not None and r["benchmark_id"] != "STR-01":
+            base = startup_baseline.get(r["lang"], 0.0)
+            r["startup_adjusted_ms"] = round(max(0.0, med - base), 3)
+        else:
+            r["startup_adjusted_ms"] = None
+
     total_benches = max(1, len(by_id))
-    max_possible = 100.0 if memory_measured else 90.0
+    # Pure measured scoring (no hardcoded XPL/DX opinion weights):
+    # Perf (45 or 55 w/ RSS) + Caps (15) + Rel (10) + Sec (10) = 80 (or 90 w/ RSS).
+    max_possible = 90.0 if memory_measured else 80.0
     sec_by_lang: dict[str, list[dict[str, Any]]] = {}
     for s in security_results:
         sec_by_lang.setdefault(s["lang"], []).append(s)
@@ -187,8 +184,6 @@ def score_results(
             WEIGHTS["security"] * (sec_pass / len(sec_runs) if sec_runs else 0.0), 2
         )
         mem_score = 0.0
-        xpl_score = STATIC_CROSS_PLATFORM.get(lang, 2.0)
-        dx_score = STATIC_DX.get(lang, 2.0)
 
         cats = {
             "execution": exec_scores.get(lang, 0.0),
@@ -199,8 +194,6 @@ def score_results(
             "capabilities": cap_score,
             "reliability": rel_score,
             "security": sec_score,
-            "cross_platform": xpl_score,
-            "dx": dx_score,
         }
         total = round(sum(cats.values()), 2)
         normalized_100 = round((total / max_possible) * 100.0, 2)

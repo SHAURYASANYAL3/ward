@@ -1,0 +1,56 @@
+benchmark_id,module,level,lang,status,count,min_ms,median_ms,mean_ms,stdev_ms,p95_ms,ci95_ms,note
+STR-01,STR,1,ward,ok,3,19.415,21.953,21.351,1.716,22.684,2.073,
+STR-01,STR,1,bash,ok,3,55.746,57.13,56.966,1.146,58.021,1.385,
+STR-01,STR,1,pwsh,ok,3,408.476,408.858,409.533,1.511,411.264,1.826,
+STR-01,STR,1,powershell,ok,3,274.251,284.453,281.217,6.038,284.947,7.296,
+STR-01,STR,1,nu,ok,3,47.988,48.48,49.511,2.226,52.066,2.69,
+RTM-01,RTM,1,ward,ok,3,22.442,22.491,22.701,0.407,23.17,0.492,
+RTM-01,RTM,1,bash,ok,3,83.739,86.326,89.945,8.607,99.771,10.401,
+RTM-01,RTM,1,pwsh,ok,3,443.523,445.496,451.863,12.774,466.569,15.436,
+RTM-01,RTM,1,powershell,ok,3,282.261,303.827,303.998,21.823,325.905,26.37,
+RTM-01,RTM,1,nu,ok,3,42.44,43.971,43.593,1.018,44.367,1.23,
+CPU-01,CPU,1,ward,ok,3,19.93,21.426,21.19,1.16,22.213,1.401,Bash uses an output variable (RET) to measure function recursion without OS fork-bombing.
+CPU-01,CPU,1,bash,ok,3,222.159,240.032,235.419,11.659,244.065,14.089,Bash uses an output variable (RET) to measure function recursion without OS fork-bombing.
+CPU-01,CPU,1,pwsh,ok,3,502.582,505.54,505.811,3.372,509.31,4.075,Bash uses an output variable (RET) to measure function recursion without OS fork-bombing.
+CPU-01,CPU,1,powershell,ok,3,700.749,706.131,709.295,10.492,721.004,12.678,Bash uses an output variable (RET) to measure function recursion without OS fork-bombing.
+CPU-01,CPU,1,nu,ok,3,55.18,57.02,56.715,1.408,57.945,1.701,Bash uses an output variable (RET) to measure function recursion without OS fork-bombing.
+FS-01,FS,2,ward,ok,3,26.192,26.216,26.565,0.626,27.288,0.756,
+FS-01,FS,2,bash,ok,3,280.148,283.585,286.379,8.003,295.405,9.671,
+FS-01,FS,2,pwsh,ok,3,463.711,466.35,467.209,3.997,471.566,4.83,
+FS-01,FS,2,powershell,ok,3,305.693,306.824,309.985,6.479,317.438,7.829,
+FS-01,FS,2,nu,unsupported,0,,,,,,,
+PRC-01,PRC,2,ward,ok,3,88.931,89.485,91.308,3.648,95.509,4.409,
+PRC-01,PRC,2,bash,ok,3,114.833,115.154,115.387,0.701,116.175,0.847,
+PRC-01,PRC,2,pwsh,ok,3,341.193,363.122,359.633,16.967,374.584,20.502,
+PRC-01,PRC,2,powershell,ok,3,265.565,265.762,266.149,0.847,267.121,1.024,
+PRC-01,PRC,2,nu,ok,3,112.235,113.969,113.805,1.495,115.211,1.806,
+JSN-01,JSN,2,ward,ok,3,20.51,20.585,20.582,0.071,20.652,0.086,Bash/Fish lack native JSON parsing without external tools like jq.
+JSN-01,JSN,2,bash,unsupported,0,,,,,,,Bash/Fish lack native JSON parsing without external tools like jq.
+JSN-01,JSN,2,pwsh,ok,3,431.706,433.554,433.55,1.843,435.391,2.226,Bash/Fish lack native JSON parsing without external tools like jq.
+JSN-01,JSN,2,powershell,ok,3,330.974,338.372,336.464,4.828,340.046,5.834,Bash/Fish lack native JSON parsing without external tools like jq.
+JSN-01,JSN,2,nu,ok,3,41.343,42.12,42.035,0.653,42.641,0.789,Bash/Fish lack native JSON parsing without external tools like jq.
+ERR-01,ERR,2,ward,ok,3,20.505,21.091,21.063,0.545,21.594,0.659,
+ERR-01,ERR,2,bash,ok,3,96.213,97.379,97.427,1.239,98.689,1.497,
+ERR-01,ERR,2,pwsh,ok,3,415.749,432.566,427.952,10.672,435.541,12.896,
+ERR-01,ERR,2,powershell,ok,3,265.913,265.961,271.987,10.478,284.086,12.662,
+ERR-01,ERR,2,nu,ok,3,42.03,43.793,43.334,1.146,44.179,1.384,
+TXT-01,TXT,3,ward,ok,3,21.512,21.583,21.971,0.735,22.819,0.888,Bash uses external grep; Ward/PowerShell/Nushell use native built-ins.
+TXT-01,TXT,3,bash,ok,3,125.253,131.104,129.195,3.414,131.228,4.126,Bash uses external grep; Ward/PowerShell/Nushell use native built-ins.
+TXT-01,TXT,3,pwsh,ok,3,412.383,413.105,414.981,3.891,419.454,4.702,Bash uses external grep; Ward/PowerShell/Nushell use native built-ins.
+TXT-01,TXT,3,powershell,ok,3,254.265,261.751,262.005,7.871,270.0,9.511,Bash uses external grep; Ward/PowerShell/Nushell use native built-ins.
+TXT-01,TXT,3,nu,ok,3,42.926,46.06,45.065,1.854,46.208,2.24,Bash uses external grep; Ward/PowerShell/Nushell use native built-ins.
+PIP-01,PIP,3,ward,ok,3,22.463,22.771,22.82,0.384,23.226,0.464,
+PIP-01,PIP,3,bash,ok,3,140.415,154.317,150.262,8.572,156.055,10.359,
+PIP-01,PIP,3,pwsh,ok,3,413.509,417.377,419.417,7.15,427.366,8.64,
+PIP-01,PIP,3,powershell,ok,3,243.766,249.696,252.626,10.633,264.417,12.849,
+PIP-01,PIP,3,nu,ok,3,44.596,48.674,50.404,6.84,57.943,8.265,
+DAT-01,DAT,4,ward,ok,3,21.063,21.691,21.683,0.617,22.296,0.745,
+DAT-01,DAT,4,bash,unsupported,0,,,,,,,
+DAT-01,DAT,4,pwsh,ok,3,433.163,444.134,441.259,7.108,446.479,8.59,
+DAT-01,DAT,4,powershell,ok,3,328.916,331.445,332.013,3.416,335.677,4.128,
+DAT-01,DAT,4,nu,ok,3,42.551,42.702,43.945,2.284,46.581,2.76,
+CON-01,CON,5,ward,ok,3,69.996,70.344,71.053,1.539,72.819,1.86,PowerShell 5.1 lacks native parallel fan-out; Ward uses bounded par.map.
+CON-01,CON,5,bash,ok,3,231.441,231.47,232.19,1.272,233.658,1.537,PowerShell 5.1 lacks native parallel fan-out; Ward uses bounded par.map.
+CON-01,CON,5,pwsh,ok,3,506.508,519.607,519.228,12.535,531.57,15.148,PowerShell 5.1 lacks native parallel fan-out; Ward uses bounded par.map.
+CON-01,CON,5,powershell,unsupported,0,,,,,,,PowerShell 5.1 lacks native parallel fan-out; Ward uses bounded par.map.
+CON-01,CON,5,nu,ok,3,92.619,93.434,93.176,0.483,93.475,0.583,PowerShell 5.1 lacks native parallel fan-out; Ward uses bounded par.map.

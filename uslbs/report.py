@@ -102,16 +102,48 @@ def _render_markdown(payload: dict[str, Any]) -> str:
                 row.append(r["status"])
         lines.append("| " + " | ".join(row) + " |")
 
-    lines.extend(["", "## Weighted Score Summary (normalized to 100; RSS N/A on Windows)"])
-    lines.append("| Runtime | Raw | Norm /100 | Perf (45) | Caps (15) | Miss Penalty | Rel (10) | Sec (10) | XPL (5) | DX (5) | Confidence |")
-    lines.append("|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---|")
+    lines.extend(["", "## Startup-Adjusted Execution Time (median - STR-01 ms, lower is better)"])
+    lines.append("| ID | Lvl | Title | " + " | ".join(langs) + " |")
+    lines.append("|---|---:|---|" + "|".join("---:" for _ in langs) + "|")
+    for bid in meta:
+        if bid == "STR-01":
+            continue
+        row = [bid, str(meta[bid]["level"]), meta[bid]["title"]]
+        for lang in langs:
+            r = by_id[bid].get(lang)
+            if not r:
+                row.append("-")
+            elif r["status"] == "ok" and r.get("startup_adjusted_ms") is not None:
+                row.append(f"{r['startup_adjusted_ms']:.2f}")
+            else:
+                row.append(r["status"])
+        lines.append("| " + " | ".join(row) + " |")
+
+    if payload.get("native_baseline_ms") is not None:
+        lines.extend([
+            "",
+            f"- **Native C `noop` OS spawn floor:** {payload['native_baseline_ms']:.2f} ms (median)",
+        ])
+
+    lines.extend(["", "## Measured Score Summary (no hardcoded XPL/DX opinion weights)"])
+    lines.append("| Runtime | Raw | Norm /100 | Perf (45) | Caps (15) | Miss Penalty | Rel (10) | Sec (10) | Confidence |")
+    lines.append("|---|---:|---:|---:|---:|---:|---:|---:|---|")
     for row in payload["scoring"]["overall_leaderboard"]:
         c = row["categories"]
         lines.append(
             f"| {row['lang']} | **{row['total_score']}/{row['max_possible']:.0f}** | **{row['normalized_100']}** | "
             f"{row['performance_score']} | {c['capabilities']} | -{row['missing_feature_penalty']} | "
-            f"{c['reliability']} | {c['security']} ({row['security_pass']}) | {c['cross_platform']} | {c['dx']} | {row['confidence']} |"
+            f"{c['reliability']} | {c['security']} ({row['security_pass']}) | {row['confidence']} |"
         )
+
+    cap_matrix = payload.get("capability_matrix", [])
+    if cap_matrix:
+        lines.extend(["", "## Capability Matrix (informational, not scored in Performance)"])
+        m_langs = ["ward", "bash", "pwsh", "powershell", "nu", "fish"]
+        lines.append("| Feature | " + " | ".join(m_langs) + " |")
+        lines.append("|---|" + "|".join("---" for _ in m_langs) + "|")
+        for item in cap_matrix:
+            lines.append("| " + item["feature"] + " | " + " | ".join(item.get(l, "-") for l in m_langs) + " |")
 
     regs = payload.get("regressions", [])
     lines.extend(["", "## Historical Regression Comparison (>15% slower vs previous run)"])
@@ -141,15 +173,16 @@ def _render_html(payload: dict[str, Any]) -> str:
 
     # Inline SVG bar chart for overall scores
     board = payload["scoring"]["overall_leaderboard"]
+    max_p = float(payload.get("scoring", {}).get("max_possible", 80.0)) or 80.0
     bar_rows = []
     for i, item in enumerate(board):
         y = 16 + i * 34
-        width = max(4, int((item["total_score"] / 90.0) * 380))
+        width = max(4, int((item["total_score"] / max_p) * 380))
         color = "#2563eb" if item["lang"] == "ward" else "#64748b"
         bar_rows.append(
             f'<text x="8" y="{y + 15}" font-size="13" fill="#e2e8f0">{html.escape(item["lang"])}</text>'
             f'<rect x="110" y="{y}" width="{width}" height="22" rx="4" fill="{color}"/>'
-            f'<text x="{118 + width}" y="{y + 15}" font-size="12" fill="#cbd5e1">{item["total_score"]} / 90</text>'
+            f'<text x="{118 + width}" y="{y + 15}" font-size="12" fill="#cbd5e1">{item["total_score"]} / {int(max_p)}</text>'
         )
     svg_h = max(60, 28 + len(board) * 34)
     svg = f'<svg width="580" height="{svg_h}" viewBox="0 0 580 {svg_h}" role="img" aria-label="USLBS Score Chart">{"".join(bar_rows)}</svg>'

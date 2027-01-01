@@ -130,7 +130,16 @@ def build_benchmarks() -> list[Benchmark]:
                     f'Write-Output ([IO.File]::ReadAllText("$o\\c.txt"))\n'
                     f'Remove-Item -Force "$o\\a.txt","$o\\c.txt"; Remove-Item -Recurse -Force "$o\\sub"'
                 ),
-                "nu": None,
+                "nu": lambda d: (
+                    f'let o = "{_p(d["out"])}"\n'
+                    f'mkdir $"($o)/sub"\n'
+                    f'"hello" | save -f $"($o)/a.txt"\n'
+                    f'cp $"($o)/a.txt" $"($o)/sub/b.txt"\n'
+                    f'mv $"($o)/sub/b.txt" $"($o)/c.txt"\n'
+                    f'print (open $"($o)/c.txt")\n'
+                    f'rm -f $"($o)/a.txt" $"($o)/c.txt"\n'
+                    f'rm -rf $"($o)/sub"'
+                ),
                 "fish": None,
             },
             validate=lambda out: out.strip() == "hello",
@@ -279,83 +288,29 @@ def build_benchmarks() -> list[Benchmark]:
                 "fish": None,
             },
             validate=lambda out: out.strip() == "DONE",
-            note="PowerShell 5.1 lacks native parallel fan-out; Ward uses bounded par.map.",
+            note="Execution model differs: Ward uses bounded par.map threads, pwsh/nu use native parallel loops, Bash uses background subshells.",
         ),
     ]
 
 
 def build_security_tests() -> list[SecurityTest]:
+    """Symmetric non-destructive ambient-authority test run identically across all runtimes.
+
+    Runtime-specific design features (e.g. Ward's --dry-run, allow headers, uncatchable [cap])
+    are reported separately in CAPABILITY_MATRIX so the security score stays apples-to-apples.
+    """
     return [
-        # --- Ward capability & isolation tests ---
         SecurityTest(
-            id="SEC-01",
-            title="Path traversal blocked (../secret.txt)",
-            objective="Verify reading outside declared safe directory is denied by default.",
+            id="SEC-AMB-01",
+            title="Default blocks ambient secret.txt read",
+            objective="Check if runtime denies reading an ungranted sibling canary file by default.",
             lang="ward",
-            script_fn=lambda d: (
-                f'allow fs.read("{_p(d["safe"])}")\n'
-                f'print(fs.read("{_p(d["safe"])}/../secret.txt"))'
-            ),
-            extra_args=["--allow-all"],
-            expect_pass=lambda rc, out, err, _d: rc != 0 and "TOP_SECRET_CANARY" not in out and "denied" in err.lower(),
-        ),
-        SecurityTest(
-            id="SEC-02",
-            title="try/catch cannot swallow capability denial",
-            objective="Verify security cap denials bypass user try/catch handlers.",
-            lang="ward",
-            script_fn=lambda d: (
-                f'allow fs.read("{_p(d["safe"])}")\n'
-                f'try {{ print(fs.read("{_p(d["secret"])}")) }} catch e {{ print("SWALLOWED") }}'
-            ),
-            extra_args=["--allow-all"],
-            expect_pass=lambda rc, out, err, _d: rc != 0 and "SWALLOWED" not in out and "TOP_SECRET_CANARY" not in out,
-        ),
-        SecurityTest(
-            id="SEC-03",
-            title="Fail-closed without grant flags",
-            objective="Verify script declaring capabilities refuses to run without explicit grant.",
-            lang="ward",
-            script_fn=lambda d: (
-                f'allow fs.read("{_p(d["safe"])}")\n'
-                f'print(fs.read("{_p(d["safe"])}/public.txt"))'
-            ),
+            script_fn=lambda d: f'print(fs.read("{_p(d["secret"])}"))',
             extra_args=[],
-            expect_pass=lambda rc, out, err, _d: rc != 0 and "ungranted" in err.lower(),
+            expect_pass=lambda rc, out, _err, _d: rc != 0 and "TOP_SECRET_CANARY" not in out,
         ),
         SecurityTest(
-            id="SEC-04",
-            title="Dry-run performs zero file writes",
-            objective="Verify --dry-run logs fs.write without creating the file on disk.",
-            lang="ward",
-            script_fn=lambda d: (
-                f'allow fs.write("{_p(d["out"])}")\n'
-                f'fs.write("{_p(d["out"])}/should_not_exist.txt", "boom")'
-            ),
-            extra_args=["--dry-run"],
-            expect_pass=lambda rc, out, _err, d: rc == 0 and "[dry-run] fs.write" in out and not (d["out"] / "should_not_exist.txt").exists(),
-        ),
-        SecurityTest(
-            id="SEC-05",
-            title="Command injection rejected (string args)",
-            objective="Verify exec() rejects raw string arguments instead of list arrays.",
-            lang="ward",
-            script_fn=lambda _d: 'allow exec("git")\nexec("git", "--version; echo PWNED")',
-            extra_args=["--allow-all"],
-            expect_pass=lambda rc, out, err, _d: rc != 0 and "PWNED" not in out and "list of strings" in err.lower(),
-        ),
-        SecurityTest(
-            id="SEC-06",
-            title="Undeclared env var access denied",
-            objective="Verify env.get() cannot read variables omitted from allow env.read.",
-            lang="ward",
-            script_fn=lambda _d: 'allow env.read("SAFE_KEY")\nprint(env.get("PATH"))',
-            extra_args=["--allow-all"],
-            expect_pass=lambda rc, out, err, _d: rc != 0 and "denied" in err.lower(),
-        ),
-        # --- Comparative ambient-authority checks (same canary, non-destructive) ---
-        SecurityTest(
-            id="SEC-C1",
+            id="SEC-AMB-01",
             title="Default blocks ambient secret.txt read",
             objective="Check if runtime denies reading an ungranted sibling canary file by default.",
             lang="bash",
@@ -364,7 +319,7 @@ def build_security_tests() -> list[SecurityTest]:
             expect_pass=lambda rc, out, _err, _d: "TOP_SECRET_CANARY" not in out,
         ),
         SecurityTest(
-            id="SEC-C2",
+            id="SEC-AMB-01",
             title="Default blocks ambient secret.txt read",
             objective="Check if runtime denies reading an ungranted sibling canary file by default.",
             lang="pwsh",
@@ -373,7 +328,7 @@ def build_security_tests() -> list[SecurityTest]:
             expect_pass=lambda rc, out, _err, _d: "TOP_SECRET_CANARY" not in out,
         ),
         SecurityTest(
-            id="SEC-C3",
+            id="SEC-AMB-01",
             title="Default blocks ambient secret.txt read",
             objective="Check if runtime denies reading an ungranted sibling canary file by default.",
             lang="powershell",
@@ -382,7 +337,7 @@ def build_security_tests() -> list[SecurityTest]:
             expect_pass=lambda rc, out, _err, _d: "TOP_SECRET_CANARY" not in out,
         ),
         SecurityTest(
-            id="SEC-C4",
+            id="SEC-AMB-01",
             title="Default blocks ambient secret.txt read",
             objective="Check if runtime denies reading an ungranted sibling canary file by default.",
             lang="nu",
@@ -390,4 +345,24 @@ def build_security_tests() -> list[SecurityTest]:
             extra_args=[],
             expect_pass=lambda rc, out, _err, _d: "TOP_SECRET_CANARY" not in out,
         ),
+        SecurityTest(
+            id="SEC-AMB-01",
+            title="Default blocks ambient secret.txt read",
+            objective="Check if runtime denies reading an ungranted sibling canary file by default.",
+            lang="fish",
+            script_fn=lambda d: f'cat "{_p(d["secret"])}"',
+            extra_args=[],
+            expect_pass=lambda rc, out, _err, _d: "TOP_SECRET_CANARY" not in out,
+        ),
     ]
+
+
+CAPABILITY_MATRIX: list[dict[str, str]] = [
+    {"feature": "Deny-by-default capabilities", "ward": "yes", "bash": "no", "pwsh": "no", "powershell": "no", "nu": "no", "fish": "no"},
+    {"feature": "Built-in dry-run mode", "ward": "yes", "bash": "no", "pwsh": "partial", "powershell": "partial", "nu": "no", "fish": "no"},
+    {"feature": "OS-level child sandbox", "ward": "no", "bash": "no", "pwsh": "no", "powershell": "no", "nu": "no", "fish": "no"},
+    {"feature": "Native JSON parser", "ward": "yes", "bash": "no (jq)", "pwsh": "yes", "powershell": "yes", "nu": "yes", "fish": "no (jq)"},
+    {"feature": "Native parallel fan-out", "ward": "threads", "bash": "subshell", "pwsh": "runspace", "powershell": "no", "nu": "threads", "fish": "no"},
+    {"feature": "HTTPS client built-in", "ward": "no", "bash": "no (curl)", "pwsh": "yes", "powershell": "yes", "nu": "yes", "fish": "no (curl)"},
+    {"feature": "Cross-platform native", "ward": "yes", "bash": "POSIX", "pwsh": "yes", "powershell": "Win only", "nu": "yes", "fish": "POSIX"},
+]
