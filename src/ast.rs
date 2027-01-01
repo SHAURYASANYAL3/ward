@@ -170,6 +170,7 @@ pub enum UnOp {
 #[derive(Clone, Debug)]
 pub enum Expr {
     Int(i64, Span),
+    Float(f64, Span),
     Bool(bool, Span),
     Str(String, Span),
     Null(Span),
@@ -213,6 +214,7 @@ impl Expr {
     pub fn span(&self) -> Span {
         match self {
             Expr::Int(_, s)
+            | Expr::Float(_, s)
             | Expr::Bool(_, s)
             | Expr::Str(_, s)
             | Expr::Null(s)

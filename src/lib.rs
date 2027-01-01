@@ -8,6 +8,7 @@ pub mod lexer;
 pub mod lint;
 pub mod modules;
 pub mod parser;
+pub mod regex;
 pub mod sandbox;
 pub mod shell;
 pub mod vm;

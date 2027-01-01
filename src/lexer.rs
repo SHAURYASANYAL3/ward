@@ -1,6 +1,6 @@
 use crate::ast::{Span, WardError};
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq)]
 pub enum TokenKind {
     // Keywords
     Allow,
@@ -24,6 +24,7 @@ pub enum TokenKind {
     // Literals & identifiers
     Ident(String),
     Int(i64),
+    Float(f64),
     Str(String),
 
     // Punctuation
@@ -237,25 +238,73 @@ pub fn tokenize(src: &str) -> Result<Vec<Token>, WardError> {
             continue;
         }
 
-        // Integer literal
+        // Integer or floating-point literal
         if ch.is_ascii_digit() {
             let start = i;
             while i < chars.len() && chars[i].is_ascii_digit() {
                 i += 1;
                 col += 1;
             }
+            let mut is_float = false;
+            if chars.get(i) == Some(&'.') && chars.get(i + 1).is_some_and(|c| c.is_ascii_digit()) {
+                is_float = true;
+                i += 1;
+                col += 1;
+                while i < chars.len() && chars[i].is_ascii_digit() {
+                    i += 1;
+                    col += 1;
+                }
+            }
+            if matches!(chars.get(i), Some('e' | 'E')) {
+                is_float = true;
+                i += 1;
+                col += 1;
+                if matches!(chars.get(i), Some('+' | '-')) {
+                    i += 1;
+                    col += 1;
+                }
+                let exp_start = i;
+                while i < chars.len() && chars[i].is_ascii_digit() {
+                    i += 1;
+                    col += 1;
+                }
+                if i == exp_start {
+                    return Err(WardError::new(
+                        span,
+                        "lex",
+                        "invalid float exponent: expected digits",
+                    ));
+                }
+            }
             let num_str: String = chars[start..i].iter().collect();
-            let val = num_str.parse::<i64>().map_err(|_| {
-                WardError::new(
+            if is_float {
+                let val = num_str.parse::<f64>().map_err(|_| {
+                    WardError::new(span, "lex", format!("invalid float literal: {}", num_str))
+                })?;
+                if !val.is_finite() {
+                    return Err(WardError::new(
+                        span,
+                        "lex",
+                        format!("float literal overflow: {}", num_str),
+                    ));
+                }
+                tokens.push(Token {
+                    kind: TokenKind::Float(val),
                     span,
-                    "lex",
-                    format!("integer literal overflow: {}", num_str),
-                )
-            })?;
-            tokens.push(Token {
-                kind: TokenKind::Int(val),
-                span,
-            });
+                });
+            } else {
+                let val = num_str.parse::<i64>().map_err(|_| {
+                    WardError::new(
+                        span,
+                        "lex",
+                        format!("integer literal overflow: {}", num_str),
+                    )
+                })?;
+                tokens.push(Token {
+                    kind: TokenKind::Int(val),
+                    span,
+                });
+            }
             continue;
         }
 

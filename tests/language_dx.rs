@@ -174,3 +174,89 @@ fn stale_appcontainer_journal_cleanup_removes_dead_pid_entry() {
     assert!(cleaned >= 1, "expected >= 1 cleaned journal, got {cleaned}");
     assert!(!jfile.exists(), "stale journal should be removed");
 }
+
+#[test]
+fn float_literals_and_scientific_notation() {
+    let dir = temp_dir("float_literals");
+    let script = dir.join("floats.ward");
+    fs::write(
+        &script,
+        r#"let a = 3.5
+let b = 1.5e1
+let c = 2.5e-1
+let d = -0.5
+print(a + c)
+print(b == 15)
+print(a > d)
+print(d + 1.0)
+print(json.stringify(a))
+"#,
+    )
+    .unwrap();
+    let res = Command::new(ward_bin())
+        .args(["run", script.to_str().unwrap()])
+        .output()
+        .unwrap();
+    let stdout = String::from_utf8_lossy(&res.stdout);
+    let stderr = String::from_utf8_lossy(&res.stderr);
+    assert!(res.status.success(), "stderr: {stderr}");
+    let lines: Vec<&str> = stdout.lines().collect();
+    assert_eq!(lines, vec!["3.75", "true", "true", "0.5", "3.5"]);
+
+    // Overflowing float literal must fail lexing.
+    let bad = Command::new(ward_bin())
+        .args(["eval", "let x = 1e999"])
+        .output()
+        .unwrap();
+    assert!(!bad.status.success());
+    let bad_err = String::from_utf8_lossy(&bad.stderr);
+    assert!(bad_err.contains("overflow"), "stderr: {bad_err}");
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn native_regex_builtins() {
+    let dir = temp_dir("regex_builtins");
+    let script = dir.join("re.ward");
+    fs::write(
+        &script,
+        r##"print(regex.match("^v[0-9]+\\.[0-9]+$", "v12.3"))
+print(regex.match("^v[0-9]+$", "v12.3"))
+print(regex.find("\\d+", "port=8080, backup=9090"))
+print(regex.find("\\d+", "none"))
+print(regex.find_all("(cat|dog)s?", "cat, dogs, bird").join(","))
+print(regex.replace("\\d+", "a1b22c3", "#"))
+"##,
+    )
+    .unwrap();
+    let res = Command::new(ward_bin())
+        .args(["run", script.to_str().unwrap()])
+        .output()
+        .unwrap();
+    let stdout = String::from_utf8_lossy(&res.stdout);
+    let stderr = String::from_utf8_lossy(&res.stderr);
+    assert!(res.status.success(), "stderr: {stderr}");
+    let lines: Vec<&str> = stdout.lines().collect();
+    assert_eq!(
+        lines,
+        vec!["true", "false", "8080", "null", "cat,dogs", "a#b#c#"]
+    );
+
+    // Invalid regex error should be catchable as [regex].
+    let bad = Command::new(ward_bin())
+        .args([
+            "eval",
+            "try { regex.match(\"[z-a]\", \"x\") } catch e { print(e) }",
+        ])
+        .output()
+        .unwrap();
+    assert!(bad.status.success());
+    assert!(
+        String::from_utf8_lossy(&bad.stdout).contains("invalid range"),
+        "stdout: {}",
+        String::from_utf8_lossy(&bad.stdout)
+    );
+
+    let _ = fs::remove_dir_all(&dir);
+}

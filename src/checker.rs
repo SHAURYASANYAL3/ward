@@ -272,7 +272,10 @@ impl<'a> CheckCtx<'a> {
                     "len" | "exit" | "json.parse" | "json.stringify" | "which" | "path.dirname"
                     | "path.basename" | "path.ext" | "path.abs" | "time.sleep"
                     | "crypto.sha256" => self.require_arity(callee, args.len(), 1, *span),
-                    "path.join" => self.require_arity(callee, args.len(), 2, *span),
+                    "path.join" | "regex.match" | "regex.find" | "regex.find_all" => {
+                        self.require_arity(callee, args.len(), 2, *span)
+                    }
+                    "regex.replace" => self.require_arity(callee, args.len(), 3, *span),
                     "fs.read" | "fs.list" | "fs.exists" | "fs.stat" => {
                         self.require_arity(callee, args.len(), 1, *span)?;
                         if !self.has_fs_read {
@@ -499,6 +502,7 @@ impl<'a> CheckCtx<'a> {
                 }
             }
             Expr::Int(_, _)
+            | Expr::Float(_, _)
             | Expr::Bool(_, _)
             | Expr::Str(_, _)
             | Expr::Null(_)

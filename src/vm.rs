@@ -11,6 +11,7 @@ use crate::ast::{BinOp, Expr, Program, Stmt, UnOp, WardError};
 use crate::crypto;
 use crate::effects::Effects;
 use crate::json;
+use crate::regex;
 
 const MAX_STEPS: u64 = 5_000_000;
 const MAX_CALL_DEPTH: usize = 64;
@@ -140,6 +141,10 @@ enum Builtin {
     TimeNow,
     TimeSleep,
     CryptoSha256,
+    RegexMatch,
+    RegexFind,
+    RegexFindAll,
+    RegexReplace,
     ProcList,
     ProcKill,
     ParMap,
@@ -526,6 +531,10 @@ impl<'c> FnBuilder<'c> {
                 self.emit(Op::Const(Value::Int(*n)));
                 Ok(())
             }
+            Expr::Float(n, _) => {
+                self.emit(Op::Const(Value::Float(*n)));
+                Ok(())
+            }
             Expr::Bool(b, _) => {
                 self.emit(Op::Const(Value::Bool(*b)));
                 Ok(())
@@ -708,6 +717,10 @@ impl<'c> FnBuilder<'c> {
                     "time.now" => Some(Builtin::TimeNow),
                     "time.sleep" => Some(Builtin::TimeSleep),
                     "crypto.sha256" => Some(Builtin::CryptoSha256),
+                    "regex.match" => Some(Builtin::RegexMatch),
+                    "regex.find" => Some(Builtin::RegexFind),
+                    "regex.find_all" => Some(Builtin::RegexFindAll),
+                    "regex.replace" => Some(Builtin::RegexReplace),
                     "proc.list" => Some(Builtin::ProcList),
                     "proc.kill" => Some(Builtin::ProcKill),
                     "par.map" => Some(Builtin::ParMap),
@@ -2088,6 +2101,43 @@ fn call_builtin(b: Builtin, args: Vec<Value>, effects: &Effects) -> Result<Value
             Ok(Value::Null)
         }
         Builtin::CryptoSha256 => Ok(Value::Str(crypto::sha256_hex(expect_str(&args[0])?))),
+        Builtin::RegexMatch => {
+            let pat = expect_str(&args[0])?;
+            let text = expect_str(&args[1])?;
+            let re = regex::Regex::compile(pat).map_err(|e| WardError::runtime("regex", e))?;
+            Ok(Value::Bool(re.is_match(text)))
+        }
+        Builtin::RegexFind => {
+            let pat = expect_str(&args[0])?;
+            let text = expect_str(&args[1])?;
+            let re = regex::Regex::compile(pat).map_err(|e| WardError::runtime("regex", e))?;
+            Ok(match re.find(text) {
+                Some(s) => Value::Str(s),
+                None => Value::Null,
+            })
+        }
+        Builtin::RegexFindAll => {
+            let pat = expect_str(&args[0])?;
+            let text = expect_str(&args[1])?;
+            let re = regex::Regex::compile(pat).map_err(|e| WardError::runtime("regex", e))?;
+            Ok(Value::List(
+                re.find_all(text).into_iter().map(Value::Str).collect(),
+            ))
+        }
+        Builtin::RegexReplace => {
+            let pat = expect_str(&args[0])?;
+            let text = expect_str(&args[1])?;
+            let repl = expect_str(&args[2])?;
+            let re = regex::Regex::compile(pat).map_err(|e| WardError::runtime("regex", e))?;
+            let out = re.replace_all(text, repl);
+            if out.len() > MAX_STRING_BYTES {
+                return Err(WardError::runtime(
+                    "limit",
+                    format!("string result exceeds limit ({} bytes)", MAX_STRING_BYTES),
+                ));
+            }
+            Ok(Value::Str(out))
+        }
         Builtin::ProcList => {
             let procs = effects.proc_list()?;
             let items = procs

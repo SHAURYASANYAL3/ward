@@ -223,11 +223,59 @@ fn common_prefix(items: &[String]) -> String {
     prefix.into_iter().collect()
 }
 
+/// Approximate terminal cell width for a Unicode scalar value.
+/// Returns 0 for zero-width/combining marks, 2 for East Asian Wide/Fullwidth
+/// and common emoji blocks, and 1 for everything else.
+fn char_display_width(c: char) -> usize {
+    let cp = c as u32;
+    if c.is_control()
+        || matches!(
+            cp,
+            0x0300..=0x036F // Combining Diacritical Marks
+                | 0x1AB0..=0x1AFF // Combining Diacritical Marks Extended
+                | 0x1DC0..=0x1DFF // Combining Diacritical Marks Supplement
+                | 0x200B..=0x200F // Zero-width spaces/joiners & bidi marks
+                | 0x20D0..=0x20FF // Combining Diacritical Marks for Symbols
+                | 0xFE00..=0xFE0F // Variation Selectors
+                | 0xFE20..=0xFE2F // Combining Half Marks
+                | 0xE0100..=0xE01EF // Variation Selectors Supplement
+        )
+    {
+        return 0;
+    }
+    if matches!(
+        cp,
+        0x1100..=0x115F // Hangul Jamo
+            | 0x2329..=0x232A
+            | 0x2E80..=0x303E // CJK Radicals..Symbols
+            | 0x3040..=0xA4CF // Hiragana..Yi
+            | 0xAC00..=0xD7A3 // Hangul Syllables
+            | 0xF900..=0xFAFF // CJK Compatibility Ideographs
+            | 0xFE10..=0xFE19
+            | 0xFE30..=0xFE6F
+            | 0xFF01..=0xFF60 // Fullwidth Forms
+            | 0xFFE0..=0xFFE6
+            | 0x1F300..=0x1F64F // Misc Symbols & Pictographs, Emoticons
+            | 0x1F680..=0x1F6FF // Transport & Map
+            | 0x1F900..=0x1F9FF // Supplemental Symbols & Pictographs
+            | 0x1FA00..=0x1FAFF // Symbols & Pictographs Extended-A
+            | 0x20000..=0x2FFFD // CJK Ext B..F
+            | 0x30000..=0x3FFFD // CJK Ext G+
+    ) {
+        return 2;
+    }
+    1
+}
+
+fn slice_display_width(chars: &[char]) -> usize {
+    chars.iter().copied().map(char_display_width).sum()
+}
+
 fn redraw_line(prompt: &str, buf: &[char], cursor: usize) {
     let text: String = buf.iter().collect();
     let mut out = io::stdout();
     let _ = write!(out, "\r\x1b[2K{prompt}{text}");
-    let back = buf.len().saturating_sub(cursor);
+    let back = slice_display_width(&buf[cursor.min(buf.len())..]);
     if back > 0 {
         let _ = write!(out, "\x1b[{back}D");
     }
@@ -905,5 +953,26 @@ fn main() {
             eprintln!("error: {}", msg);
             process::exit(1);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn display_width_handles_ascii_cjk_emoji_and_combining() {
+        assert_eq!(char_display_width('a'), 1);
+        assert_eq!(char_display_width('中'), 2);
+        assert_eq!(char_display_width('Ａ'), 2);
+        assert_eq!(char_display_width('😀'), 2);
+        assert_eq!(char_display_width('\u{0301}'), 0); // combining acute accent
+        assert_eq!(char_display_width('\u{FE0F}'), 0); // variation selector-16
+        assert_eq!(char_display_width('\u{200D}'), 0); // ZWJ
+
+        let s: Vec<char> = "hi中文😀e\u{0301}".chars().collect();
+        // h(1) i(1) 中(2) 文(2) 😀(2) e(1) ́(0) = 9
+        assert_eq!(slice_display_width(&s), 9);
+        assert_eq!(slice_display_width(&s[2..]), 7);
     }
 }

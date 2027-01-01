@@ -3,15 +3,15 @@
 Every item below is backed by direct inspection of `src/` or live test execution.
 
 ## Language & Data Types
-- **Floating-point JSON numbers** (*Supported*): `json.parse` and `json.stringify` support finite IEEE 754 `f64` floats (including scientific notation) via `Value::Float(f64)`, with VM arithmetic and comparison (`src/json.rs`, `src/vm.rs`). Ward syntax itself still uses integer literals.
+- **Floating-point literals & JSON numbers** (*Supported*): Ward syntax supports decimal and scientific-notation float literals (e.g. `3.14`, `1e5`, `2.5e-3`) and `json.parse`/`json.stringify` support finite IEEE 754 `f64` floats via `Value::Float(f64)` (`src/lexer.rs`, `src/json.rs`, `src/vm.rs`).
 - **No shell-string execution or raw command piping syntax** (*Known limitation*): Ward intentionally rejects raw `sh -c`/`cmd /c` strings to prevent command injection; commands take typed arg arrays via `exec(bin, [args...])`.
-- **No native regex engine** (*Not implemented*): text matching uses literal methods (`.contains`, `.starts_with`, `.ends_with`, `.replace`) and `*`/`?` globbing (`fs.glob`).
-- **No module/import system** (*Not implemented*): scripts are single-file programs.
+- **Native regex engine** (*Supported, bounded subset*): `src/regex.rs` implements a linear-time Thompson NFA (zero ReDoS risk) exposed as `regex.match`, `regex.find`, `regex.find_all`, and `regex.replace`. Supports literals, `.`, character classes, `\d`/`\w`/`\s` escapes, `*`/`+`/`?`, `|`, `(...)`, and `^`/`$`. Backreferences, lookarounds, and `{m,n}` repetition are not implemented.
+- **Local modules vs. package registry** (*Partially implemented*): local `import "path.ward"` works (`src/modules.rs`) with cycle detection and `allow` hoisting. There is no package manager or hosted registry.
 - **Immutability semantics on `.push`** (*Known limitation*): `list.push(x)` returns a new list rather than mutating in place (`src/vm.rs`).
 
 ## Networking & Standard Library
 - **No HTTPS / TLS in `http.get`** (*Not implemented*): `http.get` uses plain `http://` over `std::net::TcpStream` with a 15 s timeout and 4 MB response cap (`src/effects.rs`). `https://` returns an explicit error to keep zero external crates.
-- **No PowerShell WMI / EventLog / ActiveDirectory cmdlets** (*Not implemented*).
+- **No PowerShell WMI / EventLog / ActiveDirectory cmdlets or `.NET`/COM interop** (*Not implemented*).
 
 ## Concurrency & Resource Management
 - **Isolated worker globals** (*Known limitation*): `par.map` / `par.filter` workers run against a snapshot of top-level globals; mutations inside workers do not write back to the parent (`src/vm.rs`).
@@ -19,7 +19,7 @@ Every item below is backed by direct inspection of `src/` or live test execution
 - **Child-process capability boundary** (*Known limitation*): once `allow exec("python")` is granted, the child binary runs with the OS user's permissions by default; on Windows, Job Objects (`KILL_ON_JOB_CLOSE`) are always active and AppContainer isolation is opt-in via `--appcontainer` (with crash-recovery journals in `%TEMP%\ward-appcontainer-journals` that revoke orphaned ACEs and profiles on the next AppContainer spawn). Linux Landlock/seccomp and macOS Seatbelt are not implemented yet. No external security audit has been performed.
 
 ## Interactive Shell / REPL
-- **Raw-mode line editing & streaming pipes** (*Supported on Windows*): `ward` / `ward repl` enables Windows raw console input (`ReadConsoleInputW`) when stdin/stdout are TTYs, supporting `Tab` live completion, `Ctrl+R` reverse incremental history search, `Up`/`Down` history navigation, `Left`/`Right`/`Home`/`End`, `Backspace`/`Delete`, `Ctrl+C`, `Ctrl+D`, and `Ctrl+L` (`src/win_sandbox.rs`, `src/main.rs`). Console mode is restored via RAII before running child commands. External-only multi-stage pipelines stream through kernel OS pipes (`src/shell.rs`); pipelines containing in-process builtins still buffer between stages. Persistent history (`~/.ward_history`), background jobs (`&`, `jobs`, `fg`, `kill`, `wait`), and Windows `SetConsoleCtrlHandler` Ctrl+C forwarding are implemented. Non-Windows raw-mode line editing is not implemented yet (falls back to `read_line()`).
+- **Raw-mode line editing & streaming pipes** (*Supported on Windows*): `ward` / `ward repl` enables Windows raw console input (`ReadConsoleInputW`) when stdin/stdout are TTYs, supporting `Tab` live completion, `Ctrl+R` reverse incremental history search, `Up`/`Down` history navigation, `Left`/`Right`/`Home`/`End`, `Backspace`/`Delete`, `Ctrl+C`, `Ctrl+D`, and `Ctrl+L` (`src/win_sandbox.rs`, `src/main.rs`). Cursor repositioning uses approximate terminal display width (`char_display_width`) for CJK, fullwidth, emoji, and combining marks (ZWJ emoji sequences are still summed per scalar). Console mode is restored via RAII before running child commands. External-only multi-stage pipelines stream through kernel OS pipes (`src/shell.rs`); pipelines containing in-process builtins still buffer between stages. Persistent history (`~/.ward_history`), background jobs (`&`, `jobs`, `fg`, `kill`, `wait`), and Windows `SetConsoleCtrlHandler` Ctrl+C forwarding are implemented. Non-Windows raw-mode line editing is not implemented yet (falls back to `read_line()`).
 
 ## Platform Coverage & Testing
 - **Linux and macOS runtime validation** (*Not tested*): all live tests and USLBS runs so far executed on Windows 11 Pro 10.0.26300 only. `.github/workflows/ci.yml` covers `ubuntu-latest` and `macos-latest` once pushed to GitHub.

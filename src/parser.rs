@@ -500,6 +500,7 @@ impl Parser {
                                 | "path"
                                 | "time"
                                 | "crypto"
+                                | "regex"
                                 | "par"
                                 | "proc"
                         ) {
@@ -557,6 +558,10 @@ impl Parser {
             TokenKind::Int(n) => {
                 self.advance();
                 Ok(Expr::Int(n, tok.span))
+            }
+            TokenKind::Float(n) => {
+                self.advance();
+                Ok(Expr::Float(n, tok.span))
             }
             TokenKind::True => {
                 self.advance();

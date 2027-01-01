@@ -9,7 +9,8 @@
 A capability-based automation scripting language and bytecode VM written in pure Rust `std` — built for explicit permissions, dry-run inspection, and predictable execution.
 
 [![CI](https://github.com/SHAURYASANYAL3/ward/actions/workflows/ci.yml/badge.svg)](https://github.com/SHAURYASANYAL3/ward/actions/workflows/ci.yml)
-![Version](https://img.shields.io/badge/version-0.6.0-2563eb)
+![Version](https://img.shields.io/badge/version-0.7.0-2563eb)
+![License](https://img.shields.io/badge/license-MIT-16a34a)
 ![Dependencies](https://img.shields.io/badge/cargo%20deps-0%20(std%20only)-16a34a)
 ![CI Matrix](https://img.shields.io/badge/CI-Windows%20%7C%20Linux%20%7C%20macOS-0f172a)
 
@@ -368,7 +369,7 @@ ward/
 3. Changes touching `src/effects.rs`, capability checks, or `par.*` isolation require corresponding regression tests.
 
 > [!NOTE]
-> **Missing governance files (recommended additions):** `LICENSE`, `SECURITY.md`, and `CONTRIBUTING.md` are not yet present in the repository. Until `SECURITY.md` is added, please avoid posting sensitive exploit details in public issues.
+> Ward is MIT-licensed; see [LICENSE](LICENSE) and [CONTRIBUTING.md](CONTRIBUTING.md). Please avoid posting sensitive exploit details in public issues until a `SECURITY.md` policy is added.
 
 ---
 
@@ -392,7 +393,7 @@ ward/
 
 ## License
 
-No `LICENSE` file is currently committed to this repository. All rights remain reserved by the author until a license (e.g., Apache-2.0 or MIT) is explicitly added.
+MIT License — see [LICENSE](LICENSE). Copyright (c) 2026-2027 Shaurya Sanyal.
 
 ## Acknowledgements
 

@@ -271,6 +271,11 @@ fn lint_expr(expr: &Expr, called_fns: &mut HashSet<String>) {
             lint_expr(left, called_fns);
             lint_expr(right, called_fns);
         }
-        Expr::Int(_, _) | Expr::Bool(_, _) | Expr::Str(_, _) | Expr::Null(_) | Expr::Var(_, _) => {}
+        Expr::Int(_, _)
+        | Expr::Float(_, _)
+        | Expr::Bool(_, _)
+        | Expr::Str(_, _)
+        | Expr::Null(_)
+        | Expr::Var(_, _) => {}
     }
 }
