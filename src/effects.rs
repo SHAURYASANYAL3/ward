@@ -825,6 +825,8 @@ impl Effects {
                 cmd.env(key, val);
             }
         }
+        cmd.env("PYTHONIOENCODING", "utf-8");
+        cmd.env("PYTHONUTF8", "1");
         for key in &self.env_pass {
             if let Ok(val) = env::var(key) {
                 cmd.env(key, val);
@@ -955,9 +957,18 @@ impl Effects {
                 env_vars.push((key.to_string(), val));
             }
         }
+        env_vars.push(("PYTHONIOENCODING".to_string(), "utf-8".to_string()));
+        env_vars.push(("PYTHONUTF8".to_string(), "1".to_string()));
         for key in &self.env_pass {
             if let Ok(val) = env::var(key) {
-                env_vars.push((key.clone(), val));
+                if let Some((_, existing)) = env_vars
+                    .iter_mut()
+                    .find(|(k, _)| k.eq_ignore_ascii_case(key))
+                {
+                    *existing = val;
+                } else {
+                    env_vars.push((key.clone(), val));
+                }
             }
         }
         let allow_net = !self.net_get.is_empty();

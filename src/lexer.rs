@@ -63,6 +63,7 @@ pub struct Token {
 }
 
 pub fn tokenize(src: &str) -> Result<Vec<Token>, WardError> {
+    let src = src.trim_start_matches('\u{feff}');
     let chars: Vec<char> = src.chars().collect();
     let mut i = 0;
     let mut line = 1usize;

@@ -83,6 +83,32 @@ unsafe extern "system" {
     fn GetStdHandle(std_handle: u32) -> *mut c_void;
     fn GetConsoleMode(handle: *mut c_void, mode: *mut u32) -> i32;
     fn SetConsoleMode(handle: *mut c_void, mode: u32) -> i32;
+    fn SetConsoleCtrlHandler(
+        handler: Option<unsafe extern "system" fn(ctrl_type: u32) -> i32>,
+        add: i32,
+    ) -> i32;
+}
+
+#[cfg(windows)]
+const CTRL_C_EVENT: u32 = 0;
+
+#[cfg(windows)]
+unsafe extern "system" fn repl_ctrl_c_handler(ctrl_type: u32) -> i32 {
+    if ctrl_type == CTRL_C_EVENT {
+        // Let foreground console children receive Ctrl+C while keeping the Ward REPL alive.
+        1
+    } else {
+        0
+    }
+}
+
+/// Installs a console Ctrl+C handler so interactive REPL sessions survive Ctrl+C
+/// while foreground child processes receive it normally.
+pub fn install_ctrl_c_handler() {
+    #[cfg(windows)]
+    unsafe {
+        let _ = SetConsoleCtrlHandler(Some(repl_ctrl_c_handler), 1);
+    }
 }
 
 /// RAII handle for a Windows Job Object configured with `KILL_ON_JOB_CLOSE`.
@@ -443,6 +469,7 @@ fn quote_windows_arg(arg: &str) -> String {
 struct AclGuard {
     path_wide: Vec<u16>,
     sid: *mut c_void,
+    inheritance: u32,
 }
 
 #[cfg(windows)]
@@ -457,6 +484,11 @@ impl AclGuard {
             FILE_GENERIC_READ | FILE_GENERIC_WRITE | FILE_GENERIC_EXECUTE | DELETE_ACCESS
         } else {
             FILE_GENERIC_READ | FILE_GENERIC_EXECUTE
+        };
+        let inheritance = if path.is_dir() {
+            SUB_CONTAINERS_AND_OBJECTS_INHERIT
+        } else {
+            0
         };
         let mut old_dacl: *mut c_void = null_mut();
         let mut sd: *mut c_void = null_mut();
@@ -478,7 +510,7 @@ impl AclGuard {
         let ea = ExplicitAccessW {
             grf_access_permissions: access,
             grf_access_mode: GRANT_ACCESS,
-            grf_inheritance: SUB_CONTAINERS_AND_OBJECTS_INHERIT,
+            grf_inheritance: inheritance,
             trustee: TrusteeW {
                 p_multiple_trustee: null_mut(),
                 multiple_trustee_operation: 0,
@@ -513,7 +545,11 @@ impl AclGuard {
         if rc3 != 0 {
             return None;
         }
-        Some(Self { path_wide, sid })
+        Some(Self {
+            path_wide,
+            sid,
+            inheritance,
+        })
     }
 }
 
@@ -540,7 +576,7 @@ impl Drop for AclGuard {
         let ea = ExplicitAccessW {
             grf_access_permissions: 0,
             grf_access_mode: REVOKE_ACCESS,
-            grf_inheritance: SUB_CONTAINERS_AND_OBJECTS_INHERIT,
+            grf_inheritance: self.inheritance,
             trustee: TrusteeW {
                 p_multiple_trustee: null_mut(),
                 multiple_trustee_operation: 0,
@@ -816,6 +852,14 @@ pub fn spawn_in_appcontainer(
     } else {
         bin.to_string()
     };
+
+    // Allow self-contained binaries (e.g. PyInstaller EXEs like yt-dlp) to read their own image.
+    let bin_path = std::path::Path::new(&resolved_bin);
+    if bin_path.is_file() {
+        if let Some(g) = AclGuard::grant(bin_path, app_sid, false) {
+            acl_guards.push(g);
+        }
+    }
 
     // Build command line and minimal UTF-16 environment block (always double-NUL terminated).
     let mut cmdline_parts = vec![quote_windows_arg(&resolved_bin)];

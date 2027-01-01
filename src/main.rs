@@ -202,6 +202,7 @@ fn print_repl_banner(color: bool) {
 }
 
 fn run_repl() -> Result<i32, String> {
+    win_sandbox::install_ctrl_c_handler();
     let color = use_color();
     print_repl_banner(color);
     let mut sh = shell::ShellState::new(color);

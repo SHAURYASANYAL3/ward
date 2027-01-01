@@ -509,3 +509,236 @@ fn appcontainer_isolates_exec_child_from_ungranted_files() {
 
     let _ = fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn bom_stripped_in_eval_stdin_files_imports_and_fmt() {
+    let dir = temp_dir("bom_strip");
+
+    // 1. Piping BOM-prefixed source into `ward eval -`
+    let mut child = Command::new(ward_bin())
+        .args(["eval", "-"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    child
+        .stdin
+        .as_mut()
+        .unwrap()
+        .write_all("\u{feff}print(\"bom-ok\")\n".as_bytes())
+        .unwrap();
+    let res = child.wait_with_output().unwrap();
+    assert!(
+        res.status.success(),
+        "eval - with BOM failed: stderr={}",
+        String::from_utf8_lossy(&res.stderr)
+    );
+    assert_eq!(String::from_utf8_lossy(&res.stdout).trim(), "bom-ok");
+
+    // 2. BOM-tagged helper and main .ward files with `allow` and `import`
+    let helper = dir.join("helper.ward");
+    let main_f = dir.join("main.ward");
+    fs::write(
+        &helper,
+        "\u{feff}fn tag() {\n  return \"imported-bom\"\n}\n",
+    )
+    .unwrap();
+    fs::write(
+        &main_f,
+        "\u{feff}import \"./helper.ward\"\nallow fs.read(\".\")\nprint(tag())\n",
+    )
+    .unwrap();
+    let chk = run_ward(&["check", main_f.to_str().unwrap()], &dir);
+    assert!(
+        chk.status.success(),
+        "check BOM file failed: stderr={}",
+        String::from_utf8_lossy(&chk.stderr)
+    );
+    let run = run_ward(
+        &["run", "--allow-fs-read", ".", main_f.to_str().unwrap()],
+        &dir,
+    );
+    assert!(
+        run.status.success(),
+        "run BOM file failed: stderr={}",
+        String::from_utf8_lossy(&run.stderr)
+    );
+    assert_eq!(String::from_utf8_lossy(&run.stdout).trim(), "imported-bom");
+
+    // `fmt` operates on a single file (does not expand `import`), so test BOM-tagged helper.ward.
+    let fmt_res = run_ward(&["fmt", helper.to_str().unwrap()], &dir);
+    assert!(
+        fmt_res.status.success(),
+        "fmt BOM file failed: stderr={}",
+        String::from_utf8_lossy(&fmt_res.stderr)
+    );
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn utf8_defaults_for_child_env_and_unicode_paths() {
+    let dir = temp_dir("utf8_e2e");
+    let has_py = Command::new("python")
+        .arg("--version")
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()
+        .is_ok_and(|s| s.success());
+    if has_py {
+        let code = "allow exec(\"python\")\nlet r = exec(\"python\", [\"-c\", \"import os; print(os.environ.get('PYTHONIOENCODING'), os.environ.get('PYTHONUTF8'), 'привет 日本語 ？')\"])\nprint(r.stdout.trim())\n";
+        let res = run_ward(&["eval", "--allow-exec", "python", code], &dir);
+        assert!(
+            res.status.success(),
+            "stderr={}",
+            String::from_utf8_lossy(&res.stderr)
+        );
+        let out = String::from_utf8_lossy(&res.stdout);
+        assert!(
+            out.contains("utf-8 1 привет 日本語 ？"),
+            "unexpected utf8 child output: {out}"
+        );
+    }
+
+    // Unicode filename with Cyrillic, CJK, brackets, and fullwidth question mark.
+    let uni_name = "clip [videoId] привет 日本語 ？.txt";
+    let uni_path = dir.join(uni_name);
+    fs::write(&uni_path, "unicode-ok").unwrap();
+    let repl_out = run_repl(&format!("cat \"{uni_name}\"\nexit\n"), &dir);
+    assert!(
+        repl_out.status.success(),
+        "stderr={}",
+        String::from_utf8_lossy(&repl_out.stderr)
+    );
+    assert!(
+        String::from_utf8_lossy(&repl_out.stdout).contains("unicode-ok"),
+        "stdout={}",
+        String::from_utf8_lossy(&repl_out.stdout)
+    );
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn repl_exact_argv_quoting_and_literal_brackets() {
+    let dir = temp_dir("exact_argv");
+    let has_py = Command::new("python")
+        .arg("--version")
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()
+        .is_ok_and(|s| s.success());
+    if !has_py {
+        return;
+    }
+
+    let script = concat!(
+        "python -c \"import sys, json; print(json.dumps(sys.argv[1:]))\" --print \"%(id)s | %(title)s\" -vf \"select='eq(n,0)+gt(scene,0.3)'\" \"clip [abc123] ？.mp4\"\n",
+        "exit\n"
+    );
+    let res = run_repl(script, &dir);
+    let stdout = String::from_utf8_lossy(&res.stdout);
+    let stderr = String::from_utf8_lossy(&res.stderr);
+    assert!(res.status.success(), "stderr: {stderr}");
+    assert!(
+        stdout.contains(r#""%(id)s | %(title)s""#),
+        "yt-dlp format mangled: {stdout}"
+    );
+    assert!(
+        stdout.contains(r#""select='eq(n,0)+gt(scene,0.3)'""#),
+        "ffmpeg filter mangled: {stdout}"
+    );
+    assert!(
+        stdout.contains(r#""clip [abc123] \uff1f.mp4""#)
+            || stdout.contains(r#""clip [abc123] ？.mp4""#),
+        "bracket/unicode filename mangled: {stdout}"
+    );
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn repl_streaming_redirection_large_output() {
+    let dir = temp_dir("stream_redir");
+    let has_py = Command::new("python")
+        .arg("--version")
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()
+        .is_ok_and(|s| s.success());
+    if !has_py {
+        return;
+    }
+    let log_file = dir.join("stream.log");
+    let script = format!(
+        "python -c \"import sys; chunk='A'*1024; [sys.stdout.write(chunk) for _ in range(1536)]; sys.stdout.flush(); sys.stderr.write('ERR_END\\n')\" > \"{}\" 2>&1\nexit\n",
+        log_file.display()
+    );
+    let res = run_repl(&script, &dir);
+    assert!(
+        res.status.success(),
+        "stderr={}",
+        String::from_utf8_lossy(&res.stderr)
+    );
+    let meta = fs::metadata(&log_file).unwrap();
+    assert!(
+        meta.len() >= 1536 * 1024,
+        "expected >= 1.5 MB streamed output, got {} bytes",
+        meta.len()
+    );
+    let tail = fs::read_to_string(&log_file).unwrap();
+    assert!(tail.ends_with("ERR_END\r\n") || tail.ends_with("ERR_END\n"));
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn repl_background_jobs_and_persistent_history() {
+    let dir = temp_dir("jobs_hist");
+    let home = dir.join("fake_home");
+    fs::create_dir_all(&home).unwrap();
+    let has_py = Command::new("python")
+        .arg("--version")
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()
+        .is_ok_and(|s| s.success());
+    if !has_py {
+        return;
+    }
+
+    let script = "\
+python -c \"import time; time.sleep(0.5)\" &
+jobs
+wait
+echo hist_marker_unique
+exit
+";
+    let mut child = Command::new(ward_bin())
+        .arg("repl")
+        .env("NO_COLOR", "1")
+        .env("USERPROFILE", &home)
+        .env("HOME", &home)
+        .current_dir(&dir)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    child
+        .stdin
+        .as_mut()
+        .unwrap()
+        .write_all(script.as_bytes())
+        .unwrap();
+    let res = child.wait_with_output().unwrap();
+    let stdout = String::from_utf8_lossy(&res.stdout);
+    let stderr = String::from_utf8_lossy(&res.stderr);
+    assert!(res.status.success(), "stderr: {stderr}");
+    assert!(stdout.contains("[job 1] started"), "stdout: {stdout}");
+    assert!(stdout.contains("running"), "jobs output: {stdout}");
+
+    let hist = fs::read_to_string(home.join(".ward_history")).unwrap();
+    assert!(
+        hist.contains("echo hist_marker_unique"),
+        "persistent history missing entry: {hist}"
+    );
+    let _ = fs::remove_dir_all(&dir);
+}

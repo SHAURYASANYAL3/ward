@@ -386,6 +386,20 @@ impl ShellState {
             return Ok(());
         }
 
+        // Single external command with redirections: stream directly via OS handles (no full buffering).
+        if pipeline.cmds.len() == 1 && !pipeline.cmds[0].args.is_empty() {
+            let cmd = &pipeline.cmds[0];
+            let expanded = self.expand_alias(&cmd.args);
+            let lc = expanded[0].to_ascii_lowercase();
+            let is_builtin = BUILTIN_NAMES.iter().any(|b| b.eq_ignore_ascii_case(&lc));
+            if !is_builtin {
+                let code =
+                    exec_single_external_streaming(&expanded[0], &expanded[1..], &cmd.redirs)?;
+                self.set_status(code);
+                return Ok(());
+            }
+        }
+
         // General pipeline and/or redirection path: pass stdout buffer between stages.
         let mut stdin_data: Vec<u8> = Vec::new();
         let n = pipeline.cmds.len();
@@ -735,14 +749,22 @@ impl ShellState {
                 let _ = child_in.write_all(stdin_data);
             }
         }
-        let mut out = Vec::new();
-        let mut err = Vec::new();
-        if let Some(mut s) = child.stdout.take() {
-            let _ = s.read_to_end(&mut out);
-        }
-        if let Some(mut s) = child.stderr.take() {
-            let _ = s.read_to_end(&mut err);
-        }
+        let out_h = child.stdout.take().map(|mut s| {
+            std::thread::spawn(move || {
+                let mut b = Vec::new();
+                let _ = s.read_to_end(&mut b);
+                b
+            })
+        });
+        let err_h = child.stderr.take().map(|mut s| {
+            std::thread::spawn(move || {
+                let mut b = Vec::new();
+                let _ = s.read_to_end(&mut b);
+                b
+            })
+        });
+        let out = out_h.and_then(|h| h.join().ok()).unwrap_or_default();
+        let err = err_h.and_then(|h| h.join().ok()).unwrap_or_default();
         let status = child.wait().map_err(|e| format!("{cmd_name}: {e}"))?;
         Ok((status.code().unwrap_or(1), out, err))
     }
@@ -1076,17 +1098,122 @@ const BUILTIN_NAMES: &[&str] = &[
     "man",
 ];
 
-fn build_external_command(bin: &str, args: &[String]) -> Command {
-    if bin.to_ascii_lowercase().ends_with(".ps1") {
-        let ps = which_bin("pwsh").unwrap_or_else(|| "powershell".to_string());
-        let mut c = Command::new(ps);
-        c.args(["-NoProfile", "-ExecutionPolicy", "Bypass", "-File", bin]);
-        c.args(args);
-        return c;
+fn exec_single_external_streaming(
+    bin: &str,
+    args: &[String],
+    redirs: &[Redir],
+) -> Result<i32, String> {
+    let mut cmd = build_external_command(bin, args);
+    let mut stdin_stdio = Stdio::inherit();
+    let mut stdout_file: Option<fs::File> = None;
+    let mut stderr_file: Option<fs::File> = None;
+    let mut stdout_null = false;
+    let mut stderr_null = false;
+    let mut merge_stderr = false;
+
+    for r in redirs {
+        match r.kind {
+            RedirKind::Stdin => {
+                let f = fs::File::open(&r.target)
+                    .map_err(|e| format!("cannot open '{}' for input: {}", r.target, e))?;
+                stdin_stdio = Stdio::from(f);
+            }
+            RedirKind::StdoutTrunc | RedirKind::StdoutAppend => {
+                let lc = r.target.to_ascii_lowercase();
+                if lc == "nul" || lc == "/dev/null" {
+                    stdout_null = true;
+                    stdout_file = None;
+                } else {
+                    stdout_null = false;
+                    stdout_file = Some(open_target_file(
+                        &r.target,
+                        matches!(r.kind, RedirKind::StdoutAppend),
+                    )?);
+                }
+            }
+            RedirKind::StderrTrunc | RedirKind::StderrAppend => {
+                let lc = r.target.to_ascii_lowercase();
+                if lc == "nul" || lc == "/dev/null" {
+                    stderr_null = true;
+                    stderr_file = None;
+                } else {
+                    stderr_null = false;
+                    stderr_file = Some(open_target_file(
+                        &r.target,
+                        matches!(r.kind, RedirKind::StderrAppend),
+                    )?);
+                }
+            }
+            RedirKind::StderrToStdout => {
+                merge_stderr = true;
+            }
+        }
     }
-    let resolved = which_bin(bin).unwrap_or_else(|| bin.to_string());
-    let mut c = Command::new(resolved);
-    c.args(args);
+
+    let stderr_stdio = if merge_stderr {
+        if let Some(ref f) = stdout_file {
+            Stdio::from(f.try_clone().map_err(|e| format!("dup stdout: {e}"))?)
+        } else if stdout_null {
+            Stdio::null()
+        } else {
+            Stdio::inherit()
+        }
+    } else if let Some(f) = stderr_file {
+        Stdio::from(f)
+    } else if stderr_null {
+        Stdio::null()
+    } else {
+        Stdio::inherit()
+    };
+
+    let stdout_stdio = if let Some(f) = stdout_file {
+        Stdio::from(f)
+    } else if stdout_null {
+        Stdio::null()
+    } else {
+        Stdio::inherit()
+    };
+
+    let status = cmd
+        .stdin(stdin_stdio)
+        .stdout(stdout_stdio)
+        .stderr(stderr_stdio)
+        .status()
+        .map_err(|e| format!("{bin}: {e}"))?;
+    Ok(status.code().unwrap_or(1))
+}
+
+fn open_target_file(target: &str, append: bool) -> Result<fs::File, String> {
+    let mut opts = fs::OpenOptions::new();
+    opts.create(true).write(true);
+    if append {
+        opts.append(true);
+    } else {
+        opts.truncate(true);
+    }
+    opts.open(target)
+        .map_err(|e| format!("cannot open '{target}': {e}"))
+}
+
+fn build_external_command(bin: &str, args: &[String]) -> Command {
+    let mut c = if bin.to_ascii_lowercase().ends_with(".ps1") {
+        let ps = which_bin("pwsh").unwrap_or_else(|| "powershell".to_string());
+        let mut x = Command::new(ps);
+        x.args(["-NoProfile", "-ExecutionPolicy", "Bypass", "-File", bin]);
+        x.args(args);
+        x
+    } else {
+        let resolved = which_bin(bin).unwrap_or_else(|| bin.to_string());
+        let mut x = Command::new(resolved);
+        x.args(args);
+        x
+    };
+    if env::var_os("PYTHONIOENCODING").is_none() {
+        c.env("PYTHONIOENCODING", "utf-8");
+    }
+    if env::var_os("PYTHONUTF8").is_none() {
+        c.env("PYTHONUTF8", "1");
+    }
     c
 }
 

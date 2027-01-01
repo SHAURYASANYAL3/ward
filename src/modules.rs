@@ -15,11 +15,12 @@ const MAX_IMPORT_DEPTH: usize = 16;
 
 /// Loads `path` and expands top-level `import "..."` directives recursively.
 pub fn load_with_imports(path: &Path) -> Result<String, WardError> {
-    let raw = fs::read_to_string(path).map_err(|e| {
+    let raw_full = fs::read_to_string(path).map_err(|e| {
         WardError::runtime("io", format!("cannot read '{}': {}", path.display(), e))
     })?;
+    let raw = raw_full.trim_start_matches('\u{feff}');
     if !raw.lines().any(|l| parse_import_line(l.trim()).is_some()) {
-        return Ok(raw);
+        return Ok(raw.to_string());
     }
     let mut visiting = HashSet::new();
     let mut loaded = HashSet::new();
@@ -69,9 +70,10 @@ fn load_file(
         ));
     }
 
-    let src = fs::read_to_string(&canon).map_err(|e| {
+    let src_full = fs::read_to_string(&canon).map_err(|e| {
         WardError::runtime("io", format!("cannot read '{}': {}", path.display(), e))
     })?;
+    let src = src_full.trim_start_matches('\u{feff}');
     let base_dir = canon.parent().unwrap_or_else(|| Path::new("."));
 
     let mut seen_code = false;
