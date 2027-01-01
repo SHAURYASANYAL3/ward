@@ -238,13 +238,15 @@ fn run_repl() -> Result<i32, String> {
         }
         let _ = stdout.flush();
         line.clear();
-        if stdin
-            .lock()
-            .read_line(&mut line)
-            .map_err(|e| e.to_string())?
-            == 0
-        {
-            break;
+        match stdin.lock().read_line(&mut line) {
+            Ok(0) => break,
+            Ok(_) => {}
+            Err(e) if e.kind() == io::ErrorKind::Interrupted || e.raw_os_error() == Some(995) => {
+                pending.clear();
+                println!();
+                continue;
+            }
+            Err(e) => return Err(e.to_string()),
         }
         let raw_trimmed = line
             .trim_start_matches('\u{feff}')

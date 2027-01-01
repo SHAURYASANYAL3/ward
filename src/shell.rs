@@ -128,7 +128,7 @@ impl ShellState {
             return;
         };
         if let Ok(text) = fs::read_to_string(&path) {
-            for line in text.lines() {
+            for line in text.trim_start_matches('\u{feff}').lines() {
                 let t = line.trim();
                 if t.is_empty() || t.starts_with('#') {
                     continue;
@@ -341,8 +341,9 @@ impl ShellState {
             if cmd.args.is_empty() {
                 return Ok(());
             }
-            let bin = &cmd.args[0];
-            let args = &cmd.args[1..];
+            let expanded = self.expand_alias(&cmd.args);
+            let bin = &expanded[0];
+            let args = &expanded[1..];
             let mut proc_cmd = build_external_command(bin, args);
             proc_cmd
                 .stdin(Stdio::null())
@@ -354,7 +355,7 @@ impl ShellState {
             let id = self.next_job_id;
             self.next_job_id += 1;
             let pid = child.id();
-            let desc = cmd.args.join(" ");
+            let desc = expanded.join(" ");
             println!("[job {id}] started (pid {pid}): {desc}");
             self.jobs.push(Job {
                 id,
@@ -376,12 +377,13 @@ impl ShellState {
                 self.set_status(code);
                 return Ok(());
             }
-            let status = build_external_command(&cmd.args[0], &cmd.args[1..])
+            let expanded = self.expand_alias(&cmd.args);
+            let status = build_external_command(&expanded[0], &expanded[1..])
                 .stdin(Stdio::inherit())
                 .stdout(Stdio::inherit())
                 .stderr(Stdio::inherit())
                 .status()
-                .map_err(|e| format!("{}: {}", cmd.args[0], e))?;
+                .map_err(|e| format!("{}: {}", expanded[0], e))?;
             self.set_status(status.code().unwrap_or(1));
             return Ok(());
         }
@@ -918,7 +920,7 @@ impl ShellState {
                 }
                 let text = fs::read_to_string(&rest[0])
                     .map_err(|e| format!("source: {}: {e}", rest[0]))?;
-                for line in text.lines() {
+                for line in text.trim_start_matches('\u{feff}').lines() {
                     let t = line.trim();
                     if !t.is_empty() && !t.starts_with('#') {
                         let _ = self.exec_line(t);
@@ -1237,6 +1239,16 @@ fn write_target(target: &str, data: &[u8], append: bool) -> Result<(), String> {
 }
 
 fn first_word(s: &str) -> &str {
+    let s = s.trim_start();
+    if let Some(rest) = s.strip_prefix('"') {
+        if let Some(end) = rest.find('"') {
+            return &rest[..end];
+        }
+    } else if let Some(rest) = s.strip_prefix('\'') {
+        if let Some(end) = rest.find('\'') {
+            return &rest[..end];
+        }
+    }
     s.split_whitespace().next().unwrap_or("")
 }
 

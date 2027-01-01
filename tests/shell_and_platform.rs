@@ -742,3 +742,45 @@ exit
     );
     let _ = fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn repl_external_alias_quoted_exe_bom_source_and_kill_fg() {
+    let dir = temp_dir("alias_quoted_bom");
+    let has_py = Command::new("python")
+        .arg("--version")
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()
+        .is_ok_and(|s| s.success());
+    if !has_py {
+        return;
+    }
+
+    // Resolve python full path (on Windows this typically contains spaces like "Program Files").
+    let py_path_out = Command::new("python")
+        .args(["-c", "import sys; print(sys.executable)"])
+        .output()
+        .unwrap();
+    let py_exe = String::from_utf8_lossy(&py_path_out.stdout)
+        .trim()
+        .to_string();
+
+    // Write a BOM-prefixed file for `source`.
+    let src_file = dir.join("bom_rc.sh");
+    fs::write(&src_file, "\u{feff}alias mywardpy=python\n").unwrap();
+
+    let script = format!(
+        "source \"{}\"\nmywardpy -c \"print('alias_ext_ok')\"\n\"{}\" -c \"print('quoted_exe_ok')\"\npython -c \"import time; time.sleep(10)\" &\nkill 1\npython -c \"import time; time.sleep(0.2)\" &\nfg 2\nexit\n",
+        src_file.display(),
+        py_exe
+    );
+    let res = run_repl(&script, &dir);
+    let stdout = String::from_utf8_lossy(&res.stdout);
+    let stderr = String::from_utf8_lossy(&res.stderr);
+    assert!(res.status.success(), "stderr: {stderr}");
+    assert!(stdout.contains("alias_ext_ok"), "stdout: {stdout}");
+    assert!(stdout.contains("quoted_exe_ok"), "stdout: {stdout}");
+    assert!(stdout.contains("[job 1] killed"), "stdout: {stdout}");
+    assert!(stdout.contains("[job 2] started"), "stdout: {stdout}");
+    let _ = fs::remove_dir_all(&dir);
+}
