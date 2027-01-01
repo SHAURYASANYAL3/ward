@@ -32,15 +32,15 @@ WARD_SCRIPTS = {
 
 BLOOD_PROJECTS = {
     "STR-01": (
-        'namespace bench\n\npub fn main() needs { std.sys.Stdio } fails { std.sys.IoError } {\n    std.sys.Stdio.write_out("ok\\n")?\n}\n',
+        'namespace {ns}\n\npub fn main() needs {{ std.sys.Stdio }} fails {{ std.sys.IoError }} {{\n    std.sys.Stdio.write_out("ok\\n")?\n}}\n',
         lambda o: o.strip() == "ok",
     ),
     "RTM-01": (
-        'namespace bench\n\npub fn main() needs { std.sys.Stdio } fails { std.sys.IoError } {\n    let mut i: u64 = 0\n    let mut s: u64 = 0\n    while i < 5000 {\n        i = i + 1\n        s = s + i\n    }\n    std.sys.Stdio.write_out("$s\\n")?\n}\n',
+        'namespace {ns}\n\npub fn main() needs {{ std.sys.Stdio }} fails {{ std.sys.IoError }} {{\n    let i: u64 = 0\n    let s: u64 = 0\n    while i < 5000 {{\n        i = i + 1\n        s = s + i\n    }}\n    std.sys.Stdio.write_out("$s\\n")?\n}}\n',
         lambda o: o.strip() == "12502500",
     ),
     "CPU-01": (
-        'namespace bench\n\npub fn fib(n: u64) -> u64 {\n    if n <= 1 { return n }\n    fib(n - 1) + fib(n - 2)\n}\n\npub fn main() needs { std.sys.Stdio } fails { std.sys.IoError } {\n    let r = fib(18)\n    std.sys.Stdio.write_out("$r\\n")?\n}\n',
+        'namespace {ns}\n\npub fn fib(n: u64) -> u64 {{\n    if n <= 1 {{ return n }}\n    fib(n - 1) + fib(n - 2)\n}}\n\npub fn main() needs {{ std.sys.Stdio }} fails {{ std.sys.IoError }} {{\n    let r = fib(18)\n    std.sys.Stdio.write_out("$r\\n")?\n}}\n',
         lambda o: o.strip() == "2584",
     ),
 }
@@ -104,7 +104,7 @@ def main() -> int:
                     # Fall back to any created .blood file inside src/
                     found = list((proj / "src").glob("*.blood")) if (proj / "src").exists() else []
                     main_bd = found[0] if found else proj / "main.blood"
-                main_bd.write_text(bsrc, encoding="utf-8")
+                main_bd.write_text(bsrc.format(ns=proj.name), encoding="utf-8")
 
                 b_run = bench([blood_bin, "run"], proj, bcheck)
                 # Build precompiled binary if supported
