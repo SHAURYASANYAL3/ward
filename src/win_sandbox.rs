@@ -346,6 +346,7 @@ unsafe extern "system" {
         psz_app_container_name: *const u16,
         pp_sid_app_container_sid: *mut *mut c_void,
     ) -> i32;
+    fn DeleteAppContainerProfile(psz_app_container_name: *const u16) -> i32;
 }
 
 #[cfg(windows)]
@@ -421,6 +422,34 @@ unsafe extern "system" {
     fn WaitForSingleObject(h_handle: *mut c_void, dw_milliseconds: u32) -> u32;
     fn GetExitCodeProcess(h_process: *mut c_void, lp_exit_code: *mut u32) -> i32;
     fn TerminateProcess(h_process: *mut c_void, u_exit_code: u32) -> i32;
+    fn CreateMutexW(
+        lp_mutex_attributes: *const SecurityAttributes,
+        b_initial_owner: i32,
+        lp_name: *const u16,
+    ) -> *mut c_void;
+    fn ReleaseMutex(h_mutex: *mut c_void) -> i32;
+}
+
+#[cfg(windows)]
+fn with_acl_lock<F, R>(f: F) -> R
+where
+    F: FnOnce() -> R,
+{
+    let name = to_wide("Local\\Ward.AppContainer.AclLock");
+    let mutex = unsafe { CreateMutexW(null_mut(), 0, name.as_ptr()) };
+    if !mutex.is_null() {
+        unsafe {
+            WaitForSingleObject(mutex, u32::MAX);
+        }
+    }
+    let out = f();
+    if !mutex.is_null() {
+        unsafe {
+            ReleaseMutex(mutex);
+            CloseHandle(mutex);
+        }
+    }
+    out
 }
 
 #[cfg(windows)]
@@ -490,120 +519,126 @@ impl AclGuard {
         } else {
             0
         };
-        let mut old_dacl: *mut c_void = null_mut();
-        let mut sd: *mut c_void = null_mut();
-        let rc = unsafe {
-            GetNamedSecurityInfoW(
-                path_wide.as_ptr(),
-                SE_FILE_OBJECT,
-                DACL_SECURITY_INFORMATION,
-                null_mut(),
-                null_mut(),
-                &mut old_dacl,
-                null_mut(),
-                &mut sd,
-            )
-        };
-        if rc != 0 {
-            return None;
-        }
-        let ea = ExplicitAccessW {
-            grf_access_permissions: access,
-            grf_access_mode: GRANT_ACCESS,
-            grf_inheritance: inheritance,
-            trustee: TrusteeW {
-                p_multiple_trustee: null_mut(),
-                multiple_trustee_operation: 0,
-                trustee_form: TRUSTEE_IS_SID,
-                trustee_type: TRUSTEE_IS_UNKNOWN,
-                ptstr_name: sid.cast::<u16>(),
-            },
-        };
-        let mut new_dacl: *mut c_void = null_mut();
-        let rc2 = unsafe { SetEntriesInAclW(1, &ea, old_dacl, &mut new_dacl) };
-        if rc2 != 0 || new_dacl.is_null() {
-            unsafe {
-                LocalFree(sd);
+        let ok = with_acl_lock(|| {
+            let mut old_dacl: *mut c_void = null_mut();
+            let mut sd: *mut c_void = null_mut();
+            let rc = unsafe {
+                GetNamedSecurityInfoW(
+                    path_wide.as_ptr(),
+                    SE_FILE_OBJECT,
+                    DACL_SECURITY_INFORMATION,
+                    null_mut(),
+                    null_mut(),
+                    &mut old_dacl,
+                    null_mut(),
+                    &mut sd,
+                )
+            };
+            if rc != 0 {
+                return false;
             }
-            return None;
-        }
-        let rc3 = unsafe {
-            SetNamedSecurityInfoW(
-                path_wide.as_ptr(),
-                SE_FILE_OBJECT,
-                DACL_SECURITY_INFORMATION,
-                null_mut(),
-                null_mut(),
-                new_dacl,
-                null_mut(),
-            )
-        };
-        unsafe {
-            LocalFree(new_dacl);
-            LocalFree(sd);
-        }
-        if rc3 != 0 {
-            return None;
-        }
-        Some(Self {
-            path_wide,
-            sid,
-            inheritance,
-        })
-    }
-}
-
-#[cfg(windows)]
-impl Drop for AclGuard {
-    fn drop(&mut self) {
-        let mut old_dacl: *mut c_void = null_mut();
-        let mut sd: *mut c_void = null_mut();
-        let rc = unsafe {
-            GetNamedSecurityInfoW(
-                self.path_wide.as_ptr(),
-                SE_FILE_OBJECT,
-                DACL_SECURITY_INFORMATION,
-                null_mut(),
-                null_mut(),
-                &mut old_dacl,
-                null_mut(),
-                &mut sd,
-            )
-        };
-        if rc != 0 {
-            return;
-        }
-        let ea = ExplicitAccessW {
-            grf_access_permissions: 0,
-            grf_access_mode: REVOKE_ACCESS,
-            grf_inheritance: self.inheritance,
-            trustee: TrusteeW {
-                p_multiple_trustee: null_mut(),
-                multiple_trustee_operation: 0,
-                trustee_form: TRUSTEE_IS_SID,
-                trustee_type: TRUSTEE_IS_UNKNOWN,
-                ptstr_name: self.sid.cast::<u16>(),
-            },
-        };
-        let mut new_dacl: *mut c_void = null_mut();
-        let rc2 = unsafe { SetEntriesInAclW(1, &ea, old_dacl, &mut new_dacl) };
-        if rc2 == 0 && !new_dacl.is_null() {
-            unsafe {
+            let ea = ExplicitAccessW {
+                grf_access_permissions: access,
+                grf_access_mode: GRANT_ACCESS,
+                grf_inheritance: inheritance,
+                trustee: TrusteeW {
+                    p_multiple_trustee: null_mut(),
+                    multiple_trustee_operation: 0,
+                    trustee_form: TRUSTEE_IS_SID,
+                    trustee_type: TRUSTEE_IS_UNKNOWN,
+                    ptstr_name: sid.cast::<u16>(),
+                },
+            };
+            let mut new_dacl: *mut c_void = null_mut();
+            let rc2 = unsafe { SetEntriesInAclW(1, &ea, old_dacl, &mut new_dacl) };
+            if rc2 != 0 || new_dacl.is_null() {
+                unsafe {
+                    LocalFree(sd);
+                }
+                return false;
+            }
+            let rc3 = unsafe {
                 SetNamedSecurityInfoW(
-                    self.path_wide.as_ptr(),
+                    path_wide.as_ptr(),
                     SE_FILE_OBJECT,
                     DACL_SECURITY_INFORMATION,
                     null_mut(),
                     null_mut(),
                     new_dacl,
                     null_mut(),
-                );
+                )
+            };
+            unsafe {
                 LocalFree(new_dacl);
+                LocalFree(sd);
             }
+            rc3 == 0
+        });
+        if ok {
+            Some(Self {
+                path_wide,
+                sid,
+                inheritance,
+            })
+        } else {
+            None
         }
-        unsafe {
-            LocalFree(sd);
-        }
+    }
+}
+
+#[cfg(windows)]
+impl Drop for AclGuard {
+    fn drop(&mut self) {
+        with_acl_lock(|| {
+            let mut old_dacl: *mut c_void = null_mut();
+            let mut sd: *mut c_void = null_mut();
+            let rc = unsafe {
+                GetNamedSecurityInfoW(
+                    self.path_wide.as_ptr(),
+                    SE_FILE_OBJECT,
+                    DACL_SECURITY_INFORMATION,
+                    null_mut(),
+                    null_mut(),
+                    &mut old_dacl,
+                    null_mut(),
+                    &mut sd,
+                )
+            };
+            if rc != 0 {
+                return;
+            }
+            let ea = ExplicitAccessW {
+                grf_access_permissions: 0,
+                grf_access_mode: REVOKE_ACCESS,
+                grf_inheritance: self.inheritance,
+                trustee: TrusteeW {
+                    p_multiple_trustee: null_mut(),
+                    multiple_trustee_operation: 0,
+                    trustee_form: TRUSTEE_IS_SID,
+                    trustee_type: TRUSTEE_IS_UNKNOWN,
+                    ptstr_name: self.sid.cast::<u16>(),
+                },
+            };
+            let mut new_dacl: *mut c_void = null_mut();
+            let rc2 = unsafe { SetEntriesInAclW(1, &ea, old_dacl, &mut new_dacl) };
+            if rc2 == 0 && !new_dacl.is_null() {
+                unsafe {
+                    SetNamedSecurityInfoW(
+                        self.path_wide.as_ptr(),
+                        SE_FILE_OBJECT,
+                        DACL_SECURITY_INFORMATION,
+                        null_mut(),
+                        null_mut(),
+                        new_dacl,
+                        null_mut(),
+                    );
+                    LocalFree(new_dacl);
+                }
+            }
+            unsafe {
+                LocalFree(sd);
+            }
+        });
     }
 }
 
@@ -615,6 +650,7 @@ pub struct AppContainerChild {
     pub stderr: Option<std::fs::File>,
     _job: Option<JobObject>,
     _acl_guards: Vec<AclGuard>,
+    profile_name: Vec<u16>,
     app_sid: *mut c_void,
     net_sid: *mut c_void,
 }
@@ -673,6 +709,11 @@ impl Drop for AppContainerChild {
                 FreeSid(self.app_sid);
             }
         }
+        if !self.profile_name.is_empty() {
+            unsafe {
+                let _ = DeleteAppContainerProfile(self.profile_name.as_ptr());
+            }
+        }
     }
 }
 
@@ -689,7 +730,10 @@ pub fn spawn_in_appcontainer(
 ) -> Result<AppContainerChild, String> {
     use std::os::windows::io::FromRawHandle;
 
-    let profile_name = to_wide("Ward.Sandbox.Child");
+    static AC_COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let seq = AC_COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let profile_str = format!("Ward.Sandbox.{}.{}", std::process::id(), seq);
+    let profile_name = to_wide(&profile_str);
     let display_name = to_wide("Ward AppContainer Sandbox");
     let desc = to_wide("Capability-scoped child process isolation for Ward");
     let mut app_sid: *mut c_void = null_mut();
@@ -944,6 +988,9 @@ pub fn spawn_in_appcontainer(
             unsafe { LocalFree(net_sid) };
         }
         unsafe { FreeSid(app_sid) };
+        unsafe {
+            let _ = DeleteAppContainerProfile(profile_name.as_ptr());
+        }
         return Err(format!(
             "AppContainer CreateProcessW('{}') failed: {}",
             bin, last_err
@@ -968,6 +1015,7 @@ pub fn spawn_in_appcontainer(
         stderr: Some(stderr_file),
         _job: job,
         _acl_guards: acl_guards,
+        profile_name,
         app_sid,
         net_sid,
     })

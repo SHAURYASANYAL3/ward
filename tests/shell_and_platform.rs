@@ -784,3 +784,49 @@ fn repl_external_alias_quoted_exe_bom_source_and_kill_fg() {
     assert!(stdout.contains("[job 2] started"), "stdout: {stdout}");
     let _ = fs::remove_dir_all(&dir);
 }
+
+#[cfg(windows)]
+#[test]
+fn appcontainer_concurrent_spawns_isolated() {
+    let dir = temp_dir("appcontainer_conc");
+    let allowed = dir.join("shared");
+    fs::create_dir_all(&allowed).unwrap();
+    let f = allowed.join("data.txt");
+    fs::write(&f, "conc_ok").unwrap();
+
+    let code = format!(
+        "allow fs.read(\"{}\")\nallow exec(\"cmd\")\nlet r = exec(\"cmd\", [\"/c\", \"type\", \"{}\"])\nprint(r.stdout)\n",
+        allowed.to_string_lossy().replace('\\', "/"),
+        f.to_string_lossy().replace('\\', "\\\\")
+    );
+    let bin = ward_bin().to_string();
+    let handles: Vec<_> = (0..2)
+        .map(|_| {
+            let b = bin.clone();
+            let c = code.clone();
+            let d = dir.clone();
+            std::thread::spawn(move || {
+                Command::new(b)
+                    .args(["eval", "--appcontainer", "--allow-all", &c])
+                    .current_dir(&d)
+                    .output()
+                    .unwrap()
+            })
+        })
+        .collect();
+
+    for h in handles {
+        let out = h.join().unwrap();
+        assert!(
+            out.status.success(),
+            "concurrent AppContainer run failed: stderr={}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        assert!(
+            String::from_utf8_lossy(&out.stdout).contains("conc_ok"),
+            "missing conc_ok: stdout={}",
+            String::from_utf8_lossy(&out.stdout)
+        );
+    }
+    let _ = fs::remove_dir_all(&dir);
+}
