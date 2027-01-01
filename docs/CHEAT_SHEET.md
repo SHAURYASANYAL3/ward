@@ -23,7 +23,7 @@ All side effects in Ward require a matching `allow` header in the script **and**
 | 16 | Run with timeout | `timeout 5s git fetch` | `Start-Job` + `Wait-Job` | `let r = exec_timeout("git", ["fetch"], 5000)` |
 | 17 | Read env var | `$HOME` | `$env:HOME` | `env.get("HOME")` |
 | 18 | Pipes (interactive REPL) | `ls \| grep .rs` | `ls \| Select-String .rs` | `ls \| grep .rs` (in `ward` REPL; streams stdout) |
-| 19 | Dry-run preview | *(none)* | `-WhatIf` (partial) | `ward run --dry-run --allow-all script.ward` |
+| 19 | Dry-run preview | *(none)* | `-WhatIf` (partial) | `ward run --dry-run script.ward` |
 | 20 | OS sandbox (Windows) | *(none)* | *(none)* | `ward run --appcontainer --allow-exec git script.ward` |
 
 ## Common Workflow
@@ -31,7 +31,7 @@ All side effects in Ward require a matching `allow` header in the script **and**
 ```bash
 ward caps script.ward                                    # 1. Inspect declared permissions
 ward check script.ward                                   # 2. Static-check types, caps, arity
-ward run --dry-run --allow-all script.ward               # 3. Preview side effects without running
+ward run --dry-run script.ward                           # 3. Preview side effects without running
 ward run --allow-fs-read ./src --allow-exec git script.ward
 ```
 

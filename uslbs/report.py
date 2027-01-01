@@ -59,6 +59,12 @@ def write_reports(payload: dict[str, Any], out_dir: Path) -> dict[str, Path]:
 
 def _render_markdown(payload: dict[str, Any]) -> str:
     env = payload["environment"]
+    rss_mb = env.get("memory_rss_mb")
+    rss_text = (
+        f"{rss_mb} MB ({env.get('memory_note', 'N/A')})"
+        if rss_mb is not None
+        else env.get("memory_note", "N/A")
+    )
     lines = [
         "# USLBS Benchmark Report",
         "",
@@ -68,7 +74,7 @@ def _render_markdown(payload: dict[str, Any]) -> str:
         f"- **OS:** {env['os']}",
         f"- **CPU:** {env['cpu']} ({env['logical_cpus']} logical)",
         f"- **Python:** {env['python']}",
-        f"- **Memory RSS:** {env.get('memory_note', 'N/A')}",
+        f"- **Memory RSS:** {rss_text}",
         "",
         "## Installed Runtimes",
         "| Runtime | Status | Version |",

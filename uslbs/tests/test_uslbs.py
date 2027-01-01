@@ -57,7 +57,15 @@ class TestUSLBS(unittest.TestCase):
                 "profile": "smoke",
                 "warmups": 1,
                 "reps": 2,
-                "environment": {"os": "TestOS", "system": "Test", "cpu": "CPU", "logical_cpus": 4, "python": "3.12"},
+                "environment": {
+                    "os": "TestOS",
+                    "system": "Test",
+                    "cpu": "CPU",
+                    "logical_cpus": 4,
+                    "python": "3.12",
+                    "memory_rss_mb": 12.34,
+                    "memory_note": "POSIX getrusage(RUSAGE_CHILDREN) peak RSS",
+                },
                 "runtimes": {"ward": {"available": True, "version": "ward 0.4.0", "executable": "ward", "note": ""}},
                 "results": [{
                     "benchmark_id": "STR-01",
@@ -87,6 +95,7 @@ class TestUSLBS(unittest.TestCase):
                 self.assertTrue(paths[key].exists())
                 self.assertGreater(paths[key].stat().st_size, 0)
             self.assertIn("<svg", paths["html"].read_text(encoding="utf-8"))
+            self.assertIn("12.34 MB", paths["md"].read_text(encoding="utf-8"))
 
     def test_history_regression_comparison(self) -> None:
         prev = {
