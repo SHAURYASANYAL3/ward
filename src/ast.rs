@@ -134,6 +134,7 @@ pub enum Stmt {
     Fn {
         name: String,
         params: Vec<String>,
+        effects: Option<Vec<String>>,
         body: Vec<Stmt>,
         span: Span,
     },

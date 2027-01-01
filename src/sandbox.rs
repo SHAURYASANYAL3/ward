@@ -13,7 +13,22 @@ pub struct SandboxReport {
 /// Detects host platform and reports actual sandbox enforcement status.
 pub fn detect() -> SandboxReport {
     let (backend, enforced) = if cfg!(target_os = "linux") {
-        ("none (Landlock/seccomp not yet implemented)", false)
+        if crate::unix_sandbox::bwrap_available() {
+            (
+                "bubblewrap (bwrap) available (opt-in via unix_sandbox::wrap_command)",
+                false,
+            )
+        } else if crate::unix_sandbox::linux_landlock_present() {
+            (
+                "kernel Landlock LSM present (direct syscall wrapper not yet implemented; install bwrap for child isolation)",
+                false,
+            )
+        } else {
+            (
+                "none (install bubblewrap/bwrap for Linux child isolation)",
+                false,
+            )
+        }
     } else if cfg!(target_os = "windows") {
         let jobs = crate::win_sandbox::job_objects_available();
         let ac = crate::win_sandbox::appcontainer_available();
@@ -31,7 +46,14 @@ pub fn detect() -> SandboxReport {
             ("none (AppContainer/Job Objects unavailable)", false)
         }
     } else if cfg!(target_os = "macos") {
-        ("none (Seatbelt/sandbox_init not yet implemented)", false)
+        if crate::unix_sandbox::seatbelt_available() {
+            (
+                "Seatbelt (sandbox-exec) available (opt-in via unix_sandbox::wrap_command)",
+                false,
+            )
+        } else {
+            ("none (Seatbelt sandbox-exec unavailable)", false)
+        }
     } else {
         ("none (unsupported OS isolation target)", false)
     };

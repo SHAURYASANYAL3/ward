@@ -1,5 +1,5 @@
 use ward::{
-    ast, checker, crypto, effects, fmt, lexer, lint, modules, parser, sandbox, shell, vm,
+    ast, checker, crypto, effects, fmt, lexer, lint, lsp, modules, parser, sandbox, shell, vm,
     win_sandbox,
 };
 
@@ -41,6 +41,7 @@ usage:\n\
   ward lint [--deny-warnings] <script.ward>\n\
   ward verify <script.ward> <sha256>\n\
   ward sandbox\n\
+  ward lsp\n\
   ward shell-profile\n\
   ward eval [flags] <code|-> [-- <args>...]\n\
   ward run [--dry-run] [--allow-all] [--appcontainer] [--time] [--exec-timeout-ms <ms>]\n\
@@ -953,6 +954,10 @@ fn run_cli() -> Result<i32, String> {
                 return Err("sandbox takes no arguments".into());
             }
             print!("{}", sandbox::format_report(&sandbox::detect()));
+            Ok(0)
+        }
+        "lsp" => {
+            lsp::run_stdio()?;
             Ok(0)
         }
         "shell-profile" => {

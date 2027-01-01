@@ -282,10 +282,39 @@ impl Parser {
                     }
                 }
                 self.expect(&TokenKind::RParen, "')'")?;
+                // Optional function-level effect signature: `uses [fs.read, exec]` (or `uses []` for pure).
+                let effects = if matches!(
+                    self.peek().kind,
+                    TokenKind::Ident(ref s) if s == "uses"
+                ) {
+                    self.advance();
+                    self.expect(&TokenKind::LBracket, "'[' after uses")?;
+                    let mut effs = Vec::new();
+                    if !self.check(&TokenKind::RBracket) {
+                        loop {
+                            let (first, _) = self.expect_ident("effect name")?;
+                            let eff_name = if self.eat(&TokenKind::Dot) {
+                                let (sub, _) = self.expect_ident("effect sub-name")?;
+                                format!("{first}.{sub}")
+                            } else {
+                                first
+                            };
+                            effs.push(eff_name);
+                            if !self.eat(&TokenKind::Comma) {
+                                break;
+                            }
+                        }
+                    }
+                    self.expect(&TokenKind::RBracket, "']'")?;
+                    Some(effs)
+                } else {
+                    None
+                };
                 let body = self.parse_block()?;
                 Ok(Stmt::Fn {
                     name,
                     params,
+                    effects,
                     body,
                     span: kw.span,
                 })

@@ -27,9 +27,14 @@ pub fn check(program: &Program) -> Result<(), WardError> {
     }
 
     let mut user_fns: HashMap<&str, usize> = HashMap::new();
+    let mut fn_effects: HashMap<&str, Vec<&str>> = HashMap::new();
     for stmt in &program.stmts {
         if let Stmt::Fn {
-            name, params, span, ..
+            name,
+            params,
+            effects,
+            span,
+            ..
         } = stmt
         {
             if user_fns.insert(name.as_str(), params.len()).is_some() {
@@ -38,6 +43,9 @@ pub fn check(program: &Program) -> Result<(), WardError> {
                     "check",
                     format!("duplicate function definition '{}'", name),
                 ));
+            }
+            if let Some(effs) = effects {
+                fn_effects.insert(name.as_str(), effs.iter().map(|s| s.as_str()).collect());
             }
         }
     }
@@ -52,6 +60,8 @@ pub fn check(program: &Program) -> Result<(), WardError> {
         has_proc_kill,
         allowed_exec,
         user_fns,
+        fn_effects,
+        active_effects: None,
         in_fn: false,
         in_loop: false,
     };
@@ -72,12 +82,23 @@ struct CheckCtx<'a> {
     has_proc_kill: bool,
     allowed_exec: Vec<&'a str>,
     user_fns: HashMap<&'a str, usize>,
+    fn_effects: HashMap<&'a str, Vec<&'a str>>,
+    active_effects: Option<Vec<&'a str>>,
     in_fn: bool,
     in_loop: bool,
 }
 
 impl<'a> CheckCtx<'a> {
     fn child(&self, in_fn: bool, in_loop: bool) -> CheckCtx<'a> {
+        self.child_with_effects(in_fn, in_loop, self.active_effects.clone())
+    }
+
+    fn child_with_effects(
+        &self,
+        in_fn: bool,
+        in_loop: bool,
+        active_effects: Option<Vec<&'a str>>,
+    ) -> CheckCtx<'a> {
         CheckCtx {
             has_fs_read: self.has_fs_read,
             has_fs_write: self.has_fs_write,
@@ -88,9 +109,27 @@ impl<'a> CheckCtx<'a> {
             has_proc_kill: self.has_proc_kill,
             allowed_exec: self.allowed_exec.clone(),
             user_fns: self.user_fns.clone(),
+            fn_effects: self.fn_effects.clone(),
+            active_effects,
             in_fn,
             in_loop,
         }
+    }
+
+    fn require_effect(&self, effect: &str, callee: &str, span: Span) -> Result<(), WardError> {
+        if let Some(ref allowed) = self.active_effects {
+            if !allowed.contains(&effect) {
+                return Err(WardError::new(
+                    span,
+                    "effect",
+                    format!(
+                        "'{}' requires effect '{}' not listed in function's uses [...] clause",
+                        callee, effect
+                    ),
+                ));
+            }
+        }
+        Ok(())
     }
 
     fn check_stmt(&self, stmt: &Stmt) -> Result<(), WardError> {
@@ -161,8 +200,11 @@ impl<'a> CheckCtx<'a> {
                 }
                 Ok(())
             }
-            Stmt::Fn { body, .. } => {
-                let inner = self.child(true, false);
+            Stmt::Fn { effects, body, .. } => {
+                let eff_override = effects
+                    .as_ref()
+                    .map(|v| v.iter().map(|s| s.as_str()).collect::<Vec<_>>());
+                let inner = self.child_with_effects(true, false, eff_override);
                 for s in body {
                     inner.check_stmt(s)?;
                 }
@@ -278,6 +320,7 @@ impl<'a> CheckCtx<'a> {
                     "regex.replace" => self.require_arity(callee, args.len(), 3, *span),
                     "fs.read" | "fs.list" | "fs.exists" | "fs.stat" => {
                         self.require_arity(callee, args.len(), 1, *span)?;
+                        self.require_effect("fs.read", callee, *span)?;
                         if !self.has_fs_read {
                             return Err(WardError::new(
                                 *span,
@@ -289,6 +332,7 @@ impl<'a> CheckCtx<'a> {
                     }
                     "fs.glob" => {
                         self.require_arity(callee, args.len(), 2, *span)?;
+                        self.require_effect("fs.read", callee, *span)?;
                         if !self.has_fs_read {
                             return Err(WardError::new(
                                 *span,
@@ -300,6 +344,7 @@ impl<'a> CheckCtx<'a> {
                     }
                     "fs.read_chunk" => {
                         self.require_arity(callee, args.len(), 3, *span)?;
+                        self.require_effect("fs.read", callee, *span)?;
                         if !self.has_fs_read {
                             return Err(WardError::new(
                                 *span,
@@ -311,6 +356,7 @@ impl<'a> CheckCtx<'a> {
                     }
                     "fs.write" | "fs.append" | "fs.write_bytes" => {
                         self.require_arity(callee, args.len(), 2, *span)?;
+                        self.require_effect("fs.write", callee, *span)?;
                         if !self.has_fs_write {
                             return Err(WardError::new(
                                 *span,
@@ -322,6 +368,7 @@ impl<'a> CheckCtx<'a> {
                     }
                     "fs.mkdir" | "fs.delete" => {
                         self.require_arity(callee, args.len(), 1, *span)?;
+                        self.require_effect("fs.write", callee, *span)?;
                         if !self.has_fs_write {
                             return Err(WardError::new(
                                 *span,
@@ -333,6 +380,8 @@ impl<'a> CheckCtx<'a> {
                     }
                     "fs.copy" => {
                         self.require_arity(callee, args.len(), 2, *span)?;
+                        self.require_effect("fs.read", callee, *span)?;
+                        self.require_effect("fs.write", callee, *span)?;
                         if !self.has_fs_read || !self.has_fs_write {
                             return Err(WardError::new(
                                 *span,
@@ -344,6 +393,7 @@ impl<'a> CheckCtx<'a> {
                     }
                     "fs.move" => {
                         self.require_arity(callee, args.len(), 2, *span)?;
+                        self.require_effect("fs.write", callee, *span)?;
                         if !self.has_fs_write {
                             return Err(WardError::new(
                                 *span,
@@ -355,6 +405,7 @@ impl<'a> CheckCtx<'a> {
                     }
                     "env.get" => {
                         self.require_arity(callee, args.len(), 1, *span)?;
+                        self.require_effect("env.read", callee, *span)?;
                         if !self.has_env_read {
                             return Err(WardError::new(
                                 *span,
@@ -366,6 +417,7 @@ impl<'a> CheckCtx<'a> {
                     }
                     "http.get" => {
                         self.require_arity(callee, args.len(), 1, *span)?;
+                        self.require_effect("net.get", callee, *span)?;
                         if !self.has_net_get {
                             return Err(WardError::new(
                                 *span,
@@ -377,6 +429,7 @@ impl<'a> CheckCtx<'a> {
                     }
                     "http.post" | "http.put" => {
                         self.require_arity(callee, args.len(), 2, *span)?;
+                        self.require_effect("net.get", callee, *span)?;
                         if !self.has_net_get {
                             return Err(WardError::new(
                                 *span,
@@ -388,6 +441,7 @@ impl<'a> CheckCtx<'a> {
                     }
                     "http.delete" => {
                         self.require_arity(callee, args.len(), 1, *span)?;
+                        self.require_effect("net.get", callee, *span)?;
                         if !self.has_net_get {
                             return Err(WardError::new(
                                 *span,
@@ -399,6 +453,7 @@ impl<'a> CheckCtx<'a> {
                     }
                     "http.request" => {
                         self.require_arity(callee, args.len(), 4, *span)?;
+                        self.require_effect("net.get", callee, *span)?;
                         if !self.has_net_get {
                             return Err(WardError::new(
                                 *span,
@@ -410,6 +465,8 @@ impl<'a> CheckCtx<'a> {
                     }
                     "http.serve" => {
                         self.require_arity(callee, args.len(), 2, *span)?;
+                        self.require_effect("net.serve", callee, *span)?;
+                        self.require_effect("fs.read", callee, *span)?;
                         if !self.has_net_serve || !self.has_fs_read {
                             return Err(WardError::new(
                                 *span,
@@ -421,6 +478,7 @@ impl<'a> CheckCtx<'a> {
                     }
                     "proc.list" => {
                         self.require_arity(callee, args.len(), 0, *span)?;
+                        self.require_effect("proc.read", callee, *span)?;
                         if !self.has_proc_read {
                             return Err(WardError::new(
                                 *span,
@@ -432,6 +490,7 @@ impl<'a> CheckCtx<'a> {
                     }
                     "proc.kill" => {
                         self.require_arity(callee, args.len(), 1, *span)?;
+                        self.require_effect("proc.kill", callee, *span)?;
                         if !self.has_proc_kill {
                             return Err(WardError::new(
                                 *span,
@@ -447,6 +506,7 @@ impl<'a> CheckCtx<'a> {
                     }
                     "par.exec" => {
                         self.require_arity(callee, args.len(), 1, *span)?;
+                        self.require_effect("exec", callee, *span)?;
                         if self.allowed_exec.is_empty() {
                             return Err(WardError::new(
                                 *span,
@@ -458,6 +518,7 @@ impl<'a> CheckCtx<'a> {
                     }
                     "exec_timeout" => {
                         self.require_arity(callee, args.len(), 3, *span)?;
+                        self.require_effect("exec", callee, *span)?;
                         if self.allowed_exec.is_empty() {
                             return Err(WardError::new(
                                 *span,
@@ -481,6 +542,7 @@ impl<'a> CheckCtx<'a> {
                     }
                     "exec" => {
                         self.require_arity(callee, args.len(), 2, *span)?;
+                        self.require_effect("exec", callee, *span)?;
                         if self.allowed_exec.is_empty() {
                             return Err(WardError::new(
                                 *span,
@@ -501,7 +563,13 @@ impl<'a> CheckCtx<'a> {
                     }
                     other => {
                         if let Some(&want) = self.user_fns.get(other) {
-                            self.require_arity(other, args.len(), want, *span)
+                            self.require_arity(other, args.len(), want, *span)?;
+                            if let Some(callee_effs) = self.fn_effects.get(other) {
+                                for eff in callee_effs {
+                                    self.require_effect(eff, other, *span)?;
+                                }
+                            }
+                            Ok(())
                         } else {
                             Err(WardError::new(
                                 *span,
