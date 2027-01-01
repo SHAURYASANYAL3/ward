@@ -9,6 +9,7 @@ readme = "README.md"
 keywords = ["shell", "scripting", "security", "capabilities", "cli"]
 categories = ["command-line-utilities", "development-tools"]
 description = "Capability-locked, dry-run-first automation scripting language"
+exclude = ["uslbs/", "assets/", "docs/", "examples/", ".github/", "WARD_*.md", "MIGRATION_*.md", "CONCURRENCY.md"]
 
 [lib]
 name = "ward"
