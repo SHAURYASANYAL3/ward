@@ -97,7 +97,7 @@ def main() -> int:
             b_bin = {"status": "unavailable"}
             if blood_bin and pathlib.Path(blood_bin).exists():
                 bsrc, bcheck = BLOOD_PROJECTS[bid]
-                proj = root / f"blood_{bid.lower()}"
+                proj = root / f"blood_{bid.lower().replace('-', '_')}"
                 subprocess.run([blood_bin, "new", str(proj)], cwd=root, capture_output=True, timeout=30)
                 main_bd = proj / "src" / "main.blood"
                 if not main_bd.exists():
