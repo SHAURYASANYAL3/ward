@@ -1,11 +1,4 @@
-mod ast;
-mod checker;
-mod crypto;
-mod effects;
-mod json;
-mod lexer;
-mod parser;
-mod vm;
+use ward::{ast, checker, effects, fmt, lexer, lint, parser, sandbox, vm};
 
 use std::collections::HashSet;
 use std::env;
@@ -41,6 +34,9 @@ fn print_usage() {
     eprintln!("  ward version | help");
     eprintln!("  ward caps <script.ward>");
     eprintln!("  ward check <script.ward>");
+    eprintln!("  ward fmt [--check] <script.ward>");
+    eprintln!("  ward lint [--deny-warnings] <script.ward>");
+    eprintln!("  ward sandbox");
     eprintln!("  ward eval [flags] <code|-> [-- <args>...]");
     eprintln!("  ward run [--dry-run] [--allow-all] [--time] [--exec-timeout-ms <ms>]");
     eprintln!("           [--allow-fs-read <path>] [--allow-fs-write <path>]");
@@ -545,6 +541,85 @@ fn run_cli() -> Result<i32, String> {
             }
             load_and_check(&args[1]).map_err(|e| e.to_string())?;
             println!("ok");
+            Ok(0)
+        }
+        "fmt" => {
+            let mut check_only = false;
+            let mut path: Option<&str> = None;
+            for arg in &args[1..] {
+                match arg.as_str() {
+                    "--check" => check_only = true,
+                    other if other.starts_with('-') => {
+                        return Err(format!("unknown flag '{}' for fmt", other));
+                    }
+                    other => {
+                        if path.is_some() {
+                            return Err("fmt expects 1 file argument".into());
+                        }
+                        path = Some(other);
+                    }
+                }
+            }
+            let file = path.ok_or_else(|| {
+                print_usage();
+                "fmt expects 1 file argument".to_string()
+            })?;
+            let src =
+                fs::read_to_string(file).map_err(|e| format!("cannot read '{}': {}", file, e))?;
+            let formatted = fmt::format_source(&src).map_err(|e| e.to_string())?;
+            if check_only {
+                if formatted != src {
+                    return Err(format!("{} is not formatted", file));
+                }
+                Ok(0)
+            } else {
+                fs::write(file, &formatted)
+                    .map_err(|e| format!("cannot write '{}': {}", file, e))?;
+                Ok(0)
+            }
+        }
+        "lint" => {
+            let mut deny_warnings = false;
+            let mut path: Option<&str> = None;
+            for arg in &args[1..] {
+                match arg.as_str() {
+                    "--deny-warnings" => deny_warnings = true,
+                    other if other.starts_with('-') => {
+                        return Err(format!("unknown flag '{}' for lint", other));
+                    }
+                    other => {
+                        if path.is_some() {
+                            return Err("lint expects 1 file argument".into());
+                        }
+                        path = Some(other);
+                    }
+                }
+            }
+            let file = path.ok_or_else(|| {
+                print_usage();
+                "lint expects 1 file argument".to_string()
+            })?;
+            let program = load_and_check(file).map_err(|e| e.to_string())?;
+            let findings = lint::lint_program(&program);
+            let mut has_warn = false;
+            for f in &findings {
+                eprintln!("{}", f);
+                if f.severity == lint::Severity::Warn {
+                    has_warn = true;
+                }
+            }
+            if deny_warnings && has_warn {
+                Err("lint failed with warnings".into())
+            } else {
+                Ok(0)
+            }
+        }
+        "sandbox" => {
+            if args.len() != 1 {
+                print_usage();
+                return Err("sandbox takes no arguments".into());
+            }
+            print!("{}", sandbox::format_report(&sandbox::detect()));
             Ok(0)
         }
         "eval" => {

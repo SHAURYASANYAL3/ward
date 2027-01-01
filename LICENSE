@@ -1,0 +1,32 @@
+# Ward 0.6.0 Proprietary License (All Rights Reserved)
+
+Copyright (c) 2026-2027 Shaurya Sanyal. All rights reserved.
+
+This software and its associated documentation files (the "Software") are
+**proprietary and confidential in rights**. Viewing this repository on GitHub
+does **not** grant any license or permission to copy, fork, modify, merge,
+publish, distribute, sublicense, sell, or create derivative works of the
+Software, in whole or in part, for commercial or non-commercial purposes,
+without the prior express written permission of the copyright holder.
+
+## Permitted Use
+
+You may view the source code solely for personal evaluation and review. Any
+other use requires a written license from Shaurya Sanyal.
+
+## Contributions
+
+By submitting any patch, pull request, issue suggestion containing code, or
+other contribution to this repository, you agree that you have read and
+signed the Contributor License Agreement in [CLA.md](CLA.md). No contribution
+will be accepted without a signed CLA.
+
+## No Warranty
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHOR OR COPYRIGHT HOLDER BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+SOFTWARE.
