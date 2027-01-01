@@ -114,8 +114,80 @@ impl Value {
     }
 }
 
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+#[repr(u8)]
+pub(crate) enum CmpOp {
+    Lt = 0,
+    Le = 1,
+    Gt = 2,
+    Ge = 3,
+    Eq = 4,
+    Ne = 5,
+}
+
+impl CmpOp {
+    pub(crate) fn from_u8(b: u8) -> Option<Self> {
+        match b {
+            0 => Some(Self::Lt),
+            1 => Some(Self::Le),
+            2 => Some(Self::Gt),
+            3 => Some(Self::Ge),
+            4 => Some(Self::Eq),
+            5 => Some(Self::Ne),
+            _ => None,
+        }
+    }
+
+    #[inline(always)]
+    fn eval_i64(self, a: i64, b: i64) -> bool {
+        match self {
+            Self::Lt => a < b,
+            Self::Le => a <= b,
+            Self::Gt => a > b,
+            Self::Ge => a >= b,
+            Self::Eq => a == b,
+            Self::Ne => a != b,
+        }
+    }
+
+    fn eval_val(self, a: &Value, b: i64) -> Result<bool, WardError> {
+        match (self, a) {
+            (cmp, Value::Int(x)) => Ok(cmp.eval_i64(*x, b)),
+            (Self::Eq, other) => Ok(other.eq_val(&Value::Int(b))),
+            (Self::Ne, other) => Ok(!other.eq_val(&Value::Int(b))),
+            (cmp, Value::Float(x)) => {
+                let ord = cmp_int_float(b, *x).map(|o| o.reverse());
+                Ok(match ord {
+                    Some(o) => match cmp {
+                        Self::Lt => o.is_lt(),
+                        Self::Le => o.is_le(),
+                        Self::Gt => o.is_gt(),
+                        Self::Ge => o.is_ge(),
+                        _ => false,
+                    },
+                    None => false,
+                })
+            }
+            (cmp, other) => {
+                let op_str = match cmp {
+                    Self::Lt => "<",
+                    Self::Le => "<=",
+                    Self::Gt => ">",
+                    Self::Ge => ">=",
+                    _ => "==",
+                };
+                Err(WardError::runtime(
+                    "type",
+                    format!("cannot apply '{}' to {} and int", op_str, other.type_name()),
+                ))
+            }
+        }
+    }
+}
+
 #[derive(Copy, Clone, Debug)]
-enum Builtin {
+#[repr(u8)]
+pub(crate) enum Builtin {
     Print,
     Len,
     Exit,
@@ -188,8 +260,90 @@ enum Builtin {
     MethodMap,
 }
 
+impl Builtin {
+    pub(crate) fn to_u8(self) -> u8 {
+        self as u8
+    }
+
+    pub(crate) fn from_u8(b: u8) -> Option<Self> {
+        Some(match b {
+            x if x == Self::Print as u8 => Self::Print,
+            x if x == Self::Len as u8 => Self::Len,
+            x if x == Self::Exit as u8 => Self::Exit,
+            x if x == Self::Range as u8 => Self::Range,
+            x if x == Self::Cwd as u8 => Self::Cwd,
+            x if x == Self::Which as u8 => Self::Which,
+            x if x == Self::FsRead as u8 => Self::FsRead,
+            x if x == Self::FsReadChunk as u8 => Self::FsReadChunk,
+            x if x == Self::FsWrite as u8 => Self::FsWrite,
+            x if x == Self::FsWriteBytes as u8 => Self::FsWriteBytes,
+            x if x == Self::FsList as u8 => Self::FsList,
+            x if x == Self::FsExists as u8 => Self::FsExists,
+            x if x == Self::FsMkdir as u8 => Self::FsMkdir,
+            x if x == Self::FsCopy as u8 => Self::FsCopy,
+            x if x == Self::FsMove as u8 => Self::FsMove,
+            x if x == Self::FsDelete as u8 => Self::FsDelete,
+            x if x == Self::FsAppend as u8 => Self::FsAppend,
+            x if x == Self::FsStat as u8 => Self::FsStat,
+            x if x == Self::FsGlob as u8 => Self::FsGlob,
+            x if x == Self::EnvGet as u8 => Self::EnvGet,
+            x if x == Self::HttpGet as u8 => Self::HttpGet,
+            x if x == Self::HttpPost as u8 => Self::HttpPost,
+            x if x == Self::HttpPut as u8 => Self::HttpPut,
+            x if x == Self::HttpDelete as u8 => Self::HttpDelete,
+            x if x == Self::HttpRequest as u8 => Self::HttpRequest,
+            x if x == Self::HttpServe as u8 => Self::HttpServe,
+            x if x == Self::JsonParse as u8 => Self::JsonParse,
+            x if x == Self::JsonStringify as u8 => Self::JsonStringify,
+            x if x == Self::PathJoin as u8 => Self::PathJoin,
+            x if x == Self::PathDirname as u8 => Self::PathDirname,
+            x if x == Self::PathBasename as u8 => Self::PathBasename,
+            x if x == Self::PathExt as u8 => Self::PathExt,
+            x if x == Self::PathAbs as u8 => Self::PathAbs,
+            x if x == Self::TimeNow as u8 => Self::TimeNow,
+            x if x == Self::TimeSleep as u8 => Self::TimeSleep,
+            x if x == Self::CryptoSha256 as u8 => Self::CryptoSha256,
+            x if x == Self::RegexMatch as u8 => Self::RegexMatch,
+            x if x == Self::RegexFind as u8 => Self::RegexFind,
+            x if x == Self::RegexFindAll as u8 => Self::RegexFindAll,
+            x if x == Self::RegexReplace as u8 => Self::RegexReplace,
+            x if x == Self::ProcList as u8 => Self::ProcList,
+            x if x == Self::ProcKill as u8 => Self::ProcKill,
+            x if x == Self::ParMap as u8 => Self::ParMap,
+            x if x == Self::ParMapLimit as u8 => Self::ParMapLimit,
+            x if x == Self::ParMapTimeout as u8 => Self::ParMapTimeout,
+            x if x == Self::ParFilter as u8 => Self::ParFilter,
+            x if x == Self::ParExec as u8 => Self::ParExec,
+            x if x == Self::ExecTimeout as u8 => Self::ExecTimeout,
+            x if x == Self::Exec as u8 => Self::Exec,
+            x if x == Self::MethodEndsWith as u8 => Self::MethodEndsWith,
+            x if x == Self::MethodStartsWith as u8 => Self::MethodStartsWith,
+            x if x == Self::MethodContains as u8 => Self::MethodContains,
+            x if x == Self::MethodTrim as u8 => Self::MethodTrim,
+            x if x == Self::MethodLower as u8 => Self::MethodLower,
+            x if x == Self::MethodUpper as u8 => Self::MethodUpper,
+            x if x == Self::MethodLines as u8 => Self::MethodLines,
+            x if x == Self::MethodReplace as u8 => Self::MethodReplace,
+            x if x == Self::MethodLen as u8 => Self::MethodLen,
+            x if x == Self::MethodSplit as u8 => Self::MethodSplit,
+            x if x == Self::MethodJoin as u8 => Self::MethodJoin,
+            x if x == Self::MethodSort as u8 => Self::MethodSort,
+            x if x == Self::MethodReverse as u8 => Self::MethodReverse,
+            x if x == Self::MethodUnique as u8 => Self::MethodUnique,
+            x if x == Self::MethodPush as u8 => Self::MethodPush,
+            x if x == Self::MethodSlice as u8 => Self::MethodSlice,
+            x if x == Self::MethodKeys as u8 => Self::MethodKeys,
+            x if x == Self::MethodValues as u8 => Self::MethodValues,
+            x if x == Self::MethodHas as u8 => Self::MethodHas,
+            x if x == Self::MethodFilter as u8 => Self::MethodFilter,
+            x if x == Self::MethodMap as u8 => Self::MethodMap,
+            _ => return None,
+        })
+    }
+}
+
 #[derive(Clone, Debug)]
-enum Op {
+pub(crate) enum Op {
     Const(Value),
     LoadLocal(usize),
     StoreLocal(usize),
@@ -241,15 +395,42 @@ enum Op {
     CallBuiltin(Builtin, usize),
     CallFn(usize, usize),
     Return,
+    // Superinstructions for tight loops and recursive functions.
+    IncLocal(usize, i64),
+    IncGlobal(usize, i64),
+    AddLocalLocal(usize, usize),
+    AddGlobalGlobal(usize, usize),
+    AddLocalConst(usize, i64),
+    SubLocalConst(usize, i64),
+    JumpIfLocalCmpFalse {
+        slot: usize,
+        cmp: CmpOp,
+        val: i64,
+        target: usize,
+    },
+    JumpIfGlobalCmpFalse {
+        idx: usize,
+        cmp: CmpOp,
+        val: i64,
+        target: usize,
+    },
+    ReturnLocal(usize),
 }
 
-struct CompiledFn {
-    code: Vec<Op>,
-    num_locals: usize,
-    arity: usize,
+pub(crate) struct CompiledFn {
+    pub(crate) code: Vec<Op>,
+    pub(crate) num_locals: usize,
+    pub(crate) arity: usize,
 }
 
 type PendingLambda = (Vec<String>, Vec<String>, Vec<Stmt>);
+
+pub struct CompiledProgram {
+    pub(crate) fn_indices: HashMap<String, usize>,
+    pub(crate) structs: HashMap<String, Vec<(String, String)>>,
+    pub(crate) num_globals: usize,
+    pub(crate) fns: Vec<CompiledFn>,
+}
 
 struct Compiler {
     fn_indices: HashMap<String, usize>,
@@ -328,10 +509,50 @@ impl<'c> FnBuilder<'c> {
             | Op::JumpIfFalseKeep(t)
             | Op::JumpIfTrueKeep(t)
             | Op::JumpIfNotNull(t)
+            | Op::JumpIfLocalCmpFalse { target: t, .. }
+            | Op::JumpIfGlobalCmpFalse { target: t, .. }
             | Op::EnterTry { catch_ip: t, .. }
             | Op::IterNext { exit: t, .. } => *t = target,
             _ => unreachable!("patch called on non-jump op"),
         }
+    }
+
+    fn emit_jump_if_false(&mut self, cond: &Expr) -> Result<usize, WardError> {
+        if let Expr::Binary {
+            op, left, right, ..
+        } = cond
+        {
+            let cmp = match op {
+                BinOp::Lt => Some(CmpOp::Lt),
+                BinOp::Le => Some(CmpOp::Le),
+                BinOp::Gt => Some(CmpOp::Gt),
+                BinOp::Ge => Some(CmpOp::Ge),
+                BinOp::Eq => Some(CmpOp::Eq),
+                BinOp::Ne => Some(CmpOp::Ne),
+                _ => None,
+            };
+            if let (Some(cmp), Expr::Var(name, _), Expr::Int(val, _)) =
+                (cmp, left.as_ref(), right.as_ref())
+            {
+                if let Some((slot, _)) = self.resolve_local(name) {
+                    return Ok(self.emit(Op::JumpIfLocalCmpFalse {
+                        slot,
+                        cmp,
+                        val: *val,
+                        target: 0,
+                    }));
+                } else if let Some(&(idx, _)) = self.compiler.global_indices.get(name) {
+                    return Ok(self.emit(Op::JumpIfGlobalCmpFalse {
+                        idx,
+                        cmp,
+                        val: *val,
+                        target: 0,
+                    }));
+                }
+            }
+        }
+        self.compile_expr(cond)?;
+        Ok(self.emit(Op::JumpIfFalse(0)))
     }
 
     fn compile_block(&mut self, stmts: &[Stmt]) -> Result<(), WardError> {
@@ -364,8 +585,8 @@ impl<'c> FnBuilder<'c> {
                 Ok(())
             }
             Stmt::Assign { name, expr, span } => {
-                self.compile_expr(expr)?;
-                if let Some((slot, mutable)) = self.resolve_local(name) {
+                // Check mutability & resolve target before emitting superinstructions.
+                let target_loc = if let Some((slot, mutable)) = self.resolve_local(name) {
                     if !mutable {
                         return Err(WardError::new(
                             *span,
@@ -376,8 +597,7 @@ impl<'c> FnBuilder<'c> {
                             ),
                         ));
                     }
-                    self.emit(Op::StoreLocal(slot));
-                    Ok(())
+                    Some((true, slot))
                 } else if let Some(&(gidx, mutable)) = self.compiler.global_indices.get(name) {
                     if !mutable {
                         return Err(WardError::new(
@@ -389,23 +609,78 @@ impl<'c> FnBuilder<'c> {
                             ),
                         ));
                     }
-                    self.emit(Op::StoreGlobal(gidx));
-                    Ok(())
+                    Some((false, gidx))
                 } else {
-                    Err(WardError::new(
+                    None
+                };
+
+                let Some((is_local, dst)) = target_loc else {
+                    return Err(WardError::new(
                         *span,
                         "runtime",
                         format!("cannot assign to undefined variable '{}'", name),
-                    ))
+                    ));
+                };
+
+                // Superinstructions: x = x + const, x = x - const, x = x + y
+                if let Expr::Binary {
+                    op, left, right, ..
+                } = expr
+                {
+                    if let Expr::Var(lhs, _) = left.as_ref() {
+                        if lhs == name {
+                            if let Expr::Int(k, _) = right.as_ref() {
+                                if *op == BinOp::Add {
+                                    self.emit(if is_local {
+                                        Op::IncLocal(dst, *k)
+                                    } else {
+                                        Op::IncGlobal(dst, *k)
+                                    });
+                                    return Ok(());
+                                }
+                                if *op == BinOp::Sub && *k != i64::MIN {
+                                    self.emit(if is_local {
+                                        Op::IncLocal(dst, -*k)
+                                    } else {
+                                        Op::IncGlobal(dst, -*k)
+                                    });
+                                    return Ok(());
+                                }
+                            } else if let Expr::Var(rhs, _) = right.as_ref() {
+                                if *op == BinOp::Add {
+                                    if is_local {
+                                        if let Some((src, _)) = self.resolve_local(rhs) {
+                                            self.emit(Op::AddLocalLocal(dst, src));
+                                            return Ok(());
+                                        }
+                                    } else if self.resolve_local(rhs).is_none() {
+                                        if let Some(&(src, _)) =
+                                            self.compiler.global_indices.get(rhs)
+                                        {
+                                            self.emit(Op::AddGlobalGlobal(dst, src));
+                                            return Ok(());
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
                 }
+
+                self.compile_expr(expr)?;
+                self.emit(if is_local {
+                    Op::StoreLocal(dst)
+                } else {
+                    Op::StoreGlobal(dst)
+                });
+                Ok(())
             }
             Stmt::If {
                 cond,
                 then_body,
                 else_body,
             } => {
-                self.compile_expr(cond)?;
-                let j_else = self.emit(Op::JumpIfFalse(0));
+                let j_else = self.emit_jump_if_false(cond)?;
                 self.compile_block(then_body)?;
                 if let Some(eb) = else_body {
                     let j_end = self.emit(Op::Jump(0));
@@ -458,8 +733,7 @@ impl<'c> FnBuilder<'c> {
             }
             Stmt::While { cond, body } => {
                 let loop_start = self.code.len();
-                self.compile_expr(cond)?;
-                let j_exit = self.emit(Op::JumpIfFalse(0));
+                let j_exit = self.emit_jump_if_false(cond)?;
                 self.loops.push(LoopCtx {
                     continue_target: loop_start,
                     break_jumps: Vec::new(),
@@ -530,6 +804,14 @@ impl<'c> FnBuilder<'c> {
             }
             Stmt::Fn { .. } | Stmt::Struct { .. } => Ok(()),
             Stmt::Return { expr, .. } => {
+                if self.try_depth == 0 {
+                    if let Some(Expr::Var(name, _)) = expr {
+                        if let Some((slot, _)) = self.resolve_local(name) {
+                            self.emit(Op::ReturnLocal(slot));
+                            return Ok(());
+                        }
+                    }
+                }
                 match expr {
                     Some(e) => self.compile_expr(e)?,
                     None => {
@@ -635,6 +917,23 @@ impl<'c> FnBuilder<'c> {
                 Ok(())
             }
             Expr::Unary { op, expr, .. } => {
+                match (op, expr.as_ref()) {
+                    (UnOp::Not, Expr::Bool(b, _)) => {
+                        self.emit(Op::Const(Value::Bool(!*b)));
+                        return Ok(());
+                    }
+                    (UnOp::Neg, Expr::Int(n, _)) => {
+                        if let Some(v) = n.checked_neg() {
+                            self.emit(Op::Const(Value::Int(v)));
+                            return Ok(());
+                        }
+                    }
+                    (UnOp::Neg, Expr::Float(f, _)) => {
+                        self.emit(Op::Const(Value::Float(-*f)));
+                        return Ok(());
+                    }
+                    _ => {}
+                }
                 self.compile_expr(expr)?;
                 self.emit(match op {
                     UnOp::Not => Op::Not,
@@ -645,6 +944,55 @@ impl<'c> FnBuilder<'c> {
             Expr::Binary {
                 op, left, right, ..
             } => {
+                // Constant folding for literal integer / bool expressions (overflow-safe).
+                if let (Expr::Int(a, _), Expr::Int(b, _)) = (left.as_ref(), right.as_ref()) {
+                    let folded = match op {
+                        BinOp::Add => a.checked_add(*b).map(Value::Int),
+                        BinOp::Sub => a.checked_sub(*b).map(Value::Int),
+                        BinOp::Mul => a.checked_mul(*b).map(Value::Int),
+                        BinOp::Div if *b != 0 => a.checked_div(*b).map(Value::Int),
+                        BinOp::Eq => Some(Value::Bool(a == b)),
+                        BinOp::Ne => Some(Value::Bool(a != b)),
+                        BinOp::Lt => Some(Value::Bool(a < b)),
+                        BinOp::Le => Some(Value::Bool(a <= b)),
+                        BinOp::Gt => Some(Value::Bool(a > b)),
+                        BinOp::Ge => Some(Value::Bool(a >= b)),
+                        _ => None,
+                    };
+                    if let Some(v) = folded {
+                        self.emit(Op::Const(v));
+                        return Ok(());
+                    }
+                }
+                if let (Expr::Bool(a, _), Expr::Bool(b, _)) = (left.as_ref(), right.as_ref()) {
+                    let folded = match op {
+                        BinOp::Eq => Some(Value::Bool(a == b)),
+                        BinOp::Ne => Some(Value::Bool(a != b)),
+                        BinOp::And => Some(Value::Bool(*a && *b)),
+                        BinOp::Or => Some(Value::Bool(*a || *b)),
+                        _ => None,
+                    };
+                    if let Some(v) = folded {
+                        self.emit(Op::Const(v));
+                        return Ok(());
+                    }
+                }
+
+                // Superinstructions for local +/- int constant (e.g. `n - 1` in `fib(n - 1)`).
+                if let (Expr::Var(name, _), Expr::Int(k, _)) = (left.as_ref(), right.as_ref()) {
+                    if *op == BinOp::Add {
+                        if let Some((slot, _)) = self.resolve_local(name) {
+                            self.emit(Op::AddLocalConst(slot, *k));
+                            return Ok(());
+                        }
+                    } else if *op == BinOp::Sub {
+                        if let Some((slot, _)) = self.resolve_local(name) {
+                            self.emit(Op::SubLocalConst(slot, *k));
+                            return Ok(());
+                        }
+                    }
+                }
+
                 if *op == BinOp::Coalesce {
                     self.compile_expr(left)?;
                     let j = self.emit(Op::JumpIfNotNull(0));
@@ -997,17 +1345,28 @@ pub fn check_compile(program: &Program) -> Result<(), WardError> {
     Ok(())
 }
 
-pub fn eval_program(
-    program: &Program,
+pub fn compile_to_bytecode(program: &Program) -> Result<CompiledProgram, WardError> {
+    let c = compile_program(program)?;
+    Ok(CompiledProgram {
+        fn_indices: c.fn_indices,
+        structs: c.structs,
+        num_globals: c.num_globals,
+        fns: c.fns,
+    })
+}
+
+pub fn eval_compiled(
+    compiled: &CompiledProgram,
     effects: &Effects,
     script_args: &[String],
 ) -> Result<(), WardError> {
-    let compiled = compile_program(program)?;
     let mut globals = vec![Value::Null; compiled.num_globals];
-    globals[0] = Value::List(script_args.iter().cloned().map(Value::Str).collect());
+    if !globals.is_empty() {
+        globals[0] = Value::List(script_args.iter().cloned().map(Value::Str).collect());
+    }
     let cancel = AtomicBool::new(false);
     let _ = run_vm(
-        &compiled,
+        compiled,
         effects,
         &mut globals,
         0,
@@ -1016,6 +1375,15 @@ pub fn eval_program(
         None,
     )?;
     Ok(())
+}
+
+pub fn eval_program(
+    program: &Program,
+    effects: &Effects,
+    script_args: &[String],
+) -> Result<(), WardError> {
+    let compiled = compile_to_bytecode(program)?;
+    eval_compiled(&compiled, effects, script_args)
 }
 
 fn default_workers() -> usize {
@@ -1037,7 +1405,7 @@ fn par_run_map(
     fn_name: &str,
     max_workers: usize,
     timeout_ms: Option<u64>,
-    compiled: &Compiler,
+    compiled: &CompiledProgram,
     effects: &Effects,
     globals_snap: &[Value],
 ) -> Result<Vec<Value>, WardError> {
@@ -1272,7 +1640,7 @@ fn par_run_exec(cmds_val: Value, effects: &Effects) -> Result<Vec<Value>, WardEr
 }
 
 fn run_vm(
-    compiled: &Compiler,
+    compiled: &CompiledProgram,
     effects: &Effects,
     globals: &mut [Value],
     start_fn: usize,
@@ -1297,6 +1665,32 @@ fn run_vm(
     let mut handlers: Vec<TryHandler> = Vec::new();
     let mut steps: u64 = 0;
 
+    // Hot dispatch registers cached outside the loop (re-synced only on call/return/catch).
+    let mut cur_ip = 0usize;
+    let mut cur_base = 0usize;
+    let mut code: &[Op] = &compiled.fns[start_fn].code;
+
+    macro_rules! vm_err {
+        ($err:expr) => {{
+            frames.last_mut().unwrap().ip = cur_ip;
+            handle_error($err, &mut handlers, &mut frames, &mut stack)?;
+            let f = frames.last().unwrap();
+            cur_ip = f.ip;
+            cur_base = f.base;
+            code = &compiled.fns[f.fn_idx].code;
+            continue;
+        }};
+    }
+
+    macro_rules! vm_try {
+        ($expr:expr) => {
+            match $expr {
+                Ok(v) => v,
+                Err(e) => vm_err!(e),
+            }
+        };
+    }
+
     loop {
         steps += 1;
         if steps > MAX_STEPS {
@@ -1317,71 +1711,231 @@ fn run_vm(
             }
         }
 
-        let (fn_idx, ip, base) = {
-            let f = frames.last_mut().unwrap();
-            let old_ip = f.ip;
-            f.ip += 1;
-            (f.fn_idx, old_ip, f.base)
-        };
-        let op = &compiled.fns[fn_idx].code[ip];
-        let mut finished: Option<Value> = None;
+        let op = &code[cur_ip];
+        cur_ip += 1;
 
-        let step_res: Result<(), WardError> = (|| match op {
+        match op {
             Op::Const(v) => {
                 stack.push(v.clone());
-                Ok(())
             }
             Op::LoadLocal(slot) => {
-                stack.push(stack[base + *slot].clone());
-                Ok(())
+                stack.push(stack[cur_base + *slot].clone());
             }
             Op::StoreLocal(slot) => {
                 let v = stack.pop().unwrap();
-                stack[base + *slot] = v;
-                Ok(())
+                stack[cur_base + *slot] = v;
             }
             Op::LoadGlobal(idx) => {
                 stack.push(globals[*idx].clone());
-                Ok(())
             }
             Op::StoreGlobal(idx) => {
                 let v = stack.pop().unwrap();
                 globals[*idx] = v;
-                Ok(())
             }
             Op::Pop => {
                 stack.pop();
-                Ok(())
+            }
+            Op::IncLocal(slot, delta) => {
+                let idx = cur_base + *slot;
+                match &mut stack[idx] {
+                    Value::Int(n) => match n.checked_add(*delta) {
+                        Some(v) => *n = v,
+                        None => vm_err!(WardError::runtime("math", "integer addition overflow")),
+                    },
+                    Value::Float(n) => {
+                        *n += *delta as f64;
+                    }
+                    other => {
+                        let tn = other.type_name();
+                        vm_err!(WardError::runtime(
+                            "type",
+                            format!("cannot add {} and int", tn)
+                        ));
+                    }
+                }
+            }
+            Op::IncGlobal(gidx, delta) => match &mut globals[*gidx] {
+                Value::Int(n) => match n.checked_add(*delta) {
+                    Some(v) => *n = v,
+                    None => vm_err!(WardError::runtime("math", "integer addition overflow")),
+                },
+                Value::Float(n) => {
+                    *n += *delta as f64;
+                }
+                other => {
+                    let tn = other.type_name();
+                    vm_err!(WardError::runtime(
+                        "type",
+                        format!("cannot add {} and int", tn)
+                    ));
+                }
+            },
+            Op::AddLocalLocal(dst, src) => {
+                let d_idx = cur_base + *dst;
+                let s_idx = cur_base + *src;
+                match (&stack[d_idx], &stack[s_idx]) {
+                    (Value::Int(a), Value::Int(b)) => match a.checked_add(*b) {
+                        Some(v) => stack[d_idx] = Value::Int(v),
+                        None => vm_err!(WardError::runtime("math", "integer addition overflow")),
+                    },
+                    _ => {
+                        let r = stack[s_idx].clone();
+                        let l = stack[d_idx].clone();
+                        match (l, r) {
+                            (Value::Float(a), Value::Float(b)) => {
+                                stack[d_idx] = Value::Float(a + b);
+                            }
+                            (Value::Int(a), Value::Float(b)) => {
+                                stack[d_idx] = Value::Float(a as f64 + b);
+                            }
+                            (Value::Float(a), Value::Int(b)) => {
+                                stack[d_idx] = Value::Float(a + b as f64);
+                            }
+                            (Value::Str(a), Value::Str(b)) => {
+                                if a.len().saturating_add(b.len()) > MAX_STRING_BYTES {
+                                    vm_err!(WardError::runtime(
+                                        "limit",
+                                        format!(
+                                            "string length exceeded limit ({} bytes)",
+                                            MAX_STRING_BYTES
+                                        ),
+                                    ));
+                                }
+                                stack[d_idx] = Value::Str(a + &b);
+                            }
+                            (a, b) => vm_err!(WardError::runtime(
+                                "type",
+                                format!("cannot add {} and {}", a.type_name(), b.type_name()),
+                            )),
+                        }
+                    }
+                }
+            }
+            Op::AddGlobalGlobal(dst, src) => match (&globals[*dst], &globals[*src]) {
+                (Value::Int(a), Value::Int(b)) => match a.checked_add(*b) {
+                    Some(v) => globals[*dst] = Value::Int(v),
+                    None => vm_err!(WardError::runtime("math", "integer addition overflow")),
+                },
+                _ => {
+                    let r = globals[*src].clone();
+                    let l = globals[*dst].clone();
+                    match (l, r) {
+                        (Value::Float(a), Value::Float(b)) => {
+                            globals[*dst] = Value::Float(a + b);
+                        }
+                        (Value::Int(a), Value::Float(b)) => {
+                            globals[*dst] = Value::Float(a as f64 + b);
+                        }
+                        (Value::Float(a), Value::Int(b)) => {
+                            globals[*dst] = Value::Float(a + b as f64);
+                        }
+                        (Value::Str(a), Value::Str(b)) => {
+                            if a.len().saturating_add(b.len()) > MAX_STRING_BYTES {
+                                vm_err!(WardError::runtime(
+                                    "limit",
+                                    format!(
+                                        "string length exceeded limit ({} bytes)",
+                                        MAX_STRING_BYTES
+                                    ),
+                                ));
+                            }
+                            globals[*dst] = Value::Str(a + &b);
+                        }
+                        (a, b) => vm_err!(WardError::runtime(
+                            "type",
+                            format!("cannot add {} and {}", a.type_name(), b.type_name()),
+                        )),
+                    }
+                }
+            },
+            Op::AddLocalConst(slot, k) => match &stack[cur_base + *slot] {
+                Value::Int(a) => match a.checked_add(*k) {
+                    Some(v) => stack.push(Value::Int(v)),
+                    None => vm_err!(WardError::runtime("math", "integer addition overflow")),
+                },
+                Value::Float(a) => stack.push(Value::Float(a + *k as f64)),
+                other => {
+                    let tn = other.type_name();
+                    vm_err!(WardError::runtime(
+                        "type",
+                        format!("cannot add {} and int", tn)
+                    ));
+                }
+            },
+            Op::SubLocalConst(slot, k) => match &stack[cur_base + *slot] {
+                Value::Int(a) => match a.checked_sub(*k) {
+                    Some(v) => stack.push(Value::Int(v)),
+                    None => vm_err!(WardError::runtime("math", "integer subtraction overflow")),
+                },
+                Value::Float(a) => stack.push(Value::Float(a - *k as f64)),
+                other => {
+                    let tn = other.type_name();
+                    vm_err!(WardError::runtime(
+                        "type",
+                        format!("cannot subtract {} and int", tn)
+                    ));
+                }
+            },
+            Op::JumpIfLocalCmpFalse {
+                slot,
+                cmp,
+                val,
+                target,
+            } => {
+                let cond = match &stack[cur_base + *slot] {
+                    Value::Int(a) => cmp.eval_i64(*a, *val),
+                    other => vm_try!(cmp.eval_val(other, *val)),
+                };
+                if !cond {
+                    cur_ip = *target;
+                }
+            }
+            Op::JumpIfGlobalCmpFalse {
+                idx,
+                cmp,
+                val,
+                target,
+            } => {
+                let cond = match &globals[*idx] {
+                    Value::Int(a) => cmp.eval_i64(*a, *val),
+                    other => vm_try!(cmp.eval_val(other, *val)),
+                };
+                if !cond {
+                    cur_ip = *target;
+                }
+            }
+            Op::ReturnLocal(slot) => {
+                let ret = stack[cur_base + *slot].clone();
+                let popped = frames.pop().unwrap();
+                stack.truncate(popped.base);
+                if frames.is_empty() {
+                    return Ok(ret);
+                }
+                stack.push(ret);
+                let f = frames.last().unwrap();
+                cur_ip = f.ip;
+                cur_base = f.base;
+                code = &compiled.fns[f.fn_idx].code;
             }
             Op::BuildList(n) => {
                 let start = stack.len() - *n;
                 let items: Vec<Value> = stack.drain(start..).collect();
                 stack.push(Value::List(items));
-                Ok(())
             }
             Op::Not => match stack.pop().unwrap() {
-                Value::Bool(b) => {
-                    stack.push(Value::Bool(!b));
-                    Ok(())
-                }
-                other => Err(WardError::runtime(
+                Value::Bool(b) => stack.push(Value::Bool(!b)),
+                other => vm_err!(WardError::runtime(
                     "type",
                     format!("'!' expects bool, got {}", other.type_name()),
                 )),
             },
             Op::Neg => match stack.pop().unwrap() {
-                Value::Int(n) => {
-                    let v = n
-                        .checked_neg()
-                        .ok_or_else(|| WardError::runtime("math", "integer negation overflow"))?;
-                    stack.push(Value::Int(v));
-                    Ok(())
-                }
-                Value::Float(n) => {
-                    stack.push(Value::Float(-n));
-                    Ok(())
-                }
-                other => Err(WardError::runtime(
+                Value::Int(n) => match n.checked_neg() {
+                    Some(v) => stack.push(Value::Int(v)),
+                    None => vm_err!(WardError::runtime("math", "integer negation overflow")),
+                },
+                Value::Float(n) => stack.push(Value::Float(-n)),
+                other => vm_err!(WardError::runtime(
                     "type",
                     format!("unary '-' expects int or float, got {}", other.type_name()),
                 )),
@@ -1390,28 +1944,16 @@ fn run_vm(
                 let r = stack.pop().unwrap();
                 let l = stack.pop().unwrap();
                 match (l, r) {
-                    (Value::Int(a), Value::Int(b)) => {
-                        let v = a.checked_add(b).ok_or_else(|| {
-                            WardError::runtime("math", "integer addition overflow")
-                        })?;
-                        stack.push(Value::Int(v));
-                        Ok(())
-                    }
-                    (Value::Float(a), Value::Float(b)) => {
-                        stack.push(Value::Float(a + b));
-                        Ok(())
-                    }
-                    (Value::Int(a), Value::Float(b)) => {
-                        stack.push(Value::Float(a as f64 + b));
-                        Ok(())
-                    }
-                    (Value::Float(a), Value::Int(b)) => {
-                        stack.push(Value::Float(a + b as f64));
-                        Ok(())
-                    }
+                    (Value::Int(a), Value::Int(b)) => match a.checked_add(b) {
+                        Some(v) => stack.push(Value::Int(v)),
+                        None => vm_err!(WardError::runtime("math", "integer addition overflow")),
+                    },
+                    (Value::Float(a), Value::Float(b)) => stack.push(Value::Float(a + b)),
+                    (Value::Int(a), Value::Float(b)) => stack.push(Value::Float(a as f64 + b)),
+                    (Value::Float(a), Value::Int(b)) => stack.push(Value::Float(a + b as f64)),
                     (Value::Str(a), Value::Str(b)) => {
                         if a.len().saturating_add(b.len()) > MAX_STRING_BYTES {
-                            return Err(WardError::runtime(
+                            vm_err!(WardError::runtime(
                                 "limit",
                                 format!(
                                     "string length exceeded limit ({} bytes)",
@@ -1420,9 +1962,8 @@ fn run_vm(
                             ));
                         }
                         stack.push(Value::Str(a + &b));
-                        Ok(())
                     }
-                    (a, b) => Err(WardError::runtime(
+                    (a, b) => vm_err!(WardError::runtime(
                         "type",
                         format!("cannot add {} and {}", a.type_name(), b.type_name()),
                     )),
@@ -1432,26 +1973,16 @@ fn run_vm(
                 let r = stack.pop().unwrap();
                 let l = stack.pop().unwrap();
                 match (l, r) {
-                    (Value::Int(a), Value::Int(b)) => {
-                        let v = a.checked_sub(b).ok_or_else(|| {
-                            WardError::runtime("math", "integer subtraction overflow")
-                        })?;
-                        stack.push(Value::Int(v));
-                        Ok(())
-                    }
-                    (Value::Float(a), Value::Float(b)) => {
-                        stack.push(Value::Float(a - b));
-                        Ok(())
-                    }
-                    (Value::Int(a), Value::Float(b)) => {
-                        stack.push(Value::Float(a as f64 - b));
-                        Ok(())
-                    }
-                    (Value::Float(a), Value::Int(b)) => {
-                        stack.push(Value::Float(a - b as f64));
-                        Ok(())
-                    }
-                    (a, b) => Err(WardError::runtime(
+                    (Value::Int(a), Value::Int(b)) => match a.checked_sub(b) {
+                        Some(v) => stack.push(Value::Int(v)),
+                        None => {
+                            vm_err!(WardError::runtime("math", "integer subtraction overflow"))
+                        }
+                    },
+                    (Value::Float(a), Value::Float(b)) => stack.push(Value::Float(a - b)),
+                    (Value::Int(a), Value::Float(b)) => stack.push(Value::Float(a as f64 - b)),
+                    (Value::Float(a), Value::Int(b)) => stack.push(Value::Float(a - b as f64)),
+                    (a, b) => vm_err!(WardError::runtime(
                         "type",
                         format!("cannot subtract {} and {}", a.type_name(), b.type_name()),
                     )),
@@ -1461,26 +1992,17 @@ fn run_vm(
                 let r = stack.pop().unwrap();
                 let l = stack.pop().unwrap();
                 match (l, r) {
-                    (Value::Int(a), Value::Int(b)) => {
-                        let v = a.checked_mul(b).ok_or_else(|| {
-                            WardError::runtime("math", "integer multiplication overflow")
-                        })?;
-                        stack.push(Value::Int(v));
-                        Ok(())
-                    }
-                    (Value::Float(a), Value::Float(b)) => {
-                        stack.push(Value::Float(a * b));
-                        Ok(())
-                    }
-                    (Value::Int(a), Value::Float(b)) => {
-                        stack.push(Value::Float(a as f64 * b));
-                        Ok(())
-                    }
-                    (Value::Float(a), Value::Int(b)) => {
-                        stack.push(Value::Float(a * b as f64));
-                        Ok(())
-                    }
-                    (a, b) => Err(WardError::runtime(
+                    (Value::Int(a), Value::Int(b)) => match a.checked_mul(b) {
+                        Some(v) => stack.push(Value::Int(v)),
+                        None => vm_err!(WardError::runtime(
+                            "math",
+                            "integer multiplication overflow"
+                        )),
+                    },
+                    (Value::Float(a), Value::Float(b)) => stack.push(Value::Float(a * b)),
+                    (Value::Int(a), Value::Float(b)) => stack.push(Value::Float(a as f64 * b)),
+                    (Value::Float(a), Value::Int(b)) => stack.push(Value::Float(a * b as f64)),
+                    (a, b) => vm_err!(WardError::runtime(
                         "type",
                         format!("cannot multiply {} and {}", a.type_name(), b.type_name()),
                     )),
@@ -1492,36 +2014,34 @@ fn run_vm(
                 match (l, r) {
                     (Value::Int(a), Value::Int(b)) => {
                         if b == 0 {
-                            return Err(WardError::runtime("math", "division by zero"));
+                            vm_err!(WardError::runtime("math", "division by zero"));
                         }
-                        let v = a.checked_div(b).ok_or_else(|| {
-                            WardError::runtime("math", "integer division overflow")
-                        })?;
-                        stack.push(Value::Int(v));
-                        Ok(())
+                        match a.checked_div(b) {
+                            Some(v) => stack.push(Value::Int(v)),
+                            None => {
+                                vm_err!(WardError::runtime("math", "integer division overflow"))
+                            }
+                        }
                     }
                     (Value::Float(a), Value::Float(b)) => {
                         if b == 0.0 {
-                            return Err(WardError::runtime("math", "division by zero"));
+                            vm_err!(WardError::runtime("math", "division by zero"));
                         }
                         stack.push(Value::Float(a / b));
-                        Ok(())
                     }
                     (Value::Int(a), Value::Float(b)) => {
                         if b == 0.0 {
-                            return Err(WardError::runtime("math", "division by zero"));
+                            vm_err!(WardError::runtime("math", "division by zero"));
                         }
                         stack.push(Value::Float(a as f64 / b));
-                        Ok(())
                     }
                     (Value::Float(a), Value::Int(b)) => {
                         if b == 0 {
-                            return Err(WardError::runtime("math", "division by zero"));
+                            vm_err!(WardError::runtime("math", "division by zero"));
                         }
                         stack.push(Value::Float(a / b as f64));
-                        Ok(())
                     }
-                    (a, b) => Err(WardError::runtime(
+                    (a, b) => vm_err!(WardError::runtime(
                         "type",
                         format!("cannot divide {} and {}", a.type_name(), b.type_name()),
                     )),
@@ -1531,60 +2051,83 @@ fn run_vm(
                 let r = stack.pop().unwrap();
                 let l = stack.pop().unwrap();
                 stack.push(Value::Bool(l.eq_val(&r)));
-                Ok(())
             }
             Op::Ne => {
                 let r = stack.pop().unwrap();
                 let l = stack.pop().unwrap();
                 stack.push(Value::Bool(!l.eq_val(&r)));
-                Ok(())
             }
-            Op::Lt => int_cmp(&mut stack, |a, b| a < b, "<"),
-            Op::Le => int_cmp(&mut stack, |a, b| a <= b, "<="),
-            Op::Gt => int_cmp(&mut stack, |a, b| a > b, ">"),
-            Op::Ge => int_cmp(&mut stack, |a, b| a >= b, ">="),
+            Op::Lt => {
+                let len = stack.len();
+                if let (Value::Int(a), Value::Int(b)) = (&stack[len - 2], &stack[len - 1]) {
+                    let res = *a < *b;
+                    stack.truncate(len - 2);
+                    stack.push(Value::Bool(res));
+                } else {
+                    vm_try!(int_cmp(&mut stack, |a, b| a < b, "<"));
+                }
+            }
+            Op::Le => {
+                let len = stack.len();
+                if let (Value::Int(a), Value::Int(b)) = (&stack[len - 2], &stack[len - 1]) {
+                    let res = *a <= *b;
+                    stack.truncate(len - 2);
+                    stack.push(Value::Bool(res));
+                } else {
+                    vm_try!(int_cmp(&mut stack, |a, b| a <= b, "<="));
+                }
+            }
+            Op::Gt => {
+                let len = stack.len();
+                if let (Value::Int(a), Value::Int(b)) = (&stack[len - 2], &stack[len - 1]) {
+                    let res = *a > *b;
+                    stack.truncate(len - 2);
+                    stack.push(Value::Bool(res));
+                } else {
+                    vm_try!(int_cmp(&mut stack, |a, b| a > b, ">"));
+                }
+            }
+            Op::Ge => {
+                let len = stack.len();
+                if let (Value::Int(a), Value::Int(b)) = (&stack[len - 2], &stack[len - 1]) {
+                    let res = *a >= *b;
+                    stack.truncate(len - 2);
+                    stack.push(Value::Bool(res));
+                } else {
+                    vm_try!(int_cmp(&mut stack, |a, b| a >= b, ">="));
+                }
+            }
             Op::Jump(target) => {
-                frames.last_mut().unwrap().ip = *target;
-                Ok(())
+                cur_ip = *target;
             }
             Op::JumpIfFalse(target) => match stack.pop().unwrap() {
-                Value::Bool(false) => {
-                    frames.last_mut().unwrap().ip = *target;
-                    Ok(())
-                }
-                Value::Bool(true) => Ok(()),
-                other => Err(WardError::runtime(
+                Value::Bool(false) => cur_ip = *target,
+                Value::Bool(true) => {}
+                other => vm_err!(WardError::runtime(
                     "type",
                     format!("if/while condition must be bool, got {}", other.type_name()),
                 )),
             },
             Op::JumpIfFalseKeep(target) => match stack.last().unwrap() {
-                Value::Bool(false) => {
-                    frames.last_mut().unwrap().ip = *target;
-                    Ok(())
-                }
-                Value::Bool(true) => Ok(()),
-                other => Err(WardError::runtime(
+                Value::Bool(false) => cur_ip = *target,
+                Value::Bool(true) => {}
+                other => vm_err!(WardError::runtime(
                     "type",
                     format!("'&&' expects bool, got {}", other.type_name()),
                 )),
             },
             Op::JumpIfTrueKeep(target) => match stack.last().unwrap() {
-                Value::Bool(true) => {
-                    frames.last_mut().unwrap().ip = *target;
-                    Ok(())
-                }
-                Value::Bool(false) => Ok(()),
-                other => Err(WardError::runtime(
+                Value::Bool(true) => cur_ip = *target,
+                Value::Bool(false) => {}
+                other => vm_err!(WardError::runtime(
                     "type",
                     format!("'||' expects bool, got {}", other.type_name()),
                 )),
             },
             Op::JumpIfNotNull(target) => {
                 if !matches!(stack.last().unwrap(), Value::Null) {
-                    frames.last_mut().unwrap().ip = *target;
+                    cur_ip = *target;
                 }
-                Ok(())
             }
             Op::EnterTry { catch_ip, err_slot } => {
                 handlers.push(TryHandler {
@@ -1593,11 +2136,9 @@ fn run_vm(
                     frame_depth: frames.len(),
                     stack_len: stack.len(),
                 });
-                Ok(())
             }
             Op::LeaveTry => {
                 handlers.pop();
-                Ok(())
             }
             Op::IterInit {
                 iter_slot,
@@ -1606,11 +2147,10 @@ fn run_vm(
                 let val = stack.pop().unwrap();
                 match val {
                     Value::List(_) => {
-                        stack[base + *iter_slot] = val;
-                        stack[base + *idx_slot] = Value::Int(0);
-                        Ok(())
+                        stack[cur_base + *iter_slot] = val;
+                        stack[cur_base + *idx_slot] = Value::Int(0);
                     }
-                    other => Err(WardError::runtime(
+                    other => vm_err!(WardError::runtime(
                         "type",
                         format!("for loop expects list, got {}", other.type_name()),
                     )),
@@ -1622,22 +2162,21 @@ fn run_vm(
                 item_slot,
                 exit,
             } => {
-                let idx = match stack[base + *idx_slot] {
+                let idx = match stack[cur_base + *idx_slot] {
                     Value::Int(i) => i as usize,
                     _ => unreachable!(),
                 };
-                let next_item = match &stack[base + *iter_slot] {
+                let next_item = match &stack[cur_base + *iter_slot] {
                     Value::List(items) => items.get(idx).cloned(),
                     _ => unreachable!(),
                 };
                 match next_item {
                     Some(v) => {
-                        stack[base + *item_slot] = v;
-                        stack[base + *idx_slot] = Value::Int((idx + 1) as i64);
+                        stack[cur_base + *item_slot] = v;
+                        stack[cur_base + *idx_slot] = Value::Int((idx + 1) as i64);
                     }
-                    None => frames.last_mut().unwrap().ip = *exit,
+                    None => cur_ip = *exit,
                 }
-                Ok(())
             }
             Op::GetField(field) => {
                 let val = stack.pop().unwrap();
@@ -1647,15 +2186,12 @@ fn run_vm(
                     (Value::Result { stdout, .. }, "stdout") => Value::Str(stdout),
                     (Value::Result { stderr, .. }, "stderr") => Value::Str(stderr),
                     (Value::Map(map), key) => map.get(key).cloned().unwrap_or(Value::Null),
-                    (other, key) => {
-                        return Err(WardError::runtime(
-                            "type",
-                            format!("type {} has no field '{}'", other.type_name(), key),
-                        ));
-                    }
+                    (other, key) => vm_err!(WardError::runtime(
+                        "type",
+                        format!("type {} has no field '{}'", other.type_name(), key),
+                    )),
                 };
                 stack.push(res);
-                Ok(())
             }
             Op::IndexGet => {
                 let idx = stack.pop().unwrap();
@@ -1663,7 +2199,7 @@ fn run_vm(
                 let res = match (target, idx) {
                     (Value::List(items), Value::Int(i)) => {
                         if i < 0 || (i as usize) >= items.len() {
-                            return Err(WardError::runtime(
+                            vm_err!(WardError::runtime(
                                 "bounds",
                                 format!("list index {} out of range (len {})", i, items.len()),
                             ));
@@ -1672,31 +2208,26 @@ fn run_vm(
                     }
                     (Value::Str(s), Value::Int(i)) => {
                         if i < 0 {
-                            return Err(WardError::runtime(
+                            vm_err!(WardError::runtime(
                                 "bounds",
                                 format!("string index {} out of range", i),
                             ));
                         }
                         match s.chars().nth(i as usize) {
                             Some(ch) => Value::Str(ch.to_string()),
-                            None => {
-                                return Err(WardError::runtime(
-                                    "bounds",
-                                    format!("string index {} out of range", i),
-                                ));
-                            }
+                            None => vm_err!(WardError::runtime(
+                                "bounds",
+                                format!("string index {} out of range", i),
+                            )),
                         }
                     }
                     (Value::Map(m), Value::Str(k)) => m.get(&k).cloned().unwrap_or(Value::Null),
-                    (t, k) => {
-                        return Err(WardError::runtime(
-                            "type",
-                            format!("cannot index {} with {}", t.type_name(), k.type_name()),
-                        ));
-                    }
+                    (t, k) => vm_err!(WardError::runtime(
+                        "type",
+                        format!("cannot index {} with {}", t.type_name(), k.type_name()),
+                    )),
                 };
                 stack.push(res);
-                Ok(())
             }
             Op::CallBuiltin(b, argc) => {
                 let start = stack.len() - *argc;
@@ -1705,15 +2236,13 @@ fn run_vm(
                     Builtin::ParMap => {
                         let items = match &args[0] {
                             Value::List(v) => v.clone(),
-                            other => {
-                                return Err(WardError::runtime(
-                                    "type",
-                                    format!("par.map() expects list, got {}", other.type_name()),
-                                ));
-                            }
+                            other => vm_err!(WardError::runtime(
+                                "type",
+                                format!("par.map() expects list, got {}", other.type_name()),
+                            )),
                         };
-                        let fn_name = expect_str(&args[1])?;
-                        let res = par_run_map(
+                        let fn_name = vm_try!(expect_str(&args[1]));
+                        let res = vm_try!(par_run_map(
                             items,
                             fn_name,
                             default_workers(),
@@ -1721,50 +2250,44 @@ fn run_vm(
                             compiled,
                             effects,
                             globals,
-                        )?;
+                        ));
                         Value::List(res)
                     }
                     Builtin::ParMapLimit => {
                         let items = match &args[0] {
                             Value::List(v) => v.clone(),
-                            other => {
-                                return Err(WardError::runtime(
-                                    "type",
-                                    format!(
-                                        "par.map_limit() expects list, got {}",
-                                        other.type_name()
-                                    ),
-                                ));
-                            }
+                            other => vm_err!(WardError::runtime(
+                                "type",
+                                format!("par.map_limit() expects list, got {}", other.type_name()),
+                            )),
                         };
-                        let fn_name = expect_str(&args[1])?;
-                        let limit = clamp_workers(expect_int(&args[2])?)?;
-                        let res =
-                            par_run_map(items, fn_name, limit, None, compiled, effects, globals)?;
+                        let fn_name = vm_try!(expect_str(&args[1]));
+                        let limit = vm_try!(clamp_workers(vm_try!(expect_int(&args[2]))));
+                        let res = vm_try!(par_run_map(
+                            items, fn_name, limit, None, compiled, effects, globals
+                        ));
                         Value::List(res)
                     }
                     Builtin::ParMapTimeout => {
                         let items = match &args[0] {
                             Value::List(v) => v.clone(),
-                            other => {
-                                return Err(WardError::runtime(
-                                    "type",
-                                    format!(
-                                        "par.map_timeout() expects list, got {}",
-                                        other.type_name()
-                                    ),
-                                ));
-                            }
+                            other => vm_err!(WardError::runtime(
+                                "type",
+                                format!(
+                                    "par.map_timeout() expects list, got {}",
+                                    other.type_name()
+                                ),
+                            )),
                         };
-                        let fn_name = expect_str(&args[1])?;
-                        let ms = expect_int(&args[2])?;
+                        let fn_name = vm_try!(expect_str(&args[1]));
+                        let ms = vm_try!(expect_int(&args[2]));
                         if !(1..=MAX_TIMEOUT_MS).contains(&ms) {
-                            return Err(WardError::runtime(
+                            vm_err!(WardError::runtime(
                                 "limit",
                                 format!("timeout_ms must be between 1 and {} ms", MAX_TIMEOUT_MS),
                             ));
                         }
-                        let res = par_run_map(
+                        let res = vm_try!(par_run_map(
                             items,
                             fn_name,
                             default_workers(),
@@ -1772,21 +2295,19 @@ fn run_vm(
                             compiled,
                             effects,
                             globals,
-                        )?;
+                        ));
                         Value::List(res)
                     }
                     Builtin::ParFilter => {
                         let items = match &args[0] {
                             Value::List(v) => v.clone(),
-                            other => {
-                                return Err(WardError::runtime(
-                                    "type",
-                                    format!("par.filter() expects list, got {}", other.type_name()),
-                                ));
-                            }
+                            other => vm_err!(WardError::runtime(
+                                "type",
+                                format!("par.filter() expects list, got {}", other.type_name()),
+                            )),
                         };
-                        let fn_name = expect_str(&args[1])?;
-                        let preds = par_run_map(
+                        let fn_name = vm_try!(expect_str(&args[1]));
+                        let preds = vm_try!(par_run_map(
                             items.clone(),
                             fn_name,
                             default_workers(),
@@ -1794,30 +2315,30 @@ fn run_vm(
                             compiled,
                             effects,
                             globals,
-                        )?;
+                        ));
                         let mut kept = Vec::new();
                         for (item, pred) in items.into_iter().zip(preds) {
                             match pred {
                                 Value::Bool(true) => kept.push(item),
                                 Value::Bool(false) => {}
-                                other => {
-                                    return Err(WardError::runtime(
-                                        "type",
-                                        format!(
-                                            "par.filter() predicate must return bool, got {}",
-                                            other.type_name()
-                                        ),
-                                    ));
-                                }
+                                other => vm_err!(WardError::runtime(
+                                    "type",
+                                    format!(
+                                        "par.filter() predicate must return bool, got {}",
+                                        other.type_name()
+                                    ),
+                                )),
                             }
                         }
                         Value::List(kept)
                     }
-                    Builtin::ParExec => Value::List(par_run_exec(args[0].clone(), effects)?),
+                    Builtin::ParExec => {
+                        Value::List(vm_try!(par_run_exec(args[0].clone(), effects)))
+                    }
                     Builtin::TimeSleep => {
-                        let ms = expect_int(&args[0])?;
+                        let ms = vm_try!(expect_int(&args[0]));
                         if !(0..=MAX_SLEEP_MS).contains(&ms) {
-                            return Err(WardError::runtime(
+                            vm_err!(WardError::runtime(
                                 "limit",
                                 format!(
                                     "time.sleep({}) must be between 0 and {} ms",
@@ -1828,15 +2349,12 @@ fn run_vm(
                         let sleep_end = Instant::now() + Duration::from_millis(ms as u64);
                         loop {
                             if cancel.load(Ordering::Relaxed) {
-                                return Err(WardError::runtime("par", "task cancelled"));
+                                vm_err!(WardError::runtime("par", "task cancelled"));
                             }
                             if let Some(dl) = deadline {
                                 if Instant::now() >= dl {
                                     cancel.store(true, Ordering::Relaxed);
-                                    return Err(WardError::runtime(
-                                        "par",
-                                        "parallel task timed out",
-                                    ));
+                                    vm_err!(WardError::runtime("par", "parallel task timed out",));
                                 }
                             }
                             let now = Instant::now();
@@ -1850,16 +2368,14 @@ fn run_vm(
                     }
                     Builtin::MethodFilter => {
                         if args.len() != 2 {
-                            return Err(WardError::runtime("type", "filter() expects 1 callback"));
+                            vm_err!(WardError::runtime("type", "filter() expects 1 callback"));
                         }
                         let list = match &args[0] {
                             Value::List(l) => l.clone(),
-                            other => {
-                                return Err(WardError::runtime(
-                                    "type",
-                                    format!("filter() expects a list, got {}", other.type_name()),
-                                ));
-                            }
+                            other => vm_err!(WardError::runtime(
+                                "type",
+                                format!("filter() expects a list, got {}", other.type_name()),
+                            )),
                         };
                         let (fidx, arity, caps) = match &args[1] {
                             Value::Closure {
@@ -1867,18 +2383,13 @@ fn run_vm(
                                 arity,
                                 captures,
                             } => (*fn_idx, *arity, captures.clone()),
-                            other => {
-                                return Err(WardError::runtime(
-                                    "type",
-                                    format!(
-                                        "filter() expects a closure, got {}",
-                                        other.type_name()
-                                    ),
-                                ));
-                            }
+                            other => vm_err!(WardError::runtime(
+                                "type",
+                                format!("filter() expects a closure, got {}", other.type_name()),
+                            )),
                         };
                         if arity != 1 {
-                            return Err(WardError::runtime(
+                            vm_err!(WardError::runtime(
                                 "type",
                                 format!("filter() closure must take 1 argument, got {arity}"),
                             ));
@@ -1887,9 +2398,9 @@ fn run_vm(
                         for item in list {
                             let mut call_args = vec![item.clone()];
                             call_args.extend(caps.iter().cloned());
-                            let res = run_vm(
+                            let res = vm_try!(run_vm(
                                 compiled, effects, globals, fidx, call_args, cancel, deadline,
-                            )?;
+                            ));
                             if !matches!(res, Value::Bool(false) | Value::Null) {
                                 out.push(item);
                             }
@@ -1898,16 +2409,14 @@ fn run_vm(
                     }
                     Builtin::MethodMap => {
                         if args.len() != 2 {
-                            return Err(WardError::runtime("type", "map() expects 1 callback"));
+                            vm_err!(WardError::runtime("type", "map() expects 1 callback"));
                         }
                         let list = match &args[0] {
                             Value::List(l) => l.clone(),
-                            other => {
-                                return Err(WardError::runtime(
-                                    "type",
-                                    format!("map() expects a list, got {}", other.type_name()),
-                                ));
-                            }
+                            other => vm_err!(WardError::runtime(
+                                "type",
+                                format!("map() expects a list, got {}", other.type_name()),
+                            )),
                         };
                         let (fidx, arity, caps) = match &args[1] {
                             Value::Closure {
@@ -1915,15 +2424,13 @@ fn run_vm(
                                 arity,
                                 captures,
                             } => (*fn_idx, *arity, captures.clone()),
-                            other => {
-                                return Err(WardError::runtime(
-                                    "type",
-                                    format!("map() expects a closure, got {}", other.type_name()),
-                                ));
-                            }
+                            other => vm_err!(WardError::runtime(
+                                "type",
+                                format!("map() expects a closure, got {}", other.type_name()),
+                            )),
                         };
                         if arity != 1 {
-                            return Err(WardError::runtime(
+                            vm_err!(WardError::runtime(
                                 "type",
                                 format!("map() closure must take 1 argument, got {arity}"),
                             ));
@@ -1932,29 +2439,28 @@ fn run_vm(
                         for item in list {
                             let mut call_args = vec![item];
                             call_args.extend(caps.iter().cloned());
-                            let res = run_vm(
+                            let res = vm_try!(run_vm(
                                 compiled, effects, globals, fidx, call_args, cancel, deadline,
-                            )?;
+                            ));
                             out.push(res);
                         }
                         Value::List(out)
                     }
-                    other => call_builtin(*other, args, effects)?,
+                    other => vm_try!(call_builtin(*other, args, effects)),
                 };
                 stack.push(ret);
-                Ok(())
             }
             Op::MakeStruct(name, fnames) => {
                 let start = stack.len() - fnames.len();
                 let vals: Vec<Value> = stack.drain(start..).collect();
                 let Some(def) = compiled.structs.get(name) else {
-                    return Err(WardError::runtime(
+                    vm_err!(WardError::runtime(
                         "type",
                         format!("unknown struct '{}'", name),
                     ));
                 };
                 if fnames.len() != def.len() {
-                    return Err(WardError::runtime(
+                    vm_err!(WardError::runtime(
                         "type",
                         format!(
                             "struct '{}' expects {} fields, got {}",
@@ -1968,13 +2474,13 @@ fn run_vm(
                 map.insert("__type__".to_string(), Value::Str(name.clone()));
                 for (fname, val) in fnames.iter().zip(vals) {
                     let Some((_, want_ty)) = def.iter().find(|(dn, _)| dn == fname) else {
-                        return Err(WardError::runtime(
+                        vm_err!(WardError::runtime(
                             "type",
                             format!("unknown field '{}' on struct '{}'", fname, name),
                         ));
                     };
                     if !struct_type_matches(want_ty, &val) {
-                        return Err(WardError::runtime(
+                        vm_err!(WardError::runtime(
                             "type",
                             format!(
                                 "struct '{}.{}' expects {}, got {}",
@@ -1988,7 +2494,6 @@ fn run_vm(
                     map.insert(fname.clone(), val);
                 }
                 stack.push(Value::Map(map));
-                Ok(())
             }
             Op::MakeClosure {
                 fn_idx,
@@ -2002,7 +2507,6 @@ fn run_vm(
                     arity: *arity,
                     captures,
                 });
-                Ok(())
             }
             Op::CallClosure(argc) => {
                 let callee = stack.pop().unwrap();
@@ -2012,25 +2516,24 @@ fn run_vm(
                         arity,
                         captures,
                     } => (fn_idx, arity, captures),
-                    other => {
-                        return Err(WardError::runtime(
-                            "type",
-                            format!("value of type '{}' is not callable", other.type_name()),
-                        ));
-                    }
+                    other => vm_err!(WardError::runtime(
+                        "type",
+                        format!("value of type '{}' is not callable", other.type_name()),
+                    )),
                 };
                 if *argc != arity {
-                    return Err(WardError::runtime(
+                    vm_err!(WardError::runtime(
                         "type",
                         format!("closure expects {} argument(s), got {}", arity, argc),
                     ));
                 }
                 if frames.len() >= MAX_CALL_DEPTH {
-                    return Err(WardError::runtime(
+                    vm_err!(WardError::runtime(
                         "limit",
                         format!("recursion depth limit ({}) exceeded", MAX_CALL_DEPTH),
                     ));
                 }
+                frames.last_mut().unwrap().ip = cur_ip;
                 let new_base = stack.len() - *argc;
                 stack.extend(caps);
                 let need = compiled.fns[fidx].num_locals;
@@ -2042,15 +2545,18 @@ fn run_vm(
                     ip: 0,
                     base: new_base,
                 });
-                Ok(())
+                cur_ip = 0;
+                cur_base = new_base;
+                code = &compiled.fns[fidx].code;
             }
             Op::CallFn(fidx, argc) => {
                 if frames.len() >= MAX_CALL_DEPTH {
-                    return Err(WardError::runtime(
+                    vm_err!(WardError::runtime(
                         "limit",
                         format!("recursion depth limit ({}) exceeded", MAX_CALL_DEPTH),
                     ));
                 }
+                frames.last_mut().unwrap().ip = cur_ip;
                 let new_base = stack.len() - *argc;
                 let need = compiled.fns[*fidx].num_locals;
                 if need > *argc {
@@ -2061,26 +2567,23 @@ fn run_vm(
                     ip: 0,
                     base: new_base,
                 });
-                Ok(())
+                cur_ip = 0;
+                cur_base = new_base;
+                code = &compiled.fns[*fidx].code;
             }
             Op::Return => {
                 let ret = stack.pop().unwrap();
                 let popped = frames.pop().unwrap();
                 stack.truncate(popped.base);
                 if frames.is_empty() {
-                    finished = Some(ret);
-                } else {
-                    stack.push(ret);
+                    return Ok(ret);
                 }
-                Ok(())
+                stack.push(ret);
+                let f = frames.last().unwrap();
+                cur_ip = f.ip;
+                cur_base = f.base;
+                code = &compiled.fns[f.fn_idx].code;
             }
-        })();
-
-        if let Some(val) = finished {
-            return Ok(val);
-        }
-        if let Err(err) = step_res {
-            handle_error(err, &mut handlers, &mut frames, &mut stack)?;
         }
     }
 }

@@ -1,5 +1,7 @@
 pub mod ast;
+pub mod cache;
 pub mod checker;
+pub mod codegen_c;
 pub mod crypto;
 pub mod effects;
 pub mod embed;

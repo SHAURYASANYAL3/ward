@@ -1,6 +1,6 @@
 use ward::{
-    ast, checker, crypto, effects, fmt, lexer, lint, lsp, modules, parser, sandbox, shell, vm,
-    win_sandbox,
+    ast, cache, checker, codegen_c, crypto, effects, fmt, lexer, lint, lsp, modules, parser,
+    sandbox, shell, vm, win_sandbox,
 };
 
 use std::collections::HashSet;
@@ -40,6 +40,7 @@ usage:\n\
   ward fmt [--check] <script.ward>\n\
   ward lint [--deny-warnings] <script.ward>\n\
   ward verify <script.ward> <sha256>\n\
+  ward build [--emit-c] [-o <output>] <script.ward>\n\
   ward sandbox\n\
   ward lsp\n\
   ward shell-profile\n\
@@ -130,12 +131,17 @@ fn take_value(args: &[String], idx: &mut usize, flag: &str) -> Result<String, St
         .ok_or_else(|| format!("flag '{}' requires a value", flag))
 }
 
-fn run_program(program: &Program, flags: &RunFlags, t0: Instant) -> Result<i32, String> {
+fn run_compiled(
+    caps: &[CapDecl],
+    compiled: &vm::CompiledProgram,
+    flags: &RunFlags,
+    t0: Instant,
+) -> Result<i32, String> {
     if !flags.dry_run {
-        check_grants(&program.caps, &flags.grants)?;
+        check_grants(caps, &flags.grants)?;
     }
     let mut eff = effects::Effects::from_decls_with_limits(
-        &program.caps,
+        caps,
         flags.dry_run,
         flags.exec_timeout_ms,
         flags.max_fs_read_bytes,
@@ -143,7 +149,7 @@ fn run_program(program: &Program, flags: &RunFlags, t0: Instant) -> Result<i32, 
     )
     .map_err(|e| e.to_string())?;
     eff.set_appcontainer(flags.appcontainer);
-    let result = vm::eval_program(program, &eff, &flags.script_args);
+    let result = vm::eval_compiled(compiled, &eff, &flags.script_args);
     if flags.show_time {
         eprintln!("[ward-time] {:.3} ms", t0.elapsed().as_secs_f64() * 1000.0);
     }
@@ -157,6 +163,11 @@ fn run_program(program: &Program, flags: &RunFlags, t0: Instant) -> Result<i32, 
             }
         }
     }
+}
+
+fn run_program(program: &Program, flags: &RunFlags, t0: Instant) -> Result<i32, String> {
+    let compiled = vm::compile_to_bytecode(program).map_err(|e| e.to_string())?;
+    run_compiled(&program.caps, &compiled, flags, t0)
 }
 
 fn repl_err(color: bool, msg: &dyn std::fmt::Display) {
@@ -948,6 +959,53 @@ fn run_cli() -> Result<i32, String> {
             println!("ok ({actual})");
             Ok(0)
         }
+        "build" => {
+            let mut emit_c_only = false;
+            let mut out_path: Option<PathBuf> = None;
+            let mut script_path: Option<String> = None;
+            let mut i = 1;
+            while i < args.len() {
+                match args[i].as_str() {
+                    "--emit-c" => emit_c_only = true,
+                    "-o" | "--output" => {
+                        let flag = args[i].clone();
+                        out_path = Some(PathBuf::from(take_value(&args, &mut i, &flag)?));
+                    }
+                    other if other.starts_with('-') => {
+                        return Err(format!("unknown flag '{}' for build", other));
+                    }
+                    other => {
+                        if script_path.is_some() {
+                            return Err("build expects 1 script file argument".into());
+                        }
+                        script_path = Some(other.to_string());
+                    }
+                }
+                i += 1;
+            }
+            let file = script_path.ok_or_else(|| {
+                print_usage();
+                "build expects <script.ward>".to_string()
+            })?;
+            let program = load_and_check(&file).map_err(|e| e.to_string())?;
+            let c_src = codegen_c::emit_c(&program).map_err(|e| e.to_string())?;
+            if emit_c_only {
+                print!("{}", c_src);
+                return Ok(0);
+            }
+            let target = out_path.unwrap_or_else(|| {
+                let p = Path::new(&file);
+                let stem = p.file_stem().and_then(|s| s.to_str()).unwrap_or("ward_out");
+                let mut out = PathBuf::from(stem);
+                if cfg!(windows) {
+                    out.set_extension("exe");
+                }
+                out
+            });
+            codegen_c::compile_c_to_binary(&c_src, &target)?;
+            println!("built {}", target.display());
+            Ok(0)
+        }
         "sandbox" => {
             if args.len() != 1 {
                 print_usage();
@@ -1001,17 +1059,46 @@ fn run_cli() -> Result<i32, String> {
                 "missing script file".to_string()
             })?;
             let t0 = Instant::now();
-            let program = if let Some(ref expected) = flags.verify_sha256 {
-                let (_, bytes) = verify_file_sha256(path, expected)?;
+            let (file_hash, bytes) = if let Some(ref expected) = flags.verify_sha256 {
+                verify_file_sha256(path, expected)?
+            } else {
+                let raw = fs::read(path).map_err(|e| format!("cannot read '{}': {}", path, e))?;
+                (crypto::sha256_bytes(&raw), raw)
+            };
+            // Fast path: check integrity-verified `.wardc` cache before UTF-8/import/lex/parse.
+            let body_bytes = bytes.strip_prefix(b"\xef\xbb\xbf").unwrap_or(&bytes);
+            let has_import = body_bytes
+                .split(|&b| b == b'\n')
+                .any(|line| line.trim_ascii_start().starts_with(b"import"));
+            if !has_import {
+                if let Some((caps, compiled)) = cache::load(&file_hash) {
+                    return run_compiled(&caps, &compiled, &flags, t0);
+                }
+                let entry_src = String::from_utf8(bytes)
+                    .map_err(|e| format!("cannot decode '{}' as UTF-8: {}", path, e))?;
+                let entry_clean = entry_src.trim_start_matches('\u{feff}');
+                let tokens = lexer::tokenize(entry_clean).map_err(|e| e.to_string())?;
+                let program = parser::parse(tokens).map_err(|e| e.to_string())?;
+                checker::check(&program).map_err(|e| e.to_string())?;
+                let compiled = vm::compile_to_bytecode(&program).map_err(|e| e.to_string())?;
+                cache::store(&file_hash, &program.caps, &compiled);
+                run_compiled(&program.caps, &compiled, &flags, t0)
+            } else {
                 let entry_src = String::from_utf8(bytes)
                     .map_err(|e| format!("cannot decode '{}' as UTF-8: {}", path, e))?;
                 let expanded = modules::load_with_imports_from_source(Path::new(path), &entry_src)
                     .map_err(|e| e.to_string())?;
-                parse_and_check_src(&expanded).map_err(|e| e.to_string())?
-            } else {
-                load_and_check(path).map_err(|e| e.to_string())?
-            };
-            run_program(&program, &flags, t0)
+                let expanded_hash = crypto::sha256_hex(&expanded);
+                if let Some((caps, compiled)) = cache::load(&expanded_hash) {
+                    return run_compiled(&caps, &compiled, &flags, t0);
+                }
+                let tokens = lexer::tokenize(&expanded).map_err(|e| e.to_string())?;
+                let program = parser::parse(tokens).map_err(|e| e.to_string())?;
+                checker::check(&program).map_err(|e| e.to_string())?;
+                let compiled = vm::compile_to_bytecode(&program).map_err(|e| e.to_string())?;
+                cache::store(&expanded_hash, &program.caps, &compiled);
+                run_compiled(&program.caps, &compiled, &flags, t0)
+            }
         }
         other => {
             print_usage();
