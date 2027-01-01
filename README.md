@@ -50,6 +50,12 @@ WARD addresses that gap by requiring scripts to **declare every side effect upfr
 - Rust stable toolchain (`rustc` / `cargo`, edition `2021`).
 - Optional: Python 3.12+ to run the `uslbs/` benchmark framework.
 
+### Installation (crates.io)
+```bash
+cargo install ward-lang
+ward version
+```
+
 ### Installation (from source)
 ```bash
 git clone https://github.com/SHAURYASANYAL3/ward.git
