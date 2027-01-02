@@ -1157,6 +1157,7 @@ p.age > 30\n\
 arr[0] > 1\n\
 count + 1 > 1 && msg.contains(\"$(echo bad > '{}')\")\n\
 false && echo \"$(echo eager > '{}')\"\n\
+echo ok && echo \"$(echo \"a && b\")\"\n\
 exit\n",
         r6_marker.to_string_lossy().replace('\\', "/"),
         eager_marker.to_string_lossy().replace('\\', "/"),
@@ -1179,7 +1180,8 @@ exit\n",
         .write_all(script.as_bytes())
         .unwrap();
     drop(child.stdin.take());
-    let _out = child.wait_with_output().unwrap();
+    let out = child.wait_with_output().unwrap();
+    let stdout = String::from_utf8_lossy(&out.stdout);
 
     assert!(
         !planted_marker.exists(),
@@ -1196,6 +1198,10 @@ exit\n",
     assert!(
         !eager_marker.exists(),
         "R2 regression: $(...) executed eagerly on short-circuited `false && ...`"
+    );
+    assert!(
+        stdout.contains("a && b"),
+        "nested double-quoted $(...) with `&&` failed to preserve segment; stdout={stdout}"
     );
     let _ = fs::remove_dir_all(&dir);
 }

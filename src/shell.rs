@@ -1919,12 +1919,17 @@ fn split_chain_segments(header: &str) -> Result<Vec<(Option<ChainOp>, String)>, 
     let mut cur = String::new();
     let mut prev_op: Option<ChainOp> = None;
     let mut quote: Option<char> = None;
-    let mut cmd_subst_depth = 0usize;
     let mut i = 0;
 
     while i < chars.len() {
         let c = chars[i];
         if let Some(q) = quote {
+            if c == '$' && q == '"' && i + 1 < chars.len() && chars[i + 1] == '(' {
+                let (_, next_i) = extract_cmd_subst(&chars, i)?;
+                cur.extend(&chars[i..next_i]);
+                i = next_i;
+                continue;
+            }
             cur.push(c);
             if c == '\\' && q == '"' && i + 1 < chars.len() {
                 cur.push(chars[i + 1]);
@@ -1944,22 +1949,9 @@ fn split_chain_segments(header: &str) -> Result<Vec<(Option<ChainOp>, String)>, 
             continue;
         }
         if c == '$' && i + 1 < chars.len() && chars[i + 1] == '(' {
-            cmd_subst_depth += 1;
-            cur.push('$');
-            cur.push('(');
-            i += 2;
-            continue;
-        }
-        if cmd_subst_depth > 0 {
-            if c == '\'' || c == '"' {
-                quote = Some(c);
-            } else if c == '(' {
-                cmd_subst_depth += 1;
-            } else if c == ')' {
-                cmd_subst_depth -= 1;
-            }
-            cur.push(c);
-            i += 1;
+            let (_, next_i) = extract_cmd_subst(&chars, i)?;
+            cur.extend(&chars[i..next_i]);
+            i = next_i;
             continue;
         }
         match c {

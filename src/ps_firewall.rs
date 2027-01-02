@@ -665,6 +665,7 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "requires powershell on PATH"]
     fn bootstrap_enforces_module_allowlist_and_blocks_dangerous_aliases_runtime() {
         let p = PsPolicy {
             allow_modules: vec![
