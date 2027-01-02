@@ -363,15 +363,17 @@ impl PsDaemon {
 
         let has_init = config.init_script.is_some();
         let bootstrap = build_bootstrap_script(has_init);
-        let encoded = encode_powershell_command(&bootstrap);
+        let bootstrap_b64 = base64_encode(bootstrap.as_bytes());
+        // Pass a tiny loader on the command line so the server loop never hits
+        // Windows' 32 KB CreateProcess limit.
+        let loader = "$u=New-Object System.Text.UTF8Encoding($false);[Console]::InputEncoding=$u;[Console]::OutputEncoding=$u;$OutputEncoding=$u;$b=[Console]::In.ReadLine();if($b){.([scriptblock]::Create($u.GetString([Convert]::FromBase64String($b))))}";
+        let encoded = encode_powershell_command(loader);
 
         let mut cmd = Command::new(&shell_path);
         cmd.arg("-NoLogo").arg("-NonInteractive");
         if config.no_profile {
             cmd.arg("-NoProfile");
         }
-        #[cfg(windows)]
-        cmd.arg("-ExecutionPolicy").arg("Bypass");
         cmd.arg("-EncodedCommand")
             .arg(encoded)
             .stdin(Stdio::piped())
@@ -394,10 +396,14 @@ impl PsDaemon {
         })?;
 
         let pid = child.id();
-        let stdin = child
+        let mut stdin = child
             .stdin
             .take()
             .ok_or_else(|| PsDaemonError::Disconnected("failed to capture child stdin".into()))?;
+        stdin
+            .write_all(bootstrap_b64.as_bytes())
+            .and_then(|()| stdin.write_all(b"\n"))
+            .and_then(|()| stdin.flush())?;
         let stdout = child
             .stdout
             .take()
@@ -609,6 +615,7 @@ impl PsDaemon {
                 "module name must not be empty".to_string(),
             ));
         }
+        crate::ps_firewall::validate_identifier(trimmed).map_err(PsDaemonError::InvalidInput)?;
         let id = self.alloc_id();
         let req = format!(
             r#"{{"id":{id},"op":"import_module","name":{}}}"#,
@@ -990,6 +997,7 @@ $__utf8 = New-Object System.Text.UTF8Encoding($false)
 [Console]::OutputEncoding = $__utf8
 $OutputEncoding = $__utf8
 $__hasInit = {has_init_ps}
+$runspace = $null
 
 function __WardSendJson([hashtable]$Obj) {{
     $json = $Obj | ConvertTo-Json -Compress -Depth 8
@@ -1096,28 +1104,56 @@ while ($true) {{
             $__stderr = ''
             $__ok = $true
             $__code = 0
-            $global:LASTEXITCODE = 0
-            $Error.Clear()
             try {{
-                $__sb = [scriptblock]::Create([string]$__req.script)
-                $__raw = @(. $__sb 2>&1 6>&1)
-                $__outItems = New-Object System.Collections.ArrayList
-                $__errItems = New-Object System.Collections.ArrayList
-                foreach ($__item in $__raw) {{
-                    if ($__item -is [System.Management.Automation.ErrorRecord]) {{
-                        [void]$__errItems.Add($__item.ToString())
-                    }} else {{
-                        [void]$__outItems.Add($__item)
+                if ($null -ne $runspace) {{
+                    $__ps = [powershell]::Create()
+                    $__ps.Runspace = $runspace
+                    try {{
+                        [void]$__ps.AddScript([string]$__req.script)
+                        $__raw = @($__ps.Invoke())
+                        $__outItems = New-Object System.Collections.ArrayList
+                        $__errItems = New-Object System.Collections.ArrayList
+                        foreach ($__item in $__raw) {{
+                            [void]$__outItems.Add($__item)
+                        }}
+                        foreach ($__info in $__ps.Streams.Information) {{
+                            [void]$__outItems.Add($__info.MessageData)
+                        }}
+                        foreach ($__err in $__ps.Streams.Error) {{
+                            [void]$__errItems.Add($__err.ToString())
+                        }}
+                        $__stdout = __WardFormatOutput $__outItems
+                        if ($__errItems.Count -gt 0) {{
+                            $__stderr = ($__errItems -join "`n")
+                            $__ok = $false
+                            $__code = 1
+                        }}
+                    }} finally {{
+                        $__ps.Dispose()
                     }}
-                }}
-                $__stdout = __WardFormatOutput $__outItems
-                if ($__errItems.Count -gt 0) {{
-                    $__stderr = ($__errItems -join "`n")
-                    $__ok = $false
-                    $__code = 1
-                }} elseif ($null -ne $global:LASTEXITCODE -and [int]$global:LASTEXITCODE -ne 0) {{
-                    $__code = [int]$global:LASTEXITCODE
-                    $__ok = $false
+                }} else {{
+                    $global:LASTEXITCODE = 0
+                    $Error.Clear()
+                    $__sb = [scriptblock]::Create([string]$__req.script)
+                    $__raw = @(. $__sb 2>&1 6>&1)
+                    $__outItems = New-Object System.Collections.ArrayList
+                    $__errItems = New-Object System.Collections.ArrayList
+                    foreach ($__item in $__raw) {{
+                        if ($__item -is [System.Management.Automation.ErrorRecord]) {{
+                            [void]$__errItems.Add($__item.ToString())
+                        }} else {{
+                            [void]$__outItems.Add($__item)
+                        }}
+                    }}
+                    $__stdout = __WardFormatOutput $__outItems
+                    if ($__errItems.Count -gt 0) {{
+                        $__stderr = ($__errItems -join "`n")
+                        $__ok = $false
+                        $__code = 1
+                    }} elseif ($null -ne $global:LASTEXITCODE -and [int]$global:LASTEXITCODE -ne 0) {{
+                        $__code = [int]$global:LASTEXITCODE
+                        $__ok = $false
+                    }}
                 }}
             }} catch {{
                 $__ok = $false
@@ -1138,8 +1174,30 @@ while ($true) {{
             $__ok = $true
             $__code = 0
             try {{
-                $__mod = Import-Module -Name ([string]$__req.name) -Global -PassThru -ErrorAction Stop
-                $__stdout = __WardFormatOutput ($__mod | ForEach-Object {{ "$($_.Name) $($_.Version)" }})
+                $__modName = [string]$__req.name
+                if ($__modName -notmatch '^[A-Za-z0-9._-]+$') {{
+                    throw ("invalid module identifier: " + $__modName)
+                }}
+                if ($null -ne $runspace) {{
+                    $__ps = [powershell]::Create()
+                    $__ps.Runspace = $runspace
+                    try {{
+                        [void]$__ps.AddCommand('Import-Module').AddParameter('Name', $__modName).AddParameter('Global', $true).AddParameter('PassThru', $true).AddParameter('ErrorAction', 'Stop')
+                        $__raw = @($__ps.Invoke())
+                        if ($__ps.Streams.Error.Count -gt 0) {{
+                            $__ok = $false
+                            $__code = 1
+                            $__stderr = (($__ps.Streams.Error | ForEach-Object {{ $_.ToString() }}) -join "`n")
+                        }} else {{
+                            $__stdout = __WardFormatOutput ($__raw | ForEach-Object {{ "$($_.Name) $($_.Version)" }})
+                        }}
+                    }} finally {{
+                        $__ps.Dispose()
+                    }}
+                }} else {{
+                    $__mod = Import-Module -Name $__modName -Global -PassThru -ErrorAction Stop
+                    $__stdout = __WardFormatOutput ($__mod | ForEach-Object {{ "$($_.Name) $($_.Version)" }})
+                }}
             }} catch {{
                 $__ok = $false
                 $__stderr = $_.Exception.Message
@@ -1158,36 +1216,77 @@ while ($true) {{
             $__stderr = ''
             $__ok = $true
             $__code = 0
-            $global:LASTEXITCODE = 0
             try {{
                 $__name = [string]$__req.name
                 $__args = $__req.args
-                if ($null -eq $__args) {{
-                    $__raw = @(& $__name 2>&1 6>&1)
-                }} elseif ($__args -is [System.Collections.IList]) {{
-                    $__arr = __WardToHashtable $__args
-                    $__raw = @(& $__name @__arr 2>&1 6>&1)
-                }} else {{
-                    $__params = __WardToHashtable $__args
-                    $__raw = @(& $__name @__params 2>&1 6>&1)
-                }}
-                $__outItems = New-Object System.Collections.ArrayList
-                $__errItems = New-Object System.Collections.ArrayList
-                foreach ($__item in $__raw) {{
-                    if ($__item -is [System.Management.Automation.ErrorRecord]) {{
-                        [void]$__errItems.Add($__item.ToString())
-                    }} else {{
-                        [void]$__outItems.Add($__item)
+                if ($null -ne $runspace) {{
+                    $__ps = [powershell]::Create()
+                    $__ps.Runspace = $runspace
+                    try {{
+                        [void]$__ps.AddCommand($__name)
+                        if ($null -ne $__args) {{
+                            if ($__args -is [System.Collections.IList]) {{
+                                $__arr = __WardToHashtable $__args
+                                foreach ($__a in $__arr) {{
+                                    [void]$__ps.AddArgument($__a)
+                                }}
+                            }} else {{
+                                $__params = __WardToHashtable $__args
+                                foreach ($__k in $__params.Keys) {{
+                                    [void]$__ps.AddParameter($__k, $__params[$__k])
+                                }}
+                            }}
+                        }}
+                        $__raw = @($__ps.Invoke())
+                        $__outItems = New-Object System.Collections.ArrayList
+                        $__errItems = New-Object System.Collections.ArrayList
+                        foreach ($__item in $__raw) {{
+                            [void]$__outItems.Add($__item)
+                        }}
+                        foreach ($__info in $__ps.Streams.Information) {{
+                            [void]$__outItems.Add($__info.MessageData)
+                        }}
+                        foreach ($__err in $__ps.Streams.Error) {{
+                            [void]$__errItems.Add($__err.ToString())
+                        }}
+                        $__stdout = __WardFormatOutput $__outItems
+                        if ($__errItems.Count -gt 0) {{
+                            $__stderr = ($__errItems -join "`n")
+                            $__ok = $false
+                            $__code = 1
+                        }}
+                    }} finally {{
+                        $__ps.Dispose()
                     }}
-                }}
-                $__stdout = __WardFormatOutput $__outItems
-                if ($__errItems.Count -gt 0) {{
-                    $__stderr = ($__errItems -join "`n")
-                    $__ok = $false
-                    $__code = 1
-                }} elseif ($null -ne $global:LASTEXITCODE -and [int]$global:LASTEXITCODE -ne 0) {{
-                    $__code = [int]$global:LASTEXITCODE
-                    $__ok = $false
+                }} else {{
+                    $global:LASTEXITCODE = 0
+                    if ($null -eq $__args) {{
+                        $__raw = @(& $__name 2>&1 6>&1)
+                    }} elseif ($__args -is [System.Collections.IList]) {{
+                        $__arr = __WardToHashtable $__args
+                        $__raw = @(& $__name @__arr 2>&1 6>&1)
+                    }} else {{
+                        $__params = __WardToHashtable $__args
+                        $__raw = @(& $__name @__params 2>&1 6>&1)
+                    }}
+                    $__outItems = New-Object System.Collections.ArrayList
+                    $__errItems = New-Object System.Collections.ArrayList
+                    foreach ($__item in $__raw) {{
+                        if ($__item -is [System.Management.Automation.ErrorRecord]) {{
+                            [void]$__errItems.Add($__item.ToString())
+                        }} else {{
+                            [void]$__outItems.Add($__item)
+                        }}
+                    }}
+                    $__stdout = __WardFormatOutput $__outItems
+                    if ($__errItems.Count -gt 0) {{
+                        $__stderr = ($__errItems -join "`n")
+                        $__ok = $false
+                        $__code = 1
+                    }} elseif ($null -ne $global:LASTEXITCODE -and [int]$global:LASTEXITCODE -ne 0) {{
+                        $__code = [int]$global:LASTEXITCODE
+                        $__ok = $false
+                    }}
                 }}
             }} catch {{
                 $__ok = $false
@@ -1204,7 +1303,11 @@ while ($true) {{
         }}
         'loaded_modules' {{
             try {{
-                $__mods = @(Get-Module | ForEach-Object {{ [string]$_.Name }})
+                if ($null -ne $runspace) {{
+                    $__mods = @($runspace.InitialSessionState.Modules | ForEach-Object {{ [string]$_.Name }})
+                }} else {{
+                    $__mods = @(Get-Module | ForEach-Object {{ [string]$_.Name }})
+                }}
                 __WardSendJson @{{
                     id = $__id
                     ok = $true
@@ -1813,6 +1916,10 @@ mod tests {
             .expect("import_module failed");
         assert!(imp.ok, "stderr: {}", imp.stderr);
         assert!(daemon.import_module("   ", 1_000).is_err());
+        assert!(daemon.import_module(r"C:\evil.psm1", 1_000).is_err());
+        assert!(daemon.import_module("./evil.psm1", 1_000).is_err());
+        assert!(daemon.import_module("/tmp/evil.psd1", 1_000).is_err());
+        assert!(daemon.import_module("Foo;whoami", 1_000).is_err());
 
         let mods = daemon.loaded_modules().expect("loaded_modules failed");
         assert!(
@@ -2066,6 +2173,49 @@ mod tests {
             cold_median_ms,
             warm_median_ms,
             cold_median_ms / warm_median_ms.max(0.001)
+        );
+
+        daemon.shutdown().expect("shutdown failed");
+    }
+
+    #[test]
+    #[ignore = "requires pwsh or powershell on PATH"]
+    fn live_daemon_executes_inside_restricted_constrained_runspace() {
+        let policy = crate::ps_firewall::PsPolicy {
+            allow_modules: vec![],
+            allow_cmdlets: vec!["Get-Date".to_string()],
+            allow_full_language: false,
+            dry_run: false,
+        };
+        let cfg = DaemonConfig {
+            init_script: Some(policy.build_runspace_bootstrap().unwrap()),
+            ..DaemonConfig::default()
+        };
+        let mut daemon = PsDaemon::start(cfg).expect("start restricted daemon failed");
+
+        let ok = daemon
+            .call_cmdlet("Get-Date", r#"{"Format":"yyyy"}"#, 10_000)
+            .expect("call_cmdlet Get-Date failed");
+        assert!(ok.ok, "stderr: {}", ok.stderr);
+        assert_eq!(ok.stdout.trim().len(), 4);
+
+        let blocked = daemon
+            .call_cmdlet("Remove-Item", r#"{"Path":"nonexistent"}"#, 10_000)
+            .expect("call_cmdlet Remove-Item RPC failed");
+        assert!(!blocked.ok, "Remove-Item must be blocked inside $runspace");
+
+        let lm = daemon
+            .exec("$ExecutionContext.SessionState.LanguageMode", 10_000)
+            .expect("exec LanguageMode failed");
+        assert!(lm.ok, "stderr: {}", lm.stderr);
+        assert_eq!(lm.stdout.trim(), "ConstrainedLanguage");
+
+        let blocked_iex = daemon
+            .exec("Invoke-Expression '1+1'", 10_000)
+            .expect("exec iex RPC failed");
+        assert!(
+            !blocked_iex.ok,
+            "Invoke-Expression must be blocked inside $runspace"
         );
 
         daemon.shutdown().expect("shutdown failed");

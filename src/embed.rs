@@ -18,6 +18,8 @@ pub struct Policy {
     pub proc_read: bool,
     pub proc_kill: bool,
     pub exec: HashSet<String>,
+    pub ps_cmdlet: HashSet<String>,
+    pub ps_module: HashSet<String>,
     pub dry_run: bool,
     pub exec_timeout_ms: u64,
     pub max_file_read_bytes: u64,
@@ -39,6 +41,8 @@ impl Default for Policy {
             proc_read: false,
             proc_kill: false,
             exec: HashSet::new(),
+            ps_cmdlet: HashSet::new(),
+            ps_module: HashSet::new(),
             dry_run: false,
             exec_timeout_ms: 30_000,
             max_file_read_bytes: effects::DEFAULT_MAX_FILE_READ_BYTES,
@@ -117,6 +121,8 @@ impl Policy {
             Cap::ProcRead => self.proc_read,
             Cap::ProcKill => self.proc_kill,
             Cap::Exec(b) => self.exec.contains(b),
+            Cap::PsCmdlet(c) => self.ps_cmdlet.iter().any(|g| g.eq_ignore_ascii_case(c)),
+            Cap::PsModule(m) => self.ps_module.iter().any(|g| g.eq_ignore_ascii_case(m)),
         })
     }
 }

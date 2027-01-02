@@ -299,6 +299,14 @@ fn encode_with_key(
                 buf.push(8);
                 put_str(&mut buf, s);
             }
+            Cap::PsCmdlet(s) => {
+                buf.push(9);
+                put_str(&mut buf, s);
+            }
+            Cap::PsModule(s) => {
+                buf.push(10);
+                put_str(&mut buf, s);
+            }
         }
     }
 
@@ -391,6 +399,8 @@ fn decode_with_key(
             6 => Cap::ProcRead,
             7 => Cap::ProcKill,
             8 => Cap::Exec(cur.get_str()?),
+            9 => Cap::PsCmdlet(cur.get_str()?),
+            10 => Cap::PsModule(cur.get_str()?),
             _ => return None,
         };
         caps.push(CapDecl { cap });

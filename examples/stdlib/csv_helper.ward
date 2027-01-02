@@ -1,0 +1,31 @@
+// Reusable CSV helper for Ward scripts.
+fn csv_parse(text) {
+  let mut rows = []
+  for raw in text.lines() {
+    let line = raw.trim()
+    if line != "" {
+      let mut fields = []
+      for cell in line.split(",") {
+        fields = fields.push(cell.trim())
+      }
+      rows = rows.push(fields)
+    }
+  }
+  return rows
+}
+
+fn csv_format(rows) {
+  let mut out = []
+  for row in rows {
+    out = out.push(row.join(","))
+  }
+  return out.join("\n")
+}
+
+let sample = "name,role\nAlice,admin\nBob,dev\n"
+let parsed = csv_parse(sample)
+assert_eq(len(parsed), 3)
+assert_eq(parsed[1][0], "Alice")
+assert_eq(parsed[2][1], "dev")
+assert_eq(csv_format(parsed), "name,role\nAlice,admin\nBob,dev")
+print("csv_helper ok")

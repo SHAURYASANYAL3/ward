@@ -857,9 +857,15 @@ mod imp {
                 lib: std::mem::ManuallyDrop::new(lib),
                 unload_on_drop: true,
                 path: path.to_path_buf(),
-                initialize_for_runtime_config: unsafe { std::mem::transmute(init_ptr) },
-                get_runtime_delegate: unsafe { std::mem::transmute(delegate_ptr) },
-                close: unsafe { std::mem::transmute(close_ptr) },
+                initialize_for_runtime_config: unsafe {
+                    std::mem::transmute::<*mut c_void, HostfxrInitializeForRuntimeConfigFn>(
+                        init_ptr,
+                    )
+                },
+                get_runtime_delegate: unsafe {
+                    std::mem::transmute::<*mut c_void, HostfxrGetRuntimeDelegateFn>(delegate_ptr)
+                },
+                close: unsafe { std::mem::transmute::<*mut c_void, HostfxrCloseFn>(close_ptr) },
             })
         }
 
@@ -982,7 +988,9 @@ mod imp {
                     detail: hostfxr_status_message(status),
                 });
             }
-            Ok(unsafe { std::mem::transmute(delegate) })
+            Ok(unsafe {
+                std::mem::transmute::<*mut c_void, LoadAssemblyAndGetFunctionPointerFn>(delegate)
+            })
         }
 
         /// Load a managed assembly and return a pointer to the requested method.

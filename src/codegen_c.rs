@@ -811,8 +811,32 @@ static char *w_concat(const char *a, const char *b) {
     memcpy(out + la, b, lb + 1);
     return out;
 }
+#ifdef _WIN32
+#include <windows.h>
+#include <direct.h>
+static wchar_t *w_utf8_to_wide(const char *s) {
+    int n = MultiByteToWideChar(CP_UTF8, 0, s, -1, NULL, 0);
+    if (n <= 0) w_die("invalid UTF-8 path: ", s);
+    wchar_t *out = (wchar_t *)malloc((size_t)n * sizeof(wchar_t));
+    if (!out) w_die("out of memory", NULL);
+    MultiByteToWideChar(CP_UTF8, 0, s, -1, out, n);
+    return out;
+}
+static FILE *w_fopen(const char *path, const char *mode) {
+    wchar_t *wp = w_utf8_to_wide(path);
+    wchar_t *wm = w_utf8_to_wide(mode);
+    FILE *f = _wfopen(wp, wm);
+    free(wp);
+    free(wm);
+    return f;
+}
+#else
+static FILE *w_fopen(const char *path, const char *mode) {
+    return fopen(path, mode);
+}
+#endif
 static char *w_fs_read(const char *path) {
-    FILE *f = fopen(path, "rb");
+    FILE *f = w_fopen(path, "rb");
     if (!f) w_die("cannot open file: ", path);
     if (fseek(f, 0, SEEK_END) != 0) w_die("cannot seek file: ", path);
     long n = ftell(f);
@@ -826,37 +850,45 @@ static char *w_fs_read(const char *path) {
     return buf;
 }
 static void w_fs_write(const char *path, const char *content) {
-    FILE *f = fopen(path, "wb");
+    FILE *f = w_fopen(path, "wb");
     if (!f) w_die("cannot open file for writing: ", path);
     size_t n = strlen(content);
     if (n > 0 && fwrite(content, 1, n, f) != n) w_die("write failed: ", path);
     fclose(f);
 }
 static void w_fs_append(const char *path, const char *content) {
-    FILE *f = fopen(path, "ab");
+    FILE *f = w_fopen(path, "ab");
     if (!f) w_die("cannot open file for appending: ", path);
     size_t n = strlen(content);
     if (n > 0 && fwrite(content, 1, n, f) != n) w_die("append failed: ", path);
     fclose(f);
 }
 static bool w_fs_exists(const char *path) {
-    FILE *f = fopen(path, "rb");
+    FILE *f = w_fopen(path, "rb");
     if (f) { fclose(f); return true; }
     return false;
 }
-static void w_fs_delete(const char *path) {
-    if (remove(path) != 0) w_die("cannot delete file: ", path);
-}
 #ifdef _WIN32
-#include <direct.h>
+static void w_fs_delete(const char *path) {
+    wchar_t *wp = w_utf8_to_wide(path);
+    int rc = _wremove(wp);
+    free(wp);
+    if (rc != 0) w_die("cannot delete file: ", path);
+}
 static void w_fs_mkdir(const char *path) {
-    if (_mkdir(path) != 0) {
-        FILE *f = fopen(path, "rb");
+    wchar_t *wp = w_utf8_to_wide(path);
+    int rc = _wmkdir(wp);
+    free(wp);
+    if (rc != 0) {
+        FILE *f = w_fopen(path, "rb");
         if (f) { fclose(f); return; }
         /* Ignore already-existing directory error (EEXIST) */
     }
 }
 #else
+static void w_fs_delete(const char *path) {
+    if (remove(path) != 0) w_die("cannot delete file: ", path);
+}
 #include <errno.h>
 #include <sys/stat.h>
 static void w_fs_mkdir(const char *path) {

@@ -1,0 +1,25 @@
+// Reusable HTTP JSON wrapper for Ward scripts.
+allow net.get("api.example.com")
+
+struct JsonResponse {
+  ok: bool,
+  code: int,
+  data: any,
+  error: str,
+}
+
+fn http_get_json(url, headers) uses [net.get] {
+  let resp = http.request("GET", url, "", "application/json", headers)
+  if !resp.ok {
+    return JsonResponse { ok: false, code: resp.code, data: null, error: resp.stderr }
+  }
+  if resp.stdout == "" {
+    return JsonResponse { ok: true, code: resp.code, data: null, error: "" }
+  }
+  return JsonResponse { ok: true, code: resp.code, data: json.parse(resp.stdout), error: "" }
+}
+
+// Dry-run / smoke check without requiring live internet access:
+let r = http_get_json("https://api.example.com/v1/status", json.parse("{}"))
+assert_eq(r.ok, true)
+print("http_json ok")

@@ -77,6 +77,8 @@ struct Grants {
     proc_read: bool,
     proc_kill: bool,
     exec: HashSet<String>,
+    ps_cmdlet: HashSet<String>,
+    ps_module: HashSet<String>,
 }
 
 impl Grants {
@@ -107,6 +109,8 @@ impl Grants {
             Cap::ProcRead => self.proc_read,
             Cap::ProcKill => self.proc_kill,
             Cap::Exec(b) => self.exec.contains(b),
+            Cap::PsCmdlet(c) => self.ps_cmdlet.contains(&c.to_ascii_lowercase()),
+            Cap::PsModule(m) => self.ps_module.contains(&m.to_ascii_lowercase()),
         })
     }
 }
@@ -178,7 +182,178 @@ fn run_compiled(
     }
 }
 
+fn is_effectful_call(callee: &str) -> bool {
+    matches!(
+        callee,
+        "fs.read"
+            | "fs.read_chunk"
+            | "fs.list"
+            | "fs.exists"
+            | "fs.stat"
+            | "fs.glob"
+            | "fs.write"
+            | "fs.append"
+            | "fs.write_bytes"
+            | "fs.mkdir"
+            | "fs.delete"
+            | "fs.copy"
+            | "fs.move"
+            | "env.get"
+            | "http.get"
+            | "http.post"
+            | "http.put"
+            | "http.delete"
+            | "http.request"
+            | "http.serve"
+            | "proc.list"
+            | "proc.kill"
+            | "exec"
+            | "exec_timeout"
+            | "par.exec"
+            | "ps.call"
+    )
+}
+
+fn collect_conditional_effects_expr(
+    expr: &ast::Expr,
+    in_cond_or_loop: bool,
+    out: &mut std::collections::BTreeSet<String>,
+) {
+    use ast::Expr;
+    match expr {
+        Expr::Call { callee, args, .. } => {
+            if in_cond_or_loop && is_effectful_call(callee) {
+                out.insert(callee.clone());
+            }
+            for a in args {
+                collect_conditional_effects_expr(a, in_cond_or_loop, out);
+            }
+        }
+        Expr::MethodCall { target, args, .. } => {
+            collect_conditional_effects_expr(target, in_cond_or_loop, out);
+            for a in args {
+                collect_conditional_effects_expr(a, in_cond_or_loop, out);
+            }
+        }
+        Expr::Binary { left, right, .. } => {
+            collect_conditional_effects_expr(left, in_cond_or_loop, out);
+            collect_conditional_effects_expr(right, in_cond_or_loop, out);
+        }
+        Expr::Unary { expr: inner, .. } | Expr::Field { target: inner, .. } => {
+            collect_conditional_effects_expr(inner, in_cond_or_loop, out);
+        }
+        Expr::Index { target, index, .. } => {
+            collect_conditional_effects_expr(target, in_cond_or_loop, out);
+            collect_conditional_effects_expr(index, in_cond_or_loop, out);
+        }
+        Expr::List(items, _) => {
+            for e in items {
+                collect_conditional_effects_expr(e, in_cond_or_loop, out);
+            }
+        }
+        Expr::StructInit { fields, .. } => {
+            for (_, e) in fields {
+                collect_conditional_effects_expr(e, in_cond_or_loop, out);
+            }
+        }
+        Expr::Lambda { body, .. } => {
+            for s in body {
+                collect_conditional_effects_stmt(s, true, out);
+            }
+        }
+        Expr::Int(_, _)
+        | Expr::Float(_, _)
+        | Expr::Bool(_, _)
+        | Expr::Str(_, _)
+        | Expr::Null(_)
+        | Expr::Var(_, _) => {}
+    }
+}
+
+fn collect_conditional_effects_stmt(
+    stmt: &ast::Stmt,
+    in_cond_or_loop: bool,
+    out: &mut std::collections::BTreeSet<String>,
+) {
+    use ast::Stmt;
+    match stmt {
+        Stmt::Let { expr, .. }
+        | Stmt::Assign { expr, .. }
+        | Stmt::Expr(expr)
+        | Stmt::Return {
+            expr: Some(expr), ..
+        } => {
+            collect_conditional_effects_expr(expr, in_cond_or_loop, out);
+        }
+        Stmt::If {
+            cond,
+            then_body,
+            else_body,
+        } => {
+            collect_conditional_effects_expr(cond, in_cond_or_loop, out);
+            for s in then_body {
+                collect_conditional_effects_stmt(s, true, out);
+            }
+            if let Some(eb) = else_body {
+                for s in eb {
+                    collect_conditional_effects_stmt(s, true, out);
+                }
+            }
+        }
+        Stmt::For { iter, body, .. } => {
+            collect_conditional_effects_expr(iter, in_cond_or_loop, out);
+            for s in body {
+                collect_conditional_effects_stmt(s, true, out);
+            }
+        }
+        Stmt::While { cond, body } => {
+            collect_conditional_effects_expr(cond, in_cond_or_loop, out);
+            for s in body {
+                collect_conditional_effects_stmt(s, true, out);
+            }
+        }
+        Stmt::Try {
+            try_body,
+            catch_body,
+            ..
+        } => {
+            for s in try_body {
+                collect_conditional_effects_stmt(s, true, out);
+            }
+            for s in catch_body {
+                collect_conditional_effects_stmt(s, true, out);
+            }
+        }
+        Stmt::Fn { body, .. } => {
+            for s in body {
+                collect_conditional_effects_stmt(s, true, out);
+            }
+        }
+        Stmt::Return { expr: None, .. }
+        | Stmt::Break(_)
+        | Stmt::Continue(_)
+        | Stmt::Struct { .. } => {}
+    }
+}
+
+fn collect_conditional_effects(program: &Program) -> Vec<String> {
+    let mut found = std::collections::BTreeSet::new();
+    for s in &program.stmts {
+        collect_conditional_effects_stmt(s, false, &mut found);
+    }
+    found.into_iter().collect()
+}
+
 fn run_program(program: &Program, flags: &RunFlags, t0: Instant) -> Result<i32, String> {
+    if flags.dry_run {
+        let cond_fx = collect_conditional_effects(program);
+        if !cond_fx.is_empty() {
+            println!(
+                "[dry-run] static note: conditional/loop effectful calls may not be executed: {}",
+                cond_fx.join(", ")
+            );
+        }
+    }
     let compiled = vm::compile_to_bytecode(program).map_err(|e| e.to_string())?;
     run_compiled(&program.caps, &compiled, flags, t0)
 }
@@ -1272,6 +1447,16 @@ fn parse_run_flags(args: &[String]) -> Result<RunFlags, String> {
                 grants
                     .exec
                     .insert(take_value(args, &mut i, "--allow-exec")?);
+            }
+            "--allow-ps-cmdlet" => {
+                grants
+                    .ps_cmdlet
+                    .insert(take_value(args, &mut i, "--allow-ps-cmdlet")?.to_ascii_lowercase());
+            }
+            "--allow-ps-module" => {
+                grants
+                    .ps_module
+                    .insert(take_value(args, &mut i, "--allow-ps-module")?.to_ascii_lowercase());
             }
             other if other.starts_with('-') && other != "-" => {
                 return Err(format!("unknown flag '{}'", other));

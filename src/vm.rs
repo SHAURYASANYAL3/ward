@@ -558,6 +558,7 @@ pub(crate) enum Builtin {
     Assert,
     AssertEq,
     AssertNe,
+    PsCall,
 }
 
 impl Builtin {
@@ -640,6 +641,7 @@ impl Builtin {
             x if x == Self::Assert as u8 => Self::Assert,
             x if x == Self::AssertEq as u8 => Self::AssertEq,
             x if x == Self::AssertNe as u8 => Self::AssertNe,
+            x if x == Self::PsCall as u8 => Self::PsCall,
             _ => return None,
         })
     }
@@ -1450,6 +1452,7 @@ impl<'c> FnBuilder<'c> {
                     "par.exec" => Some(Builtin::ParExec),
                     "exec_timeout" => Some(Builtin::ExecTimeout),
                     "exec" => Some(Builtin::Exec),
+                    "ps.call" => Some(Builtin::PsCall),
                     "assert" => Some(Builtin::Assert),
                     "assert_eq" => Some(Builtin::AssertEq),
                     "assert_ne" => Some(Builtin::AssertNe),
@@ -3745,6 +3748,21 @@ fn call_builtin(b: Builtin, args: Vec<Value>, effects: &Effects) -> Result<Value
             Ok(Value::List(items))
         }
         Builtin::ProcKill => Ok(Value::Bool(effects.proc_kill(expect_int(&args[0])?)?)),
+        Builtin::PsCall => {
+            let cmdlet = expect_str(&args[0])?;
+            let args_json = if args.len() >= 2 {
+                expect_str(&args[1])?
+            } else {
+                ""
+            };
+            let out = effects.ps_call(cmdlet, args_json)?;
+            Ok(Value::Result {
+                ok: out.ok,
+                code: out.code,
+                stdout: out.stdout,
+                stderr: out.stderr,
+            })
+        }
         Builtin::ExecTimeout => {
             let bin = expect_str(&args[0])?;
             let raw_args = match &args[1] {

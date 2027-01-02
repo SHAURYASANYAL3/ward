@@ -17,6 +17,7 @@ pub fn check_with_mode(program: &Program, test_mode: bool) -> Result<(), WardErr
     let mut has_proc_read = false;
     let mut has_proc_kill = false;
     let mut allowed_exec: Vec<&str> = Vec::new();
+    let mut allowed_ps_cmdlets: Vec<&str> = Vec::new();
 
     if test_mode {
         has_fs_read = true;
@@ -27,6 +28,7 @@ pub fn check_with_mode(program: &Program, test_mode: bool) -> Result<(), WardErr
         has_proc_read = true;
         has_proc_kill = true;
         allowed_exec.push("*");
+        allowed_ps_cmdlets.push("*");
     }
 
     for decl in &program.caps {
@@ -40,6 +42,8 @@ pub fn check_with_mode(program: &Program, test_mode: bool) -> Result<(), WardErr
             Cap::ProcRead => has_proc_read = true,
             Cap::ProcKill => has_proc_kill = true,
             Cap::Exec(bin) => allowed_exec.push(bin.as_str()),
+            Cap::PsCmdlet(cmdlet) => allowed_ps_cmdlets.push(cmdlet.as_str()),
+            Cap::PsModule(_) => {}
         }
     }
 
@@ -78,6 +82,7 @@ pub fn check_with_mode(program: &Program, test_mode: bool) -> Result<(), WardErr
         has_proc_read,
         has_proc_kill,
         allowed_exec,
+        allowed_ps_cmdlets,
         user_fns,
         fn_effects,
         closure_vars,
@@ -218,6 +223,7 @@ struct CheckCtx<'a> {
     has_proc_read: bool,
     has_proc_kill: bool,
     allowed_exec: Vec<&'a str>,
+    allowed_ps_cmdlets: Vec<&'a str>,
     user_fns: HashMap<&'a str, usize>,
     fn_effects: HashMap<&'a str, Vec<&'a str>>,
     closure_vars: HashMap<String, Option<usize>>,
@@ -247,6 +253,7 @@ impl<'a> CheckCtx<'a> {
             has_proc_read: self.has_proc_read,
             has_proc_kill: self.has_proc_kill,
             allowed_exec: self.allowed_exec.clone(),
+            allowed_ps_cmdlets: self.allowed_ps_cmdlets.clone(),
             user_fns: self.user_fns.clone(),
             fn_effects: self.fn_effects.clone(),
             closure_vars: self.closure_vars.clone(),
@@ -716,6 +723,59 @@ impl<'a> CheckCtx<'a> {
                                 "cap",
                                 "'par.exec' requires at least one allow exec(\"...\") declaration",
                             ));
+                        }
+                        Ok(())
+                    }
+                    "ps.call" => {
+                        if args.len() != 1 && args.len() != 2 {
+                            return Err(WardError::new(
+                                *span,
+                                "check",
+                                format!("'ps.call' expects 1 or 2 argument(s), got {}", args.len()),
+                            ));
+                        }
+                        self.require_effect("ps.cmdlet", callee, *span)?;
+                        if !self.mock_effects && self.allowed_ps_cmdlets.is_empty() {
+                            return Err(WardError::new(
+                                *span,
+                                "cap",
+                                "'ps.call' requires an allow ps.cmdlet(...) declaration",
+                            ));
+                        }
+                        if let Some(Expr::Str(cmdlet, cmd_span)) = args.first() {
+                            if !self.mock_effects {
+                                #[cfg(feature = "ps-host")]
+                                {
+                                    let policy = crate::ps_firewall::PsPolicy {
+                                        allow_cmdlets: self
+                                            .allowed_ps_cmdlets
+                                            .iter()
+                                            .map(|s| s.to_string())
+                                            .collect(),
+                                        ..crate::ps_firewall::PsPolicy::default()
+                                    };
+                                    if let Err(msg) = policy.check_cmdlet(cmdlet) {
+                                        return Err(WardError::new(*cmd_span, "cap", msg));
+                                    }
+                                }
+                                #[cfg(not(feature = "ps-host"))]
+                                {
+                                    if !self
+                                        .allowed_ps_cmdlets
+                                        .iter()
+                                        .any(|p| p.eq_ignore_ascii_case(cmdlet))
+                                    {
+                                        return Err(WardError::new(
+                                            *cmd_span,
+                                            "cap",
+                                            format!(
+                                                "'ps.call(\"{}\")' is not declared in allow ps.cmdlet(...) headers",
+                                                cmdlet
+                                            ),
+                                        ));
+                                    }
+                                }
+                            }
                         }
                         Ok(())
                     }

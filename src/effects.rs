@@ -49,6 +49,11 @@ pub struct Effects {
     proc_read: bool,
     proc_kill: bool,
     exec_bins: HashSet<String>,
+    ps_cmdlets: Vec<String>,
+    #[cfg_attr(not(feature = "ps-host"), allow(dead_code))]
+    ps_modules: Vec<String>,
+    #[cfg(feature = "ps-host")]
+    ps_daemon: std::sync::Mutex<Option<crate::ps_daemon::PsDaemon>>,
     exec_timeout: Duration,
     max_file_read_bytes: u64,
     max_exec_output_bytes: u64,
@@ -92,6 +97,8 @@ impl Effects {
         let mut proc_read = false;
         let mut proc_kill = false;
         let mut exec_bins = HashSet::new();
+        let mut ps_cmdlets = Vec::new();
+        let mut ps_modules = Vec::new();
 
         for d in decls {
             match &d.cap {
@@ -117,6 +124,18 @@ impl Effects {
                 Cap::Exec(b) => {
                     exec_bins.insert(b.clone());
                 }
+                Cap::PsCmdlet(c) => {
+                    #[cfg(feature = "ps-host")]
+                    crate::ps_firewall::validate_pattern(c)
+                        .map_err(|e| WardError::runtime("cap", e))?;
+                    ps_cmdlets.push(c.clone());
+                }
+                Cap::PsModule(m) => {
+                    #[cfg(feature = "ps-host")]
+                    crate::ps_firewall::validate_pattern(m)
+                        .map_err(|e| WardError::runtime("cap", e))?;
+                    ps_modules.push(m.clone());
+                }
             }
         }
 
@@ -130,6 +149,10 @@ impl Effects {
             proc_read,
             proc_kill,
             exec_bins,
+            ps_cmdlets,
+            ps_modules,
+            #[cfg(feature = "ps-host")]
+            ps_daemon: std::sync::Mutex::new(None),
             exec_timeout: Duration::from_millis(exec_timeout_ms),
             max_file_read_bytes: max_file_read_bytes.max(1),
             max_exec_output_bytes: max_exec_output_bytes.max(1),
@@ -153,6 +176,10 @@ impl Effects {
             proc_read: false,
             proc_kill: false,
             exec_bins: HashSet::new(),
+            ps_cmdlets: Vec::new(),
+            ps_modules: Vec::new(),
+            #[cfg(feature = "ps-host")]
+            ps_daemon: std::sync::Mutex::new(None),
             exec_timeout: Duration::from_millis(30_000),
             max_file_read_bytes: DEFAULT_MAX_FILE_READ_BYTES,
             max_exec_output_bytes: DEFAULT_MAX_EXEC_OUTPUT_BYTES,
@@ -708,15 +735,7 @@ impl Effects {
                         ));
                     }
                     let next = resolve_redirect_url(&current, location)?;
-                    if current.scheme == "https" && next.scheme == "http" {
-                        return Err(WardError::runtime(
-                            "net",
-                            format!(
-                                "refused insecure HTTPS->HTTP redirect to '{}'",
-                                next.to_url()
-                            ),
-                        ));
-                    }
+                    validate_redirect_security(&current, &next)?;
                     // Strip all custom headers on cross-origin redirects to avoid
                     // leaking Authorization, Cookie, X-Api-Key, or other secrets.
                     if next.scheme != current.scheme
@@ -922,6 +941,107 @@ impl Effects {
             }
         }
         Ok(procs)
+    }
+
+    pub fn ps_call(&self, cmdlet: &str, args_json: &str) -> Result<ExecOutput, WardError> {
+        #[cfg(feature = "ps-host")]
+        {
+            let policy = crate::ps_firewall::PsPolicy {
+                allow_modules: self.ps_modules.clone(),
+                allow_cmdlets: self.ps_cmdlets.clone(),
+                allow_full_language: false,
+                dry_run: self.dry_run,
+            };
+            if !(self.mock_all && self.dry_run) {
+                policy
+                    .check_cmdlet(cmdlet)
+                    .map_err(|e| WardError::runtime("cap", e))?;
+            }
+            if self.dry_run {
+                if !self.silent_mock {
+                    println!(
+                        "[dry-run] ps.call({:?}, {:?})",
+                        cmdlet,
+                        if args_json.is_empty() {
+                            "{}"
+                        } else {
+                            args_json
+                        }
+                    );
+                }
+                return Ok(ExecOutput {
+                    ok: true,
+                    code: 0,
+                    stdout: String::new(),
+                    stderr: String::new(),
+                });
+            }
+            let mut guard = self
+                .ps_daemon
+                .lock()
+                .map_err(|_| WardError::runtime("runtime", "ps daemon mutex poisoned"))?;
+            if guard.is_none() {
+                let bootstrap = policy
+                    .build_runspace_bootstrap()
+                    .map_err(|e| WardError::runtime("cap", e))?;
+                let cfg = crate::ps_daemon::DaemonConfig {
+                    init_script: Some(bootstrap),
+                    default_timeout_ms: self.exec_timeout_ms(),
+                    ..crate::ps_daemon::DaemonConfig::default()
+                };
+                let daemon = crate::ps_daemon::PsDaemon::start(cfg)
+                    .map_err(|e| WardError::runtime("runtime", e.to_string()))?;
+                *guard = Some(daemon);
+            }
+            let daemon = guard.as_mut().expect("daemon initialized");
+            let res = daemon
+                .call_cmdlet(cmdlet, args_json, self.exec_timeout_ms())
+                .map_err(|e| WardError::runtime("runtime", e.to_string()))?;
+            Ok(ExecOutput {
+                ok: res.ok,
+                code: i64::from(res.exit_code),
+                stdout: res.stdout,
+                stderr: res.stderr,
+            })
+        }
+        #[cfg(not(feature = "ps-host"))]
+        {
+            if !(self.mock_all && self.dry_run) {
+                let allowed = self
+                    .ps_cmdlets
+                    .iter()
+                    .any(|c| c.eq_ignore_ascii_case(cmdlet));
+                if !allowed {
+                    return Err(WardError::runtime(
+                        "cap",
+                        format!("ps capability denied: cmdlet '{}' is not allowed", cmdlet),
+                    ));
+                }
+            }
+            if self.dry_run {
+                if !self.silent_mock {
+                    println!(
+                        "[dry-run] ps.call({:?}, {:?})",
+                        cmdlet,
+                        if args_json.is_empty() {
+                            "{}"
+                        } else {
+                            args_json
+                        }
+                    );
+                }
+                return Ok(ExecOutput {
+                    ok: true,
+                    code: 0,
+                    stdout: String::new(),
+                    stderr: String::new(),
+                });
+            }
+            Err(WardError::runtime(
+                "cap",
+                "ps.call requires building ward with --features ps-host",
+            ))
+        }
     }
 
     pub fn proc_kill(&self, pid: i64) -> Result<bool, WardError> {
@@ -1687,6 +1807,19 @@ fn parse_http_url(url: &str) -> Result<ParsedUrl, WardError> {
     })
 }
 
+fn validate_redirect_security(current: &ParsedUrl, next: &ParsedUrl) -> Result<(), WardError> {
+    if current.scheme == "https" && next.scheme == "http" {
+        return Err(WardError::runtime(
+            "net",
+            format!(
+                "refused insecure HTTPS->HTTP redirect to '{}'",
+                next.to_url()
+            ),
+        ));
+    }
+    Ok(())
+}
+
 fn resolve_redirect_url(base: &ParsedUrl, location: &str) -> Result<ParsedUrl, WardError> {
     let loc = location.trim();
     if loc.is_empty() || loc.bytes().any(|b| b < 0x20 || b == 0x7f) {
@@ -2417,6 +2550,7 @@ mod http_tests {
             let req = String::from_utf8_lossy(&buf[..n]).to_ascii_lowercase();
             assert!(!req.contains("authorization:"), "auth header leaked: {req}");
             assert!(!req.contains("cookie:"), "cookie header leaked: {req}");
+            assert!(!req.contains("x-api-key:"), "api key header leaked: {req}");
             assert!(
                 !req.contains("x-keep:"),
                 "custom header leaked cross-origin: {req}"
@@ -2438,6 +2572,7 @@ mod http_tests {
                 &[
                     ("Authorization", "Bearer secret"),
                     ("Cookie", "sid=abc"),
+                    ("X-Api-Key", "sk-live-secret"),
                     ("X-Keep", "yes"),
                 ],
                 Some(5000),
@@ -2447,6 +2582,31 @@ mod http_tests {
         target_handle.join().unwrap();
         assert!(res.ok);
         assert_eq!(res.stdout, "ok");
+    }
+
+    #[test]
+    fn http_redirect_refuses_https_to_http_downgrade() {
+        let https_origin = parse_http_url("https://api.example.com/v1/resource").unwrap();
+        let http_target =
+            resolve_redirect_url(&https_origin, "http://api.example.com/v1/plain").unwrap();
+        let err = validate_redirect_security(&https_origin, &http_target).unwrap_err();
+        assert!(
+            err.message
+                .contains("refused insecure HTTPS->HTTP redirect"),
+            "unexpected error: {}",
+            err.message
+        );
+        let cross_host_http =
+            resolve_redirect_url(&https_origin, "http://other.example.com/x").unwrap();
+        assert!(validate_redirect_security(&https_origin, &cross_host_http).is_err());
+
+        let https_target =
+            resolve_redirect_url(&https_origin, "https://other.example.com/ok").unwrap();
+        assert!(validate_redirect_security(&https_origin, &https_target).is_ok());
+
+        let http_origin = parse_http_url("http://127.0.0.1:8080/a").unwrap();
+        assert!(validate_redirect_security(&http_origin, &https_target).is_ok());
+        assert!(validate_redirect_security(&http_origin, &http_target).is_ok());
     }
 
     #[test]

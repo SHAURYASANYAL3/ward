@@ -76,6 +76,7 @@ pub struct Job {
     pub id: usize,
     pub pid: u32,
     pub command: String,
+    pub stopped: bool,
     child: Child,
 }
 
@@ -650,6 +651,7 @@ impl ShellState {
                 id,
                 pid,
                 command: desc,
+                stopped: false,
                 child,
             });
             self.set_status(0);
@@ -806,6 +808,44 @@ impl ShellState {
             } else if stdout_redirected {
                 stdin_data.clear();
             } else {
+                // Fast path: stream directly into the final external stage so huge
+                // stdout/stderr never buffer in memory across a builtin -> external pipe.
+                let next_args = &pipeline.cmds[idx + 1].args;
+                let next_is_final_external = idx + 2 == n
+                    && !next_args.is_empty()
+                    && !BUILTIN_NAMES
+                        .iter()
+                        .any(|b| b.eq_ignore_ascii_case(&next_args[0]))
+                    && !pipeline.cmds[idx + 1].redirs.iter().any(|r| {
+                        matches!(
+                            r.kind,
+                            RedirKind::Stdin
+                                | RedirKind::Heredoc
+                                | RedirKind::StdoutTrunc
+                                | RedirKind::StdoutAppend
+                                | RedirKind::StderrTrunc
+                                | RedirKind::StderrAppend
+                                | RedirKind::StderrToStdout
+                        )
+                    });
+                if next_is_final_external {
+                    let mut child_cmd = Command::new(&next_args[0]);
+                    child_cmd
+                        .args(&next_args[1..])
+                        .stdin(Stdio::piped())
+                        .stdout(Stdio::inherit())
+                        .stderr(Stdio::inherit());
+                    if let Ok(mut child) = child_cmd.spawn() {
+                        if let Some(mut cin) = child.stdin.take() {
+                            let _ = cin.write_all(&out);
+                        }
+                        let st = child.wait().map_err(|e| format!("wait failed: {e}"))?;
+                        let code = st.code().unwrap_or(1);
+                        statuses.push(code);
+                        self.set_pipeline_status(statuses);
+                        return Ok(());
+                    }
+                }
                 stdin_data = out;
             }
         }
@@ -1304,10 +1344,50 @@ impl ShellState {
                     println!("(no active background jobs)");
                 } else {
                     for j in &self.jobs {
-                        println!("[{}] pid {}  running  {}", j.id, j.pid, j.command);
+                        let state = if j.stopped { "stopped" } else { "running" };
+                        println!("[{}] pid {}  {}  {}", j.id, j.pid, state, j.command);
                     }
                 }
                 Ok(Some(0))
+            }
+            "bg" => {
+                if self.jobs.is_empty() {
+                    return Ok(Some(0));
+                }
+                let target_idx = if let Some(id_s) = rest.first() {
+                    let id = id_s.trim_start_matches('%').parse::<usize>().unwrap_or(0);
+                    self.jobs.iter().position(|j| j.id == id)
+                } else {
+                    self.jobs
+                        .iter()
+                        .rposition(|j| j.stopped)
+                        .or_else(|| Some(self.jobs.len() - 1))
+                };
+                let Some(pos) = target_idx else {
+                    self.err(&"no such job");
+                    return Ok(Some(1));
+                };
+                #[cfg(unix)]
+                {
+                    let job = &mut self.jobs[pos];
+                    if job.pid > 0 && job.pid <= i32::MAX as u32 {
+                        extern "C" {
+                            fn kill(pid: i32, sig: i32) -> i32;
+                        }
+                        unsafe {
+                            kill(-(job.pid as i32), UNIX_SIGCONT);
+                        }
+                    }
+                    job.stopped = false;
+                    println!("[{}] pid {}  running  {}", job.id, job.pid, job.command);
+                    Ok(Some(0))
+                }
+                #[cfg(not(unix))]
+                {
+                    let _ = pos;
+                    self.err(&"bg requires Unix TTY job control");
+                    Ok(Some(1))
+                }
             }
             "kill" => {
                 if rest.is_empty() {
@@ -1354,14 +1434,29 @@ impl ShellState {
                     let id = id_s.trim_start_matches('%').parse::<usize>().unwrap_or(0);
                     if let Some(pos) = self.jobs.iter().position(|j| j.id == id) {
                         let mut job = self.jobs.remove(pos);
-                        let st = job.child.wait().map_err(|e| e.to_string())?;
-                        return Ok(Some(st.code().unwrap_or(1)));
+                        #[cfg(unix)]
+                        let code = wait_foreground_unix(&mut job)?;
+                        #[cfg(not(unix))]
+                        let code = job
+                            .child
+                            .wait()
+                            .map_err(|e| e.to_string())?
+                            .code()
+                            .unwrap_or(1);
+                        return Ok(Some(code));
                     }
                 } else {
                     let mut last = 0;
                     for mut job in self.jobs.drain(..) {
-                        let st = job.child.wait().map_err(|e| e.to_string())?;
-                        last = st.code().unwrap_or(1);
+                        #[cfg(unix)]
+                        {
+                            last = wait_foreground_unix(&mut job)?;
+                        }
+                        #[cfg(not(unix))]
+                        {
+                            let st = job.child.wait().map_err(|e| e.to_string())?;
+                            last = st.code().unwrap_or(1);
+                        }
                     }
                     return Ok(Some(last));
                 }
@@ -1437,6 +1532,7 @@ const BUILTIN_NAMES: &[&str] = &[
     "jobs",
     "kill",
     "fg",
+    "bg",
     "wait",
     "ConvertFrom-Json",
     "from-json",
@@ -2078,12 +2174,17 @@ fn parse_segment_pipelines(
                 }
                 "<<" | "<<-" => {
                     i += 1;
-                    let _delim = tokens
+                    let delim = tokens
                         .get(i)
                         .ok_or_else(|| format!("missing delimiter after '{}'", tok.text))?;
-                    let body = heredocs
+                    let raw_body = heredocs
                         .pop_front()
-                        .ok_or_else(|| format!("unterminated heredoc for '{}'", _delim.text))?;
+                        .ok_or_else(|| format!("unterminated heredoc for '{}'", delim.text))?;
+                    let body = if delim.quoted {
+                        raw_body
+                    } else {
+                        expand_heredoc_body(&raw_body, state)
+                    };
                     cur_redirs.push(Redir {
                         kind: RedirKind::Heredoc,
                         target: body,
@@ -2287,6 +2388,29 @@ fn extract_heredocs(input: &str) -> Result<(String, VecDeque<String>), String> {
     Ok((first.to_string(), bodies))
 }
 
+fn expand_heredoc_body(body: &str, state: &ShellState) -> String {
+    let chars: Vec<char> = body.chars().collect();
+    let mut out = String::with_capacity(body.len());
+    let mut i = 0;
+    while i < chars.len() {
+        let c = chars[i];
+        if c == '\\' && i + 1 < chars.len() && matches!(chars[i + 1], '$' | '\\') {
+            out.push(chars[i + 1]);
+            i += 2;
+            continue;
+        }
+        if c == '$' && i + 1 < chars.len() {
+            let (expanded, next_i) = expand_var(&chars, i, state);
+            out.push_str(&expanded);
+            i = next_i;
+            continue;
+        }
+        out.push(c);
+        i += 1;
+    }
+    out
+}
+
 fn extract_cmd_subst(chars: &[char], start: usize) -> Result<(String, usize), String> {
     // Expects chars[start] == '$' && chars[start + 1] == '('
     let mut i = start + 2;
@@ -2296,6 +2420,14 @@ fn extract_cmd_subst(chars: &[char], start: usize) -> Result<(String, usize), St
     while i < chars.len() {
         let c = chars[i];
         if let Some(q) = quote {
+            if q == '"' && c == '$' && chars.get(i + 1) == Some(&'(') {
+                let (nested, next_i) = extract_cmd_subst(chars, i)?;
+                inner.push_str("$(");
+                inner.push_str(&nested);
+                inner.push(')');
+                i = next_i;
+                continue;
+            }
             inner.push(c);
             if c == '\\' && q == '"' && i + 1 < chars.len() {
                 inner.push(chars[i + 1]);
@@ -3192,6 +3324,45 @@ fn help_text() -> String {
         + "\n"
 }
 
+#[cfg(unix)]
+const UNIX_SIGCONT: i32 = if cfg!(any(
+    target_os = "macos",
+    target_os = "ios",
+    target_os = "freebsd",
+    target_os = "openbsd",
+    target_os = "netbsd",
+    target_os = "dragonfly"
+)) {
+    19
+} else {
+    18
+};
+
+#[cfg(unix)]
+fn wait_foreground_unix(job: &mut Job) -> Result<i32, String> {
+    extern "C" {
+        fn kill(pid: i32, sig: i32) -> i32;
+        fn tcsetpgrp(fd: i32, pgrp: i32) -> i32;
+        fn getpgrp() -> i32;
+    }
+    let shell_pgrp = unsafe { getpgrp() };
+    let pgid = job.pid as i32;
+    if pgid > 0 {
+        unsafe {
+            let _ = tcsetpgrp(0, pgid);
+            let _ = kill(-pgid, UNIX_SIGCONT);
+        }
+    }
+    job.stopped = false;
+    let res = job.child.wait().map_err(|e| e.to_string());
+    if shell_pgrp > 0 {
+        unsafe {
+            let _ = tcsetpgrp(0, shell_pgrp);
+        }
+    }
+    Ok(res?.code().unwrap_or(1))
+}
+
 fn terminate_job(job: &mut Job) {
     #[cfg(unix)]
     if job.pid > 0 && job.pid <= i32::MAX as u32 {
@@ -3205,6 +3376,14 @@ fn terminate_job(job: &mut Job) {
             kill(pgid, SIGHUP);
             kill(pgid, SIGTERM);
         }
+    }
+    #[cfg(windows)]
+    if job.pid > 0 {
+        let _ = Command::new("taskkill")
+            .args(["/T", "/F", "/PID", &job.pid.to_string()])
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status();
     }
     let _ = job.child.kill();
     let _ = job.child.wait();
@@ -3259,6 +3438,7 @@ mod tests {
             id: 1,
             pid,
             command: "sleep 30".to_string(),
+            stopped: false,
             child,
         });
         assert_eq!(sh.jobs.len(), 1);
@@ -3267,5 +3447,60 @@ mod tests {
         assert!(sh.jobs.is_empty());
         // Calling cleanup_jobs a second time is a no-op.
         assert_eq!(sh.cleanup_jobs(), 0);
+    }
+
+    #[test]
+    fn heredoc_expands_vars_only_when_unquoted() {
+        let mut sh = ShellState::new(false);
+        let key = "WARD_HEREDOC_TEST_WHO";
+        std::env::set_var(key, "ward");
+
+        let unquoted =
+            "cat <<EOF\nhello $WARD_HEREDOC_TEST_WHO\nliteral \\$WARD_HEREDOC_TEST_WHO\nEOF";
+        let (hdr, mut bodies) = extract_heredocs(unquoted).unwrap();
+        let pipelines = parse_segment_pipelines(&hdr, &mut bodies, &mut sh).unwrap();
+        assert_eq!(
+            pipelines[0].cmds[0].redirs[0].target,
+            "hello ward\nliteral $WARD_HEREDOC_TEST_WHO\n"
+        );
+
+        let quoted = "cat <<'EOF'\nhello $WARD_HEREDOC_TEST_WHO\nEOF";
+        let (hdr2, mut bodies2) = extract_heredocs(quoted).unwrap();
+        let pipelines2 = parse_segment_pipelines(&hdr2, &mut bodies2, &mut sh).unwrap();
+        assert_eq!(
+            pipelines2[0].cmds[0].redirs[0].target,
+            "hello $WARD_HEREDOC_TEST_WHO\n"
+        );
+
+        std::env::remove_var(key);
+    }
+
+    #[test]
+    fn extract_cmd_subst_tracks_nested_double_quotes() {
+        let s = r#"$(echo "$(echo "hi (there)")")"#;
+        let chars: Vec<char> = s.chars().collect();
+        let (inner, next) = extract_cmd_subst(&chars, 0).unwrap();
+        assert_eq!(next, chars.len());
+        assert_eq!(inner, r#"echo "$(echo "hi (there)")""#);
+    }
+
+    #[test]
+    fn default_completions_cover_git_docker_cargo() {
+        let c = default_completions();
+        assert!(c
+            .get("git")
+            .is_some_and(|v| v.iter().any(|w| w == "status")));
+        assert!(c.get("docker").is_some_and(|v| v.iter().any(|w| w == "ps")));
+        assert!(c
+            .get("cargo")
+            .is_some_and(|v| v.iter().any(|w| w == "test")));
+    }
+
+    #[test]
+    fn bg_builtin_registered_and_handles_empty_jobs() {
+        assert!(BUILTIN_NAMES.contains(&"bg"));
+        let mut sh = ShellState::new(false);
+        let res = sh.try_run_builtin_in_place(&["bg".to_string()]).unwrap();
+        assert_eq!(res, Some(0));
     }
 }

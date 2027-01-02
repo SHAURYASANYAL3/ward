@@ -169,6 +169,8 @@ impl Parser {
                     }
                     Cap::ProcKill
                 }
+                ("ps", "cmdlet") => Cap::PsCmdlet(arg),
+                ("ps", "module") => Cap::PsModule(arg),
                 _ => {
                     return Err(WardError::new(
                         first_span,
@@ -623,6 +625,7 @@ impl Parser {
                                 | "regex"
                                 | "par"
                                 | "proc"
+                                | "ps"
                         ) {
                             expr = Expr::Call {
                                 callee: format!("{}.{}", module, name),

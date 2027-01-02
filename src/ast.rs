@@ -69,6 +69,8 @@ pub enum Cap {
     ProcRead,
     ProcKill,
     Exec(String),
+    PsCmdlet(String),
+    PsModule(String),
 }
 
 impl fmt::Display for Cap {
@@ -83,6 +85,8 @@ impl fmt::Display for Cap {
             Cap::ProcRead => write!(f, "proc.read(\"*\")"),
             Cap::ProcKill => write!(f, "proc.kill(\"*\")"),
             Cap::Exec(b) => write!(f, "exec(\"{}\")", b),
+            Cap::PsCmdlet(c) => write!(f, "ps.cmdlet(\"{}\")", c),
+            Cap::PsModule(m) => write!(f, "ps.module(\"{}\")", m),
         }
     }
 }

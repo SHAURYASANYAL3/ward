@@ -1,0 +1,41 @@
+// Reusable CLI argument parser for Ward scripts.
+struct ParsedArgs {
+  flags: list,
+  positionals: list,
+}
+
+fn parse_args(raw_args) {
+  let mut flags = []
+  let mut positionals = []
+  for a in raw_args {
+    if a.starts_with("--") {
+      let body = a.slice(2, len(a))
+      if body.contains("=") {
+        let parts = body.split("=")
+        flags = flags.push([parts[0], parts[1]])
+      } else {
+        flags = flags.push([body, "true"])
+      }
+    } else {
+      positionals = positionals.push(a)
+    }
+  }
+  return ParsedArgs { flags: flags, positionals: positionals }
+}
+
+fn get_flag(parsed, name, default_val) {
+  for pair in parsed.flags {
+    if pair[0] == name {
+      return pair[1]
+    }
+  }
+  return default_val
+}
+
+let r = parse_args(["--verbose", "--out=dist", "src/main.ward"])
+assert_eq(get_flag(r, "verbose", "false"), "true")
+assert_eq(get_flag(r, "out", ""), "dist")
+assert_eq(get_flag(r, "missing", "fallback"), "fallback")
+assert_eq(len(r.positionals), 1)
+assert_eq(r.positionals[0], "src/main.ward")
+print("cli_args ok")
