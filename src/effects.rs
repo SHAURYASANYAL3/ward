@@ -18,6 +18,13 @@ pub const DEFAULT_MAX_EXEC_OUTPUT_BYTES: u64 = 4 * 1024 * 1024;
 pub const DEFAULT_MAX_FILE_READ_BYTES: u64 = 16 * 1024 * 1024;
 const HTTP_TIMEOUT_SECS: u64 = 15;
 
+fn dry_run_empty_list_note(call: &str) -> String {
+    format!(
+        "[dry-run] {} -> [] (mocked empty; loop-body side effects not previewed)",
+        call
+    )
+}
+
 pub struct FileStat {
     pub is_file: bool,
     pub is_dir: bool,
@@ -373,7 +380,10 @@ impl Effects {
         let target = self.path_allowed(&self.fs_read, raw, "fs.read")?;
         if self.dry_run {
             if !self.silent_mock {
-                println!("[dry-run] fs.list(\"{}\")", raw);
+                println!(
+                    "{}",
+                    dry_run_empty_list_note(&format!("fs.list(\"{}\")", raw))
+                );
             }
             return Ok(Vec::new());
         }
@@ -546,7 +556,10 @@ impl Effects {
         let root = self.path_allowed(&self.fs_read, dir_raw, "fs.read")?;
         if self.dry_run {
             if !self.silent_mock {
-                println!("[dry-run] fs.glob(\"{}\", \"{}\")", dir_raw, pattern);
+                println!(
+                    "{}",
+                    dry_run_empty_list_note(&format!("fs.glob(\"{}\", \"{}\")", dir_raw, pattern))
+                );
             }
             return Ok(Vec::new());
         }
@@ -2440,5 +2453,18 @@ mod http_tests {
     fn tls_config_initializes_with_webpki_roots() {
         let cfg = tls_client_config();
         assert!(cfg.is_ok());
+    }
+
+    #[test]
+    fn dry_run_empty_list_note_warns_about_loop_bodies() {
+        let note = dry_run_empty_list_note("fs.list(\".\")");
+        assert!(note.contains("[dry-run] fs.list(\".\")"));
+        assert!(note.contains("[]"));
+        assert!(note.contains("mocked empty"));
+        assert!(note.contains("loop-body side effects not previewed"));
+
+        let glob_note = dry_run_empty_list_note("fs.glob(\".\", \"*.tmp\")");
+        assert!(glob_note.contains("[dry-run] fs.glob(\".\", \"*.tmp\")"));
+        assert!(glob_note.contains("loop-body side effects not previewed"));
     }
 }

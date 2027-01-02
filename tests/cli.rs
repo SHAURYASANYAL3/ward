@@ -1282,3 +1282,35 @@ fn programmable_shell_tab_completion() {
 
     let _ = fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn dry_run_empty_list_and_glob_warn_in_cli() {
+    let dir = temp_dir("dry_run_empty_list_warn");
+    let script = write_script(
+        &dir,
+        "loop_dry.ward",
+        "allow fs.read(\".\")\nallow fs.write(\".\")\nfor f in fs.list(\".\") { fs.delete(f) }\nfor g in fs.glob(\".\", \"*.tmp\") { fs.delete(g) }\n",
+    );
+    let dry = run_ward(&["run", "--dry-run", script.to_str().unwrap()], Some(&dir));
+    assert!(
+        dry.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&dry.stderr)
+    );
+    let out = String::from_utf8_lossy(&dry.stdout);
+    assert!(
+        out.contains(
+            "[dry-run] fs.list(\".\") -> [] (mocked empty; loop-body side effects not previewed)"
+        ),
+        "stdout: {out}"
+    );
+    assert!(
+        out.contains("[dry-run] fs.glob(\".\", \"*.tmp\") -> [] (mocked empty; loop-body side effects not previewed)"),
+        "stdout: {out}"
+    );
+    assert!(
+        !out.contains("fs.delete"),
+        "loop body should not run: {out}"
+    );
+    let _ = fs::remove_dir_all(&dir);
+}

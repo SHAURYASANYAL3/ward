@@ -6,7 +6,7 @@ use ward::{
 use std::collections::HashSet;
 use std::env;
 use std::fs;
-use std::io::{self, BufRead, IsTerminal, Read, Write};
+use std::io::{self, IsTerminal, Read, Write};
 use std::path::{Path, PathBuf};
 use std::process;
 use std::time::Instant;
@@ -333,11 +333,384 @@ enum LineRead {
     Interrupted,
 }
 
+/// Reads a single line (up to and including `\n`) strictly 1 byte at a time so no
+/// read-ahead bytes are buffered and stolen from child processes sharing stdin.
+fn read_line_unbuffered<R: Read>(reader: &mut R, out: &mut String) -> io::Result<usize> {
+    let mut bytes = Vec::new();
+    let mut byte = [0u8; 1];
+    loop {
+        match reader.read(&mut byte) {
+            Ok(0) => break,
+            Ok(_) => {
+                bytes.push(byte[0]);
+                if byte[0] == b'\n' {
+                    break;
+                }
+            }
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => {
+                if bytes.is_empty() {
+                    return Err(e);
+                }
+                continue;
+            }
+            Err(e) => return Err(e),
+        }
+    }
+    let len = bytes.len();
+    if len == 0 {
+        return Ok(0);
+    }
+    out.push_str(&String::from_utf8_lossy(&bytes));
+    Ok(len)
+}
+
+#[cfg(unix)]
+struct RawStdin;
+
+#[cfg(unix)]
+impl Read for RawStdin {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        extern "C" {
+            fn read(fd: i32, buf: *mut std::ffi::c_void, count: usize) -> isize;
+        }
+        if buf.is_empty() {
+            return Ok(0);
+        }
+        let n = unsafe { read(0, buf.as_mut_ptr() as *mut std::ffi::c_void, buf.len()) };
+        if n < 0 {
+            Err(io::Error::last_os_error())
+        } else {
+            Ok(n as usize)
+        }
+    }
+}
+
+#[cfg_attr(not(unix), allow(dead_code))]
+fn decode_unix_csi(final_byte: u8, params: &[u8]) -> Option<win_sandbox::ConsoleKey> {
+    use win_sandbox::ConsoleKey;
+    if params.is_empty() {
+        return match final_byte {
+            b'A' => Some(ConsoleKey::Up),
+            b'B' => Some(ConsoleKey::Down),
+            b'C' => Some(ConsoleKey::Right),
+            b'D' => Some(ConsoleKey::Left),
+            b'H' => Some(ConsoleKey::Home),
+            b'F' => Some(ConsoleKey::End),
+            _ => None,
+        };
+    }
+    match (params, final_byte) {
+        (b"1", b'~') | (b"7", b'~') => Some(ConsoleKey::Home),
+        (b"4", b'~') | (b"8", b'~') => Some(ConsoleKey::End),
+        (b"3", b'~') => Some(ConsoleKey::Delete),
+        _ => None,
+    }
+}
+
+#[cfg_attr(not(unix), allow(dead_code))]
+fn decode_unix_ss3(b: u8) -> Option<win_sandbox::ConsoleKey> {
+    use win_sandbox::ConsoleKey;
+    match b {
+        b'A' => Some(ConsoleKey::Up),
+        b'B' => Some(ConsoleKey::Down),
+        b'C' => Some(ConsoleKey::Right),
+        b'D' => Some(ConsoleKey::Left),
+        b'H' => Some(ConsoleKey::Home),
+        b'F' => Some(ConsoleKey::End),
+        _ => None,
+    }
+}
+
+/// Decodes one terminal keystroke from raw Unix bytes.
+/// `next_immediate` should poll briefly and return `None` when no byte is already queued
+/// (used to tell bare `ESC` apart from escape sequences like `ESC [ A`).
+/// `next_blocking` waits for the remaining bytes of a multi-byte UTF-8 character.
+#[cfg_attr(not(unix), allow(dead_code))]
+fn read_unix_key_from<F, G>(
+    first: u8,
+    mut next_immediate: F,
+    mut next_blocking: G,
+) -> Option<win_sandbox::ConsoleKey>
+where
+    F: FnMut() -> Option<u8>,
+    G: FnMut() -> Option<u8>,
+{
+    use win_sandbox::ConsoleKey;
+    match first {
+        b'\r' | b'\n' => Some(ConsoleKey::Enter),
+        b'\t' => Some(ConsoleKey::Tab),
+        0x7F | 0x08 => Some(ConsoleKey::Backspace),
+        b @ 0x01..=0x1A => Some(ConsoleKey::Ctrl((b'a' + b - 1) as char)),
+        0x1B => {
+            let Some(second) = next_immediate() else {
+                return Some(ConsoleKey::Escape);
+            };
+            match second {
+                b'[' => {
+                    let mut params = Vec::new();
+                    for _ in 0..16 {
+                        let b = next_immediate()?;
+                        if (0x40..=0x7E).contains(&b) {
+                            return decode_unix_csi(b, &params);
+                        }
+                        if (0x30..=0x3F).contains(&b) || (0x20..=0x2F).contains(&b) {
+                            params.push(b);
+                        } else {
+                            return None;
+                        }
+                    }
+                    None
+                }
+                b'O' => decode_unix_ss3(next_immediate()?),
+                _ => None,
+            }
+        }
+        b @ 0x20..=0x7E => Some(ConsoleKey::Char(b as char)),
+        b => {
+            let extra = match b {
+                0xC2..=0xDF => 1,
+                0xE0..=0xEF => 2,
+                0xF0..=0xF4 => 3,
+                _ => return None,
+            };
+            let mut buf = [0u8; 4];
+            buf[0] = b;
+            for slot in buf.iter_mut().take(1 + extra).skip(1) {
+                *slot = next_blocking()?;
+            }
+            let s = std::str::from_utf8(&buf[..1 + extra]).ok()?;
+            s.chars().next().map(ConsoleKey::Char)
+        }
+    }
+}
+
+#[cfg(unix)]
+mod unix_term {
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    use super::{read_unix_key_from, RawStdin};
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    use std::io::Read;
+    use ward::win_sandbox::ConsoleKey;
+
+    #[cfg(target_os = "linux")]
+    #[repr(C)]
+    #[derive(Clone, Copy)]
+    struct Termios {
+        c_iflag: u32,
+        c_oflag: u32,
+        c_cflag: u32,
+        c_lflag: u32,
+        c_line: u8,
+        c_cc: [u8; 32],
+        c_ispeed: u32,
+        c_ospeed: u32,
+    }
+
+    #[cfg(target_os = "linux")]
+    mod consts {
+        pub const BRKINT: u32 = 0x0002;
+        pub const INPCK: u32 = 0x0010;
+        pub const ISTRIP: u32 = 0x0020;
+        pub const ICRNL: u32 = 0x0100;
+        pub const IXON: u32 = 0x0400;
+        pub const ISIG: u32 = 0x0001;
+        pub const ICANON: u32 = 0x0002;
+        pub const ECHO: u32 = 0x0008;
+        pub const IEXTEN: u32 = 0x8000;
+        pub const VTIME: usize = 5;
+        pub const VMIN: usize = 6;
+        pub const TCSADRAIN: i32 = 1;
+        pub type Nfds = usize;
+    }
+
+    #[cfg(target_os = "macos")]
+    #[repr(C)]
+    #[derive(Clone, Copy)]
+    struct Termios {
+        c_iflag: u64,
+        c_oflag: u64,
+        c_cflag: u64,
+        c_lflag: u64,
+        c_cc: [u8; 20],
+        c_ispeed: u64,
+        c_ospeed: u64,
+    }
+
+    #[cfg(target_os = "macos")]
+    mod consts {
+        pub const BRKINT: u64 = 0x0000_0002;
+        pub const INPCK: u64 = 0x0000_0010;
+        pub const ISTRIP: u64 = 0x0000_0020;
+        pub const ICRNL: u64 = 0x0000_0100;
+        pub const IXON: u64 = 0x0000_0200;
+        pub const ECHO: u64 = 0x0000_0008;
+        pub const ISIG: u64 = 0x0000_0080;
+        pub const ICANON: u64 = 0x0000_0100;
+        pub const IEXTEN: u64 = 0x0000_0400;
+        pub const VMIN: usize = 16;
+        pub const VTIME: usize = 17;
+        pub const TCSADRAIN: i32 = 1;
+        pub type Nfds = u32;
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[repr(C)]
+    struct PollFd {
+        fd: i32,
+        events: i16,
+        revents: i16,
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    const POLLIN: i16 = 0x0001;
+
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    extern "C" {
+        fn tcgetattr(fd: i32, termios_p: *mut Termios) -> i32;
+        fn tcsetattr(fd: i32, optional_actions: i32, termios_p: *const Termios) -> i32;
+        fn poll(fds: *mut PollFd, nfds: consts::Nfds, timeout: i32) -> i32;
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    pub struct RawGuard {
+        orig: Termios,
+    }
+
+    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+    pub struct RawGuard;
+
+    impl RawGuard {
+        pub fn enter() -> Option<Self> {
+            #[cfg(any(target_os = "linux", target_os = "macos"))]
+            {
+                let mut orig = std::mem::MaybeUninit::<Termios>::zeroed();
+                if unsafe { tcgetattr(0, orig.as_mut_ptr()) } != 0 {
+                    return None;
+                }
+                let orig = unsafe { orig.assume_init() };
+                let mut raw = orig;
+                raw.c_iflag &= !(consts::BRKINT
+                    | consts::ICRNL
+                    | consts::INPCK
+                    | consts::ISTRIP
+                    | consts::IXON);
+                raw.c_lflag &= !(consts::ECHO | consts::ICANON | consts::IEXTEN | consts::ISIG);
+                raw.c_cc[consts::VMIN] = 1;
+                raw.c_cc[consts::VTIME] = 0;
+                if unsafe { tcsetattr(0, consts::TCSADRAIN, &raw) } != 0 {
+                    return None;
+                }
+                Some(Self { orig })
+            }
+            #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+            {
+                None
+            }
+        }
+
+        pub fn read_key(&self) -> Option<ConsoleKey> {
+            #[cfg(any(target_os = "linux", target_os = "macos"))]
+            {
+                let read_blocking = || -> Option<u8> {
+                    let mut stdin = RawStdin;
+                    let mut b = [0u8; 1];
+                    loop {
+                        match stdin.read(&mut b) {
+                            Ok(1) => return Some(b[0]),
+                            Ok(_) => return None,
+                            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                            Err(_) => return None,
+                        }
+                    }
+                };
+                let read_immediate = || -> Option<u8> {
+                    let mut stdin = RawStdin;
+                    let mut pfd = PollFd {
+                        fd: 0,
+                        events: POLLIN,
+                        revents: 0,
+                    };
+                    let rc = loop {
+                        let r = unsafe { poll(&mut pfd, 1, 50) };
+                        if r < 0
+                            && std::io::Error::last_os_error().kind()
+                                == std::io::ErrorKind::Interrupted
+                        {
+                            continue;
+                        }
+                        break r;
+                    };
+                    if rc <= 0 || (pfd.revents & POLLIN) == 0 {
+                        return None;
+                    }
+                    let mut b = [0u8; 1];
+                    match stdin.read(&mut b) {
+                        Ok(1) => Some(b[0]),
+                        _ => None,
+                    }
+                };
+                loop {
+                    let first = read_blocking()?;
+                    if let Some(key) = read_unix_key_from(first, read_immediate, read_blocking) {
+                        return Some(key);
+                    }
+                }
+            }
+            #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+            {
+                None
+            }
+        }
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    impl Drop for RawGuard {
+        fn drop(&mut self) {
+            unsafe {
+                tcsetattr(0, consts::TCSADRAIN, &self.orig);
+            }
+        }
+    }
+}
+
+enum RawTerm {
+    #[cfg(windows)]
+    Windows(win_sandbox::ConsoleRawGuard),
+    #[cfg(unix)]
+    Unix(unix_term::RawGuard),
+}
+
+impl RawTerm {
+    fn enter() -> Option<Self> {
+        #[cfg(windows)]
+        {
+            win_sandbox::ConsoleRawGuard::enter().map(Self::Windows)
+        }
+        #[cfg(unix)]
+        {
+            unix_term::RawGuard::enter().map(Self::Unix)
+        }
+        #[cfg(not(any(windows, unix)))]
+        {
+            None
+        }
+    }
+
+    fn read_key(&self) -> Option<win_sandbox::ConsoleKey> {
+        match self {
+            #[cfg(windows)]
+            Self::Windows(g) => g.read_key(),
+            #[cfg(unix)]
+            Self::Unix(g) => g.read_key(),
+        }
+    }
+}
+
 fn read_line_raw(prompt: &str, sh: &shell::ShellState) -> Option<LineRead> {
     if !io::stdin().is_terminal() || !io::stdout().is_terminal() {
         return None;
     }
-    let raw = win_sandbox::ConsoleRawGuard::enter()?;
+    let raw = RawTerm::enter()?;
     let mut out = io::stdout();
     let _ = write!(out, "{prompt}");
     let _ = out.flush();
@@ -497,11 +870,11 @@ fn read_line_raw(prompt: &str, sh: &shell::ShellState) -> Option<LineRead> {
                     redraw_line(prompt, &buf, cursor);
                 }
             }
-            win_sandbox::ConsoleKey::Home => {
+            win_sandbox::ConsoleKey::Home | win_sandbox::ConsoleKey::Ctrl('a') => {
                 cursor = 0;
                 redraw_line(prompt, &buf, cursor);
             }
-            win_sandbox::ConsoleKey::End => {
+            win_sandbox::ConsoleKey::End | win_sandbox::ConsoleKey::Ctrl('e') => {
                 cursor = buf.len();
                 redraw_line(prompt, &buf, cursor);
             }
@@ -574,6 +947,7 @@ fn run_repl() -> Result<i32, String> {
     print_repl_banner(color);
     let mut sh = shell::ShellState::new(color);
     sh.load_profile();
+    #[cfg(not(unix))]
     let stdin = io::stdin();
     let mut stdout = io::stdout();
     let mut line = String::new();
@@ -627,7 +1001,17 @@ fn run_repl() -> Result<i32, String> {
         } else {
             print!("{prompt}");
             let _ = stdout.flush();
-            match stdin.lock().read_line(&mut line) {
+            #[cfg(unix)]
+            let read_res = {
+                let mut raw_stdin = RawStdin;
+                read_line_unbuffered(&mut raw_stdin, &mut line)
+            };
+            #[cfg(not(unix))]
+            let read_res = {
+                let mut handle = stdin.lock();
+                read_line_unbuffered(&mut handle, &mut line)
+            };
+            match read_res {
                 Ok(0) => {
                     if let Some((delim, _)) = shell::pending_heredoc_delims(&pending).first() {
                         eprintln!("error: unterminated heredoc (missing '{delim}')");
@@ -722,6 +1106,7 @@ fn run_repl() -> Result<i32, String> {
             }
         }
     }
+    sh.cleanup_jobs();
     Ok(0)
 }
 
@@ -1460,5 +1845,87 @@ mod tests {
         let coder: Vec<char> = "hi👩\u{1F3FD}\u{200D}💻!".chars().collect();
         // h(1) i(1) 👩🏽‍💻(2) !(1) = 5
         assert_eq!(slice_display_width(&coder), 5);
+    }
+
+    #[test]
+    fn read_line_unbuffered_does_not_read_ahead() {
+        use std::io::Cursor;
+        let mut cursor = Cursor::new(b"first line\nchild input\nsecond\n");
+        let mut line = String::new();
+        let n = read_line_unbuffered(&mut cursor, &mut line).unwrap();
+        assert_eq!(n, "first line\n".len());
+        assert_eq!(line, "first line\n");
+        // Bytes meant for a child process inheriting stdin must remain unread.
+        let mut rest = Vec::new();
+        cursor.read_to_end(&mut rest).unwrap();
+        assert_eq!(&rest, b"child input\nsecond\n");
+    }
+
+    #[test]
+    fn read_line_unbuffered_handles_eof_and_no_trailing_newline() {
+        use std::io::Cursor;
+        let mut cursor = Cursor::new(b"tail");
+        let mut line = String::new();
+        assert_eq!(read_line_unbuffered(&mut cursor, &mut line).unwrap(), 4);
+        assert_eq!(line, "tail");
+        line.clear();
+        assert_eq!(read_line_unbuffered(&mut cursor, &mut line).unwrap(), 0);
+        assert!(line.is_empty());
+    }
+
+    #[test]
+    fn unix_key_decoder_handles_escape_sequences_ctrl_and_utf8() {
+        use win_sandbox::ConsoleKey;
+        let decode = |bytes: &[u8]| -> Option<ConsoleKey> {
+            use std::cell::Cell;
+            let first = *bytes.first()?;
+            let idx = Cell::new(1usize);
+            let next = || {
+                let i = idx.get();
+                let b = bytes.get(i).copied()?;
+                idx.set(i + 1);
+                Some(b)
+            };
+            read_unix_key_from(first, next, next)
+        };
+
+        assert_eq!(decode(b"x"), Some(ConsoleKey::Char('x')));
+        assert_eq!(decode(b"\r"), Some(ConsoleKey::Enter));
+        assert_eq!(decode(b"\n"), Some(ConsoleKey::Enter));
+        assert_eq!(decode(b"\t"), Some(ConsoleKey::Tab));
+        assert_eq!(decode(&[0x7F]), Some(ConsoleKey::Backspace));
+        assert_eq!(decode(&[0x08]), Some(ConsoleKey::Backspace));
+        assert_eq!(decode(&[0x01]), Some(ConsoleKey::Ctrl('a')));
+        assert_eq!(decode(&[0x03]), Some(ConsoleKey::Ctrl('c')));
+        assert_eq!(decode(&[0x04]), Some(ConsoleKey::Ctrl('d')));
+        assert_eq!(decode(&[0x05]), Some(ConsoleKey::Ctrl('e')));
+        assert_eq!(decode(&[0x12]), Some(ConsoleKey::Ctrl('r')));
+
+        // Bare Escape vs CSI and SS3 sequences
+        assert_eq!(decode(b"\x1b"), Some(ConsoleKey::Escape));
+        assert_eq!(decode(b"\x1b[A"), Some(ConsoleKey::Up));
+        assert_eq!(decode(b"\x1b[B"), Some(ConsoleKey::Down));
+        assert_eq!(decode(b"\x1b[C"), Some(ConsoleKey::Right));
+        assert_eq!(decode(b"\x1b[D"), Some(ConsoleKey::Left));
+        assert_eq!(decode(b"\x1b[H"), Some(ConsoleKey::Home));
+        assert_eq!(decode(b"\x1b[F"), Some(ConsoleKey::End));
+        assert_eq!(decode(b"\x1b[1~"), Some(ConsoleKey::Home));
+        assert_eq!(decode(b"\x1b[4~"), Some(ConsoleKey::End));
+        assert_eq!(decode(b"\x1b[7~"), Some(ConsoleKey::Home));
+        assert_eq!(decode(b"\x1b[8~"), Some(ConsoleKey::End));
+        assert_eq!(decode(b"\x1b[3~"), Some(ConsoleKey::Delete));
+        assert_eq!(decode(b"\x1bOA"), Some(ConsoleKey::Up));
+        assert_eq!(decode(b"\x1bOB"), Some(ConsoleKey::Down));
+        assert_eq!(decode(b"\x1bOC"), Some(ConsoleKey::Right));
+        assert_eq!(decode(b"\x1bOD"), Some(ConsoleKey::Left));
+        assert_eq!(decode(b"\x1bOH"), Some(ConsoleKey::Home));
+        assert_eq!(decode(b"\x1bOF"), Some(ConsoleKey::End));
+        // Unknown parameterized CSI consumed cleanly without leaking chars
+        assert_eq!(decode(b"\x1b[1;5C"), None);
+
+        // Multi-byte UTF-8: 2-byte, 3-byte, 4-byte
+        assert_eq!(decode("é".as_bytes()), Some(ConsoleKey::Char('é')));
+        assert_eq!(decode("中".as_bytes()), Some(ConsoleKey::Char('中')));
+        assert_eq!(decode("😀".as_bytes()), Some(ConsoleKey::Char('😀')));
     }
 }

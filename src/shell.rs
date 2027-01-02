@@ -387,6 +387,22 @@ impl ShellState {
         self.jobs = still_running;
     }
 
+    /// Reaps finished background jobs and terminates/reaps any still-running ones.
+    /// Returns the number of active jobs that were terminated.
+    pub fn cleanup_jobs(&mut self) -> usize {
+        let mut killed = 0;
+        for mut job in self.jobs.drain(..) {
+            match job.child.try_wait() {
+                Ok(Some(_)) => {}
+                _ => {
+                    terminate_job(&mut job);
+                    killed += 1;
+                }
+            }
+        }
+        killed
+    }
+
     /// Executes a shell line. Returns `Ok(true)` if handled as a shell command/pipeline,
     /// or `Ok(false)` if the line looks like a Ward expression/statement (no shell operators
     /// and first word is not a shell builtin, alias, or executable on PATH).
@@ -617,6 +633,11 @@ impl ShellState {
                 .stdin(Stdio::null())
                 .stdout(Stdio::null())
                 .stderr(Stdio::null());
+            #[cfg(unix)]
+            {
+                use std::os::unix::process::CommandExt;
+                proc_cmd.process_group(0);
+            }
             let child = proc_cmd
                 .spawn()
                 .map_err(|e| format!("failed to spawn background '{bin}': {e}"))?;
@@ -1303,8 +1324,7 @@ impl ShellState {
                 };
                 if let Some(pos) = self.jobs.iter().position(|j| j.id == num) {
                     let mut job = self.jobs.remove(pos);
-                    let _ = job.child.kill();
-                    let _ = job.child.wait();
+                    terminate_job(&mut job);
                     println!("[job {}] killed (pid {})", job.id, job.pid);
                     return Ok(Some(0));
                 }
@@ -3172,6 +3192,30 @@ fn help_text() -> String {
         + "\n"
 }
 
+fn terminate_job(job: &mut Job) {
+    #[cfg(unix)]
+    if job.pid > 0 && job.pid <= i32::MAX as u32 {
+        extern "C" {
+            fn kill(pid: i32, sig: i32) -> i32;
+        }
+        const SIGHUP: i32 = 1;
+        const SIGTERM: i32 = 15;
+        let pgid = -(job.pid as i32);
+        unsafe {
+            kill(pgid, SIGHUP);
+            kill(pgid, SIGTERM);
+        }
+    }
+    let _ = job.child.kill();
+    let _ = job.child.wait();
+}
+
+impl Drop for ShellState {
+    fn drop(&mut self) {
+        self.cleanup_jobs();
+    }
+}
+
 fn man_text(topic: &str) -> String {
     match topic.to_ascii_lowercase().as_str() {
         "pipe" | "pipes" => "Pipes (|): chain builtins, JSON object commands, and PATH executables.\nExample: ls | head -n 5\nExample: echo '[{\"a\":2},{\"a\":1}]' | Sort-Object a | Format-Table\n".into(),
@@ -3179,5 +3223,49 @@ fn man_text(topic: &str) -> String {
         "jobs" => "Jobs: append & to run in background. Manage with: jobs, kill <id|pid>, fg <id>, wait [id].\n".into(),
         "win" | "windows" => "Windows primitives wrap native tools via direct argv:\n  sysinfo, ps, services, tasks, eventlog, reg-get HKCU:\\..., ports, drives, acl, cim\n".into(),
         _ => help_text(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn cleanup_jobs_terminates_active_background_job() {
+        let mut sh = ShellState::new(false);
+        #[cfg(windows)]
+        let mut cmd = {
+            let mut c = Command::new("cmd");
+            c.args(["/C", "ping", "-n", "30", "127.0.0.1"]);
+            c
+        };
+        #[cfg(not(windows))]
+        let mut cmd = {
+            let mut c = Command::new("sleep");
+            c.arg("30");
+            c
+        };
+        cmd.stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null());
+        #[cfg(unix)]
+        {
+            use std::os::unix::process::CommandExt;
+            cmd.process_group(0);
+        }
+        let child = cmd.spawn().expect("spawn sleeper");
+        let pid = child.id();
+        sh.jobs.push(Job {
+            id: 1,
+            pid,
+            command: "sleep 30".to_string(),
+            child,
+        });
+        assert_eq!(sh.jobs.len(), 1);
+        let killed = sh.cleanup_jobs();
+        assert_eq!(killed, 1);
+        assert!(sh.jobs.is_empty());
+        // Calling cleanup_jobs a second time is a no-op.
+        assert_eq!(sh.cleanup_jobs(), 0);
     }
 }
