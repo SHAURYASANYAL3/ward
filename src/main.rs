@@ -1396,7 +1396,19 @@ fn run_cli() -> Result<i32, String> {
 
 fn main() {
     win_sandbox::enable_console_utf8_and_ansi();
-    match run_cli() {
+    // Match Linux/macOS 8 MiB main thread stack so Windows MSVC debug builds
+    // (1 MiB default) don't stack-overflow before depth limits fire.
+    let builder = std::thread::Builder::new()
+        .name("ward-main".to_string())
+        .stack_size(8 * 1024 * 1024);
+    let result = match builder.spawn(run_cli) {
+        Ok(handle) => match handle.join() {
+            Ok(res) => res,
+            Err(_) => Err("internal error: main thread panicked".to_string()),
+        },
+        Err(_) => run_cli(),
+    };
+    match result {
         Ok(code) => {
             if code != 0 {
                 process::exit(code);

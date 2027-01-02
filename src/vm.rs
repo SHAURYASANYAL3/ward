@@ -3042,6 +3042,83 @@ fn run_vm(
                             stderr: res.stderr,
                         }
                     }
+                    Builtin::HttpGet => {
+                        let rem = vm_try!(budget.remaining_wall_ms());
+                        let url = vm_try!(expect_str(&args[0]));
+                        let res = vm_try!(effects.http_request_with_timeout(
+                            "GET",
+                            url,
+                            "",
+                            "",
+                            Some(rem),
+                        ));
+                        Value::Result {
+                            ok: res.ok,
+                            code: res.code,
+                            stdout: res.stdout,
+                            stderr: res.stderr,
+                        }
+                    }
+                    Builtin::HttpPost | Builtin::HttpPut => {
+                        let rem = vm_try!(budget.remaining_wall_ms());
+                        let method = if matches!(b, Builtin::HttpPost) {
+                            "POST"
+                        } else {
+                            "PUT"
+                        };
+                        let url = vm_try!(expect_str(&args[0]));
+                        let body = vm_try!(expect_str(&args[1]));
+                        let res = vm_try!(effects.http_request_with_timeout(
+                            method,
+                            url,
+                            body,
+                            "application/json",
+                            Some(rem),
+                        ));
+                        Value::Result {
+                            ok: res.ok,
+                            code: res.code,
+                            stdout: res.stdout,
+                            stderr: res.stderr,
+                        }
+                    }
+                    Builtin::HttpDelete => {
+                        let rem = vm_try!(budget.remaining_wall_ms());
+                        let url = vm_try!(expect_str(&args[0]));
+                        let res = vm_try!(effects.http_request_with_timeout(
+                            "DELETE",
+                            url,
+                            "",
+                            "",
+                            Some(rem),
+                        ));
+                        Value::Result {
+                            ok: res.ok,
+                            code: res.code,
+                            stdout: res.stdout,
+                            stderr: res.stderr,
+                        }
+                    }
+                    Builtin::HttpRequest => {
+                        let rem = vm_try!(budget.remaining_wall_ms());
+                        let method = vm_try!(expect_str(&args[0]));
+                        let url = vm_try!(expect_str(&args[1]));
+                        let body = vm_try!(expect_str(&args[2]));
+                        let ctype = vm_try!(expect_str(&args[3]));
+                        let res = vm_try!(effects.http_request_with_timeout(
+                            method,
+                            url,
+                            body,
+                            ctype,
+                            Some(rem),
+                        ));
+                        Value::Result {
+                            ok: res.ok,
+                            code: res.code,
+                            stdout: res.stdout,
+                            stderr: res.stderr,
+                        }
+                    }
                     other => vm_try!(call_builtin(*other, args, effects)),
                 };
                 stack.push(ret);

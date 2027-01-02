@@ -125,6 +125,12 @@ pub fn wrap_command(
         }
         if !allow_net {
             cmd.arg("--unshare-net");
+        } else {
+            for net_cfg in ["/etc/resolv.conf", "/etc/hosts", "/etc/nsswitch.conf"] {
+                if std::path::Path::new(net_cfg).exists() {
+                    cmd.args(["--ro-bind", net_cfg, net_cfg]);
+                }
+            }
         }
         for p in fs_read {
             if p.exists() {

@@ -582,6 +582,17 @@ impl Effects {
         body: &str,
         content_type: &str,
     ) -> Result<ExecOutput, WardError> {
+        self.http_request_with_timeout(method, url, body, content_type, None)
+    }
+
+    pub fn http_request_with_timeout(
+        &self,
+        method: &str,
+        url: &str,
+        body: &str,
+        content_type: &str,
+        timeout_override_ms: Option<u64>,
+    ) -> Result<ExecOutput, WardError> {
         let method_up = method.to_ascii_uppercase();
         if !matches!(
             method_up.as_str(),
@@ -684,7 +695,12 @@ impl Effects {
         let addrs = (host, port).to_socket_addrs().map_err(|e| {
             WardError::runtime("net", format!("DNS lookup failed for '{}': {}", host, e))
         })?;
-        let timeout = Duration::from_secs(HTTP_TIMEOUT_SECS);
+        let base_timeout = Duration::from_secs(HTTP_TIMEOUT_SECS);
+        let timeout = timeout_override_ms
+            .map(Duration::from_millis)
+            .map(|t| t.min(base_timeout))
+            .unwrap_or(base_timeout);
+        let deadline = std::time::Instant::now().checked_add(timeout);
         let mut last_err = None;
         let mut stream = None;
         for addr in addrs {
@@ -699,7 +715,19 @@ impl Effects {
                     ),
                 ));
             }
-            match TcpStream::connect_timeout(&addr, timeout) {
+            let remaining = match deadline {
+                Some(dl) => match dl.checked_duration_since(std::time::Instant::now()) {
+                    Some(rem) if !rem.is_zero() => rem,
+                    _ => {
+                        return Err(WardError::runtime(
+                            "limit",
+                            "http request exceeded wall-clock timeout",
+                        ));
+                    }
+                },
+                None => timeout,
+            };
+            match TcpStream::connect_timeout(&addr, remaining) {
                 Ok(s) => {
                     stream = Some(s);
                     break;
@@ -718,8 +746,14 @@ impl Effects {
                 ),
             )
         })?;
-        let _ = stream.set_read_timeout(Some(timeout));
-        let _ = stream.set_write_timeout(Some(timeout));
+        let io_timeout = deadline
+            .and_then(|dl| dl.checked_duration_since(std::time::Instant::now()))
+            .filter(|d| !d.is_zero())
+            .ok_or_else(|| {
+                WardError::runtime("limit", "http request exceeded wall-clock timeout")
+            })?;
+        let _ = stream.set_read_timeout(Some(io_timeout));
+        let _ = stream.set_write_timeout(Some(io_timeout));
 
         let req = if body.is_empty()
             && method_up != "POST"

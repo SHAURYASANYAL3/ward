@@ -156,6 +156,42 @@ impl Emitter {
                 self.validate_fs_path(path, *pspan, false)?;
                 Ok((format!("w_fs_exists({})", escape_c_str(path)), CTy::Bool))
             }
+            "fs.delete" => {
+                if args.len() != 1 {
+                    return Err(WardError::new(
+                        span,
+                        "build",
+                        "fs.delete() expects 1 argument",
+                    ));
+                }
+                let Expr::Str(path, pspan) = &args[0] else {
+                    return Err(WardError::new(
+                        span,
+                        "build",
+                        "ward build fs.delete() requires a string literal path",
+                    ));
+                };
+                self.validate_fs_path(path, *pspan, true)?;
+                Ok((format!("w_fs_delete({})", escape_c_str(path)), CTy::Void))
+            }
+            "fs.mkdir" => {
+                if args.len() != 1 {
+                    return Err(WardError::new(
+                        span,
+                        "build",
+                        "fs.mkdir() expects 1 argument",
+                    ));
+                }
+                let Expr::Str(path, pspan) = &args[0] else {
+                    return Err(WardError::new(
+                        span,
+                        "build",
+                        "ward build fs.mkdir() requires a string literal path",
+                    ));
+                };
+                self.validate_fs_path(path, *pspan, true)?;
+                Ok((format!("w_fs_mkdir({})", escape_c_str(path)), CTy::Void))
+            }
             _ => Err(WardError::new(
                 span,
                 "build",
@@ -245,8 +281,17 @@ impl Emitter {
                     Ok(CTy::Int)
                 }
                 "fs.read" => Ok(CTy::Str),
-                "fs.write" | "fs.append" => Ok(CTy::Void),
+                "fs.write" | "fs.append" | "fs.delete" | "fs.mkdir" => Ok(CTy::Void),
                 "fs.exists" => Ok(CTy::Bool),
+                "str.upper" | "str.lower" | "str.trim" => Ok(CTy::Str),
+                "str.contains" => Ok(CTy::Bool),
+                "abs" | "min" | "max" => {
+                    if let Some(a0) = args.first() {
+                        self.infer_expr(a0)
+                    } else {
+                        Ok(CTy::Int)
+                    }
+                }
                 "crypto.sha256" => {
                     if args.len() != 1 {
                         return Err(WardError::new(
@@ -388,8 +433,78 @@ impl Emitter {
                     let (a, _) = self.emit_expr(&args[0])?;
                     Ok((format!("exit((int)({}))", a), CTy::Void))
                 }
-                "fs.read" | "fs.write" | "fs.append" | "fs.exists" => {
+                "fs.read" | "fs.write" | "fs.append" | "fs.exists" | "fs.delete" | "fs.mkdir" => {
                     self.emit_fs_call(callee, args, *span)
+                }
+                "str.upper" | "str.lower" | "str.trim" => {
+                    if args.len() != 1 {
+                        return Err(WardError::new(
+                            *span,
+                            "build",
+                            format!("{}() expects 1 argument", callee),
+                        ));
+                    }
+                    let (a, ty) = self.emit_expr(&args[0])?;
+                    if ty != CTy::Str {
+                        return Err(WardError::new(
+                            *span,
+                            "build",
+                            format!("{}() expects a string", callee),
+                        ));
+                    }
+                    let func = match callee.as_str() {
+                        "str.upper" => "w_str_upper",
+                        "str.lower" => "w_str_lower",
+                        _ => "w_str_trim",
+                    };
+                    Ok((format!("{}({})", func, a), CTy::Str))
+                }
+                "str.contains" => {
+                    if args.len() != 2 {
+                        return Err(WardError::new(
+                            *span,
+                            "build",
+                            "str.contains() expects 2 arguments",
+                        ));
+                    }
+                    let (a, aty) = self.emit_expr(&args[0])?;
+                    let (b, bty) = self.emit_expr(&args[1])?;
+                    if aty != CTy::Str || bty != CTy::Str {
+                        return Err(WardError::new(
+                            *span,
+                            "build",
+                            "str.contains() expects two strings",
+                        ));
+                    }
+                    Ok((format!("(strstr({}, {}) != NULL)", a, b), CTy::Bool))
+                }
+                "abs" => {
+                    if args.len() != 1 {
+                        return Err(WardError::new(*span, "build", "abs() expects 1 argument"));
+                    }
+                    let (a, ty) = self.emit_expr(&args[0])?;
+                    Ok((format!("((({}) < 0) ? -({}) : ({}))", a, a, a), ty))
+                }
+                "min" | "max" => {
+                    if args.len() != 2 {
+                        return Err(WardError::new(
+                            *span,
+                            "build",
+                            format!("{}() expects 2 arguments", callee),
+                        ));
+                    }
+                    let (a, aty) = self.emit_expr(&args[0])?;
+                    let (b, bty) = self.emit_expr(&args[1])?;
+                    let op = if callee == "min" { "<" } else { ">" };
+                    let ty = if aty == CTy::Float || bty == CTy::Float {
+                        CTy::Float
+                    } else {
+                        CTy::Int
+                    };
+                    Ok((
+                        format!("((({}) {} ({})) ? ({}) : ({}))", a, op, b, a, b),
+                        ty,
+                    ))
                 }
                 "crypto.sha256" => {
                     if args.len() != 1 {
@@ -726,6 +841,57 @@ static bool w_fs_exists(const char *path) {
     FILE *f = fopen(path, "rb");
     if (f) { fclose(f); return true; }
     return false;
+}
+static void w_fs_delete(const char *path) {
+    if (remove(path) != 0) w_die("cannot delete file: ", path);
+}
+#ifdef _WIN32
+#include <direct.h>
+static void w_fs_mkdir(const char *path) {
+    if (_mkdir(path) != 0) {
+        FILE *f = fopen(path, "rb");
+        if (f) { fclose(f); return; }
+        /* Ignore already-existing directory error (EEXIST) */
+    }
+}
+#else
+#include <errno.h>
+#include <sys/stat.h>
+static void w_fs_mkdir(const char *path) {
+    if (mkdir(path, 0755) != 0 && errno != EEXIST) w_die("cannot mkdir: ", path);
+}
+#endif
+static char *w_str_upper(const char *s) {
+    size_t n = strlen(s);
+    char *out = (char *)malloc(n + 1);
+    if (!out) w_die("out of memory", NULL);
+    for (size_t i = 0; i < n; i++) {
+        unsigned char c = (unsigned char)s[i];
+        out[i] = (c >= 'a' && c <= 'z') ? (char)(c - 32) : (char)c;
+    }
+    out[n] = 0;
+    return out;
+}
+static char *w_str_lower(const char *s) {
+    size_t n = strlen(s);
+    char *out = (char *)malloc(n + 1);
+    if (!out) w_die("out of memory", NULL);
+    for (size_t i = 0; i < n; i++) {
+        unsigned char c = (unsigned char)s[i];
+        out[i] = (c >= 'A' && c <= 'Z') ? (char)(c + 32) : (char)c;
+    }
+    out[n] = 0;
+    return out;
+}
+static char *w_str_trim(const char *s) {
+    while (*s == ' ' || *s == '\t' || *s == '\r' || *s == '\n') s++;
+    size_t n = strlen(s);
+    while (n > 0 && (s[n - 1] == ' ' || s[n - 1] == '\t' || s[n - 1] == '\r' || s[n - 1] == '\n')) n--;
+    char *out = (char *)malloc(n + 1);
+    if (!out) w_die("out of memory", NULL);
+    memcpy(out, s, n);
+    out[n] = 0;
+    return out;
 }
 static uint32_t w_rotr(uint32_t x, uint32_t n) { return (x >> n) | (x << (32 - n)); }
 static const uint32_t W_K[64] = {
