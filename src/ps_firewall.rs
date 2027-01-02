@@ -602,6 +602,7 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "requires pwsh or powershell on PATH"]
     fn bootstrap_parses_cleanly_in_local_pwsh() {
         let p = PsPolicy {
             allow_modules: vec![],

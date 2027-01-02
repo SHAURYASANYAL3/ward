@@ -557,7 +557,9 @@ fn sha256_time_which_eval_and_version() {
 
     let ver = run_ward(&["version"], None);
     assert!(ver.status.success());
-    assert!(String::from_utf8_lossy(&ver.stdout).contains("ward 0.7.3"));
+    assert!(
+        String::from_utf8_lossy(&ver.stdout).contains(concat!("ward ", env!("CARGO_PKG_VERSION")))
+    );
 }
 
 #[test]

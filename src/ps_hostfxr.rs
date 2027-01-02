@@ -383,7 +383,7 @@ pub fn candidate_dotnet_roots(
 
     if is_windows {
         if let Some(pf) = env_program_files {
-            push_unique(pf.join("dotnet"));
+            push_unique(join_with_sep(pf, "dotnet", '\\'));
         } else {
             push_unique(PathBuf::from(r"C:\Program Files\dotnet"));
         }
@@ -391,11 +391,17 @@ pub fn candidate_dotnet_roots(
         push_unique(PathBuf::from("/usr/share/dotnet"));
         push_unique(PathBuf::from("/usr/local/share/dotnet"));
         if let Some(home) = env_home {
-            push_unique(home.join(".dotnet"));
+            push_unique(join_with_sep(home, ".dotnet", '/'));
         }
     }
 
     roots
+}
+
+fn join_with_sep(base: &Path, child: &str, sep: char) -> PathBuf {
+    let s = base.to_string_lossy();
+    let trimmed = s.trim_end_matches(['\\', '/']);
+    PathBuf::from(format!("{trimmed}{sep}{child}"))
 }
 
 /// Find the highest-versioned `<fxr_root>/<version>/<lib_name>` file.

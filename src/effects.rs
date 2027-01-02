@@ -695,15 +695,22 @@ impl Effects {
                         ));
                     }
                     let next = resolve_redirect_url(&current, location)?;
-                    // Strip sensitive headers on cross-origin redirects.
+                    if current.scheme == "https" && next.scheme == "http" {
+                        return Err(WardError::runtime(
+                            "net",
+                            format!(
+                                "refused insecure HTTPS->HTTP redirect to '{}'",
+                                next.to_url()
+                            ),
+                        ));
+                    }
+                    // Strip all custom headers on cross-origin redirects to avoid
+                    // leaking Authorization, Cookie, X-Api-Key, or other secrets.
                     if next.scheme != current.scheme
                         || !next.host.eq_ignore_ascii_case(&current.host)
                         || next.port != current.port
                     {
-                        extra_headers.retain(|(k, _)| {
-                            !k.eq_ignore_ascii_case("authorization")
-                                && !k.eq_ignore_ascii_case("cookie")
-                        });
+                        extra_headers.clear();
                     }
                     if resp.code == 303 || (matches!(resp.code, 301 | 302) && method_up == "POST") {
                         method_up = "GET".to_string();
@@ -2059,19 +2066,18 @@ fn parse_http_response(
         if is_chunked {
             decode_chunked(raw_body, max_bytes)?
         } else {
-            if saw_unexpected_eof {
-                if let Some(cl) = find_header_value(&headers, "content-length") {
-                    if let Ok(expected_len) = cl.trim().parse::<u64>() {
-                        if (raw_body.len() as u64) < expected_len {
-                            return Err(WardError::runtime(
-                                "net",
-                                format!(
-                                    "truncated HTTP response: got {} of {} bytes",
-                                    raw_body.len(),
-                                    expected_len
-                                ),
-                            ));
-                        }
+            let _ = saw_unexpected_eof;
+            if let Some(cl) = find_header_value(&headers, "content-length") {
+                if let Ok(expected_len) = cl.trim().parse::<u64>() {
+                    if (raw_body.len() as u64) < expected_len {
+                        return Err(WardError::runtime(
+                            "net",
+                            format!(
+                                "truncated HTTP response: got {} of {} bytes",
+                                raw_body.len(),
+                                expected_len
+                            ),
+                        ));
                     }
                 }
             }
@@ -2164,6 +2170,7 @@ mod http_tests {
 
         let truncated = b"HTTP/1.1 200 OK\r\nContent-Length: 100\r\n\r\nshort";
         assert!(parse_http_response(truncated, 1024, "GET", true).is_err());
+        assert!(parse_http_response(truncated, 1024, "GET", false).is_err());
     }
 
     #[test]
@@ -2398,8 +2405,8 @@ mod http_tests {
             assert!(!req.contains("authorization:"), "auth header leaked: {req}");
             assert!(!req.contains("cookie:"), "cookie header leaked: {req}");
             assert!(
-                req.contains("x-keep: yes"),
-                "non-sensitive header missing: {req}"
+                !req.contains("x-keep:"),
+                "custom header leaked cross-origin: {req}"
             );
             let resp = "HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok";
             s.write_all(resp.as_bytes()).unwrap();

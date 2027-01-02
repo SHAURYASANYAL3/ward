@@ -67,12 +67,6 @@ enum ChainOp {
 }
 
 #[derive(Clone, Debug)]
-struct ChainItem {
-    prev_op: Option<ChainOp>,
-    pipeline: Pipeline,
-}
-
-#[derive(Clone, Debug)]
 struct RawToken {
     text: String,
     quoted: bool,
@@ -409,21 +403,28 @@ impl ShellState {
             return Ok(false);
         }
 
-        let items = parse_chain(trimmed, self)?;
-        if items.is_empty() {
+        let (header, mut heredocs) = extract_heredocs(trimmed)?;
+        let segments = split_chain_segments(&header)?;
+        if segments.is_empty() {
             return Ok(true);
         }
 
-        for item in items {
-            let should_run = match item.prev_op {
+        for (prev_op, seg) in segments {
+            let should_run = match prev_op {
                 None | Some(ChainOp::Seq) => true,
                 Some(ChainOp::And) => self.last_ok,
                 Some(ChainOp::Or) => !self.last_ok,
             };
             if !should_run {
+                let skipped_heredocs = scan_heredoc_specs(&seg).len();
+                for _ in 0..skipped_heredocs {
+                    let _ = heredocs.pop_front();
+                }
                 continue;
             }
-            self.exec_pipeline(item.pipeline)?;
+            for item in parse_segment_pipelines(&seg, &mut heredocs, self)? {
+                self.exec_pipeline(item)?;
+            }
         }
         Ok(true)
     }
@@ -447,44 +448,32 @@ impl ShellState {
         if first.is_empty() {
             return false;
         }
-        // Ward call syntax like `foo(bar)` should go to the Ward VM.
-        if first.contains('(') {
+        let lc = first.to_ascii_lowercase();
+        let is_builtin = BUILTIN_NAMES.iter().any(|b| b.eq_ignore_ascii_case(&lc));
+        let is_alias = self.aliases.contains_key(first);
+        let is_known_shell_cmd = is_builtin
+            || is_alias
+            || (first.ends_with(".ps1") && Path::new(first).exists())
+            || first.starts_with('$')
+            || which_bin(first).is_some()
+            || Path::new(first).is_file();
+
+        // Grammar-first routing: attempt to parse as Ward before falling back to shell.
+        if let Some(is_bare_var) = classify_ward_parse(trimmed) {
+            if is_bare_var {
+                return is_known_shell_cmd;
+            }
+            // Allow simple `<builtin> (> | >> | <) <target>` redirects like `ls > out.txt`.
+            if is_builtin && is_simple_builtin_redir(trimmed) {
+                return true;
+            }
             return false;
         }
-        // Literal-leading expressions (`1 > 0`, `[1, 2]`, `{...}`) or bare identifier
-        // comparisons (`x > 1`, `x >= 2`) are Ward expressions, not shell redirects.
-        let first_ch = first.chars().next().unwrap_or('\0');
-        if first_ch.is_ascii_digit() || matches!(first_ch, '[' | '{') {
-            return false;
-        }
-        if looks_like_ward_comparison(trimmed)
-            && !BUILTIN_NAMES
-                .iter()
-                .any(|b| b.eq_ignore_ascii_case(&first.to_ascii_lowercase()))
-        {
-            return false;
-        }
+
         if has_unquoted_shell_op(trimmed) {
             return true;
         }
-        let lc = first.to_ascii_lowercase();
-        if BUILTIN_NAMES.iter().any(|b| b.eq_ignore_ascii_case(&lc)) {
-            return true;
-        }
-        if self.aliases.contains_key(first) {
-            return true;
-        }
-        if first.ends_with(".ps1") && Path::new(first).exists() {
-            return true;
-        }
-        if first.starts_with('$') {
-            return true;
-        }
-        if which_bin(first).is_some() {
-            return true;
-        }
-        let p = Path::new(first);
-        p.is_file()
+        is_known_shell_cmd
     }
 
     fn set_status(&mut self, code: i32) {
@@ -512,78 +501,88 @@ impl ShellState {
         self.cmd_subst_depth += 1;
 
         let result = (|| -> Result<String, String> {
-            let items = parse_chain(cmd, self)?;
+            let (header, mut heredocs) = extract_heredocs(cmd)?;
+            let segments = split_chain_segments(&header)?;
             let mut captured = Vec::new();
-            for item in items {
-                let should_run = match item.prev_op {
+            for (prev_op, seg) in segments {
+                let should_run = match prev_op {
                     None | Some(ChainOp::Seq) => true,
                     Some(ChainOp::And) => self.last_ok,
                     Some(ChainOp::Or) => !self.last_ok,
                 };
                 if !should_run {
+                    let skipped_heredocs = scan_heredoc_specs(&seg).len();
+                    for _ in 0..skipped_heredocs {
+                        let _ = heredocs.pop_front();
+                    }
                     continue;
                 }
-                let mut stage_in = Vec::new();
-                let n = item.pipeline.cmds.len();
-                for (idx, scmd) in item.pipeline.cmds.iter().enumerate() {
-                    if scmd.args.is_empty() {
-                        continue;
-                    }
-                    let mut cur_in = std::mem::take(&mut stage_in);
-                    for r in &scmd.redirs {
-                        match r.kind {
-                            RedirKind::Stdin => {
-                                cur_in = fs::read(&r.target).map_err(|e| {
-                                    format!("cannot open '{}' for input: {}", r.target, e)
-                                })?;
-                            }
-                            RedirKind::Heredoc => {
-                                cur_in = r.target.as_bytes().to_vec();
-                            }
-                            _ => {}
+                for pipeline in parse_segment_pipelines(&seg, &mut heredocs, self)? {
+                    let mut stage_in = Vec::new();
+                    let n = pipeline.cmds.len();
+                    for (idx, scmd) in pipeline.cmds.iter().enumerate() {
+                        if scmd.args.is_empty() {
+                            continue;
                         }
-                    }
-                    let merge_stderr = scmd
-                        .redirs
-                        .iter()
-                        .any(|r| matches!(r.kind, RedirKind::StderrToStdout));
-                    let (_code, mut out, mut err) = self.exec_stage(&scmd.args, &cur_in, false)?;
-                    if merge_stderr {
-                        out.extend_from_slice(&err);
-                        err.clear();
-                    }
-                    let mut stdout_redirected = false;
-                    let mut stderr_redirected = false;
-                    for r in &scmd.redirs {
-                        match r.kind {
-                            RedirKind::StdoutTrunc => {
-                                write_target(&r.target, &out, false)?;
-                                stdout_redirected = true;
+                        let mut cur_in = std::mem::take(&mut stage_in);
+                        for r in &scmd.redirs {
+                            match r.kind {
+                                RedirKind::Stdin => {
+                                    cur_in = fs::read(&r.target).map_err(|e| {
+                                        format!("cannot open '{}' for input: {}", r.target, e)
+                                    })?;
+                                }
+                                RedirKind::Heredoc => {
+                                    cur_in = r.target.as_bytes().to_vec();
+                                }
+                                _ => {}
                             }
-                            RedirKind::StdoutAppend => {
-                                write_target(&r.target, &out, true)?;
-                                stdout_redirected = true;
-                            }
-                            RedirKind::StderrTrunc => {
-                                write_target(&r.target, &err, false)?;
-                                stderr_redirected = true;
-                            }
-                            RedirKind::StderrAppend => {
-                                write_target(&r.target, &err, true)?;
-                                stderr_redirected = true;
-                            }
-                            RedirKind::Stdin | RedirKind::Heredoc | RedirKind::StderrToStdout => {}
                         }
-                    }
-                    if !stderr_redirected && !err.is_empty() {
-                        let _ = io::stderr().write_all(&err);
-                        let _ = io::stderr().flush();
-                    }
-                    if !stdout_redirected {
-                        if idx + 1 < n {
-                            stage_in = out;
-                        } else {
-                            captured.extend_from_slice(&out);
+                        let merge_stderr = scmd
+                            .redirs
+                            .iter()
+                            .any(|r| matches!(r.kind, RedirKind::StderrToStdout));
+                        let (_code, mut out, mut err) =
+                            self.exec_stage(&scmd.args, &cur_in, false)?;
+                        if merge_stderr {
+                            out.extend_from_slice(&err);
+                            err.clear();
+                        }
+                        let mut stdout_redirected = false;
+                        let mut stderr_redirected = false;
+                        for r in &scmd.redirs {
+                            match r.kind {
+                                RedirKind::StdoutTrunc => {
+                                    write_target(&r.target, &out, false)?;
+                                    stdout_redirected = true;
+                                }
+                                RedirKind::StdoutAppend => {
+                                    write_target(&r.target, &out, true)?;
+                                    stdout_redirected = true;
+                                }
+                                RedirKind::StderrTrunc => {
+                                    write_target(&r.target, &err, false)?;
+                                    stderr_redirected = true;
+                                }
+                                RedirKind::StderrAppend => {
+                                    write_target(&r.target, &err, true)?;
+                                    stderr_redirected = true;
+                                }
+                                RedirKind::Stdin
+                                | RedirKind::Heredoc
+                                | RedirKind::StderrToStdout => {}
+                            }
+                        }
+                        if !stderr_redirected && !err.is_empty() {
+                            let _ = io::stderr().write_all(&err);
+                            let _ = io::stderr().flush();
+                        }
+                        if !stdout_redirected {
+                            if idx + 1 < n {
+                                stage_in = out;
+                            } else {
+                                captured.extend_from_slice(&out);
+                            }
                         }
                     }
                 }
@@ -1844,64 +1843,37 @@ fn first_word(s: &str) -> &str {
     s.split_whitespace().next().unwrap_or("")
 }
 
-fn looks_like_ward_comparison(s: &str) -> bool {
-    let mut chars = s.char_indices().peekable();
-    let Some((_, first)) = chars.next() else {
+/// Attempts to parse `s` using Ward's lexer and parser.
+/// Returns `Some(true)` if `s` is a single bare variable (`Expr::Var`),
+/// `Some(false)` for any other valid Ward program/expression,
+/// or `None` if `s` does not parse as Ward.
+fn classify_ward_parse(s: &str) -> Option<bool> {
+    let tokens = crate::lexer::tokenize(s).ok()?;
+    let prog = crate::parser::parse(tokens).ok()?;
+    if !prog.caps.is_empty() || prog.stmts.len() != 1 {
+        return None;
+    }
+    let is_bare_var = matches!(
+        prog.stmts.as_slice(),
+        [crate::ast::Stmt::Expr(crate::ast::Expr::Var(_, _))]
+    );
+    Some(is_bare_var)
+}
+
+/// Returns true only for simple `<builtin> (> | >> | <) <target>` forms
+/// without Ward operators (`+`, `(`, `[`, `&&`, `||`).
+fn is_simple_builtin_redir(s: &str) -> bool {
+    let mut parts = s.split_whitespace();
+    let Some(_cmd) = parts.next() else {
         return false;
     };
-    if !(first.is_ascii_alphabetic() || first == '_') {
-        return false;
-    }
-    let mut op_start = None;
-    for (idx, c) in chars {
-        if c.is_ascii_alphanumeric() || c == '_' {
-            continue;
-        }
-        if c.is_whitespace() {
-            op_start = Some(idx);
-            break;
-        }
-        if matches!(c, '>' | '<' | '=' | '!') {
-            op_start = Some(idx);
-            break;
-        }
-        return false;
-    }
-    let Some(start) = op_start else {
+    let Some(op) = parts.next() else {
         return false;
     };
-    let rest = s[start..].trim_start();
-    // Only treat `<ident> <cmp> <rhs>` as a Ward expression when there are no
-    // unquoted shell chaining ops (`|`, `;`, `&`) and `<cmp>` is a comparison op.
-    let after_op = if let Some(r) = rest.strip_prefix(">=") {
-        r
-    } else if let Some(r) = rest.strip_prefix("<=") {
-        r
-    } else if let Some(r) = rest.strip_prefix("==") {
-        r
-    } else if let Some(r) = rest.strip_prefix("!=") {
-        r
-    } else if let Some(r) = rest.strip_prefix('>') {
-        r
-    } else if let Some(r) = rest.strip_prefix('<') {
-        r
-    } else {
+    let Some(_target) = parts.next() else {
         return false;
     };
-    let rhs = after_op.trim();
-    if rhs.is_empty() {
-        return false;
-    }
-    // Check rhs starts like a Ward operand (number, quote, bool/null, ident, list/map/paren).
-    let rc = rhs.chars().next().unwrap_or('\0');
-    rc.is_ascii_digit()
-        || rc == '-'
-        || rc == '"'
-        || rc == '\''
-        || rc == '['
-        || rc == '('
-        || rc.is_ascii_alphabetic()
-        || rc == '_'
+    parts.next().is_none() && matches!(op, ">" | ">>" | "<")
 }
 
 fn has_unquoted_shell_op(s: &str) -> bool {
@@ -1938,14 +1910,114 @@ fn has_unquoted_shell_op(s: &str) -> bool {
     false
 }
 
-fn parse_chain(input: &str, state: &mut ShellState) -> Result<Vec<ChainItem>, String> {
-    let (header, mut heredocs) = extract_heredocs(input)?;
-    let tokens = tokenize_shell(&header, state)?;
-    let mut items = Vec::new();
+/// Splits a shell header line on top-level unquoted `&&`, `||`, and `;`
+/// so that each segment is tokenized (and `$(...)` expanded) only when its
+/// short-circuit condition actually passes.
+fn split_chain_segments(header: &str) -> Result<Vec<(Option<ChainOp>, String)>, String> {
+    let chars: Vec<char> = header.chars().collect();
+    let mut segments = Vec::new();
+    let mut cur = String::new();
+    let mut prev_op: Option<ChainOp> = None;
+    let mut quote: Option<char> = None;
+    let mut cmd_subst_depth = 0usize;
+    let mut i = 0;
+
+    while i < chars.len() {
+        let c = chars[i];
+        if let Some(q) = quote {
+            cur.push(c);
+            if c == '\\' && q == '"' && i + 1 < chars.len() {
+                cur.push(chars[i + 1]);
+                i += 2;
+                continue;
+            }
+            if c == q {
+                quote = None;
+            }
+            i += 1;
+            continue;
+        }
+        if c == '\\' && i + 1 < chars.len() {
+            cur.push(c);
+            cur.push(chars[i + 1]);
+            i += 2;
+            continue;
+        }
+        if c == '$' && i + 1 < chars.len() && chars[i + 1] == '(' {
+            cmd_subst_depth += 1;
+            cur.push('$');
+            cur.push('(');
+            i += 2;
+            continue;
+        }
+        if cmd_subst_depth > 0 {
+            if c == '\'' || c == '"' {
+                quote = Some(c);
+            } else if c == '(' {
+                cmd_subst_depth += 1;
+            } else if c == ')' {
+                cmd_subst_depth -= 1;
+            }
+            cur.push(c);
+            i += 1;
+            continue;
+        }
+        match c {
+            '\'' | '"' => {
+                quote = Some(c);
+                cur.push(c);
+                i += 1;
+            }
+            ';' => {
+                let seg = cur.trim();
+                if !seg.is_empty() {
+                    segments.push((prev_op, seg.to_string()));
+                }
+                cur.clear();
+                prev_op = Some(ChainOp::Seq);
+                i += 1;
+            }
+            '&' if i + 1 < chars.len() && chars[i + 1] == '&' => {
+                let seg = cur.trim();
+                if !seg.is_empty() {
+                    segments.push((prev_op, seg.to_string()));
+                }
+                cur.clear();
+                prev_op = Some(ChainOp::And);
+                i += 2;
+            }
+            '|' if i + 1 < chars.len() && chars[i + 1] == '|' => {
+                let seg = cur.trim();
+                if !seg.is_empty() {
+                    segments.push((prev_op, seg.to_string()));
+                }
+                cur.clear();
+                prev_op = Some(ChainOp::Or);
+                i += 2;
+            }
+            _ => {
+                cur.push(c);
+                i += 1;
+            }
+        }
+    }
+    let tail = cur.trim();
+    if !tail.is_empty() {
+        segments.push((prev_op, tail.to_string()));
+    }
+    Ok(segments)
+}
+
+fn parse_segment_pipelines(
+    segment: &str,
+    heredocs: &mut VecDeque<String>,
+    state: &mut ShellState,
+) -> Result<Vec<Pipeline>, String> {
+    let tokens = tokenize_shell(segment, state)?;
+    let mut pipelines = Vec::new();
     let mut cur_cmds = Vec::new();
     let mut cur_args: Vec<String> = Vec::new();
     let mut cur_redirs: Vec<Redir> = Vec::new();
-    let mut prev_op: Option<ChainOp> = None;
     let mut i = 0;
 
     while i < tokens.len() {
@@ -1962,30 +2034,6 @@ fn parse_chain(input: &str, state: &mut ShellState) -> Result<Vec<ChainItem>, St
                     i += 1;
                     continue;
                 }
-                ";" | "&&" | "||" => {
-                    if !cur_args.is_empty() || !cur_redirs.is_empty() {
-                        cur_cmds.push(SimpleCmd {
-                            args: std::mem::take(&mut cur_args),
-                            redirs: std::mem::take(&mut cur_redirs),
-                        });
-                    }
-                    if !cur_cmds.is_empty() {
-                        items.push(ChainItem {
-                            prev_op,
-                            pipeline: Pipeline {
-                                cmds: std::mem::take(&mut cur_cmds),
-                                background: false,
-                            },
-                        });
-                    }
-                    prev_op = Some(match tok.text.as_str() {
-                        "&&" => ChainOp::And,
-                        "||" => ChainOp::Or,
-                        _ => ChainOp::Seq,
-                    });
-                    i += 1;
-                    continue;
-                }
                 "&" => {
                     if !cur_args.is_empty() || !cur_redirs.is_empty() {
                         cur_cmds.push(SimpleCmd {
@@ -1994,15 +2042,11 @@ fn parse_chain(input: &str, state: &mut ShellState) -> Result<Vec<ChainItem>, St
                         });
                     }
                     if !cur_cmds.is_empty() {
-                        items.push(ChainItem {
-                            prev_op,
-                            pipeline: Pipeline {
-                                cmds: std::mem::take(&mut cur_cmds),
-                                background: true,
-                            },
+                        pipelines.push(Pipeline {
+                            cmds: std::mem::take(&mut cur_cmds),
+                            background: true,
                         });
                     }
-                    prev_op = Some(ChainOp::Seq);
                     i += 1;
                     continue;
                 }
@@ -2072,15 +2116,12 @@ fn parse_chain(input: &str, state: &mut ShellState) -> Result<Vec<ChainItem>, St
         });
     }
     if !cur_cmds.is_empty() {
-        items.push(ChainItem {
-            prev_op,
-            pipeline: Pipeline {
-                cmds: cur_cmds,
-                background: false,
-            },
+        pipelines.push(Pipeline {
+            cmds: cur_cmds,
+            background: false,
         });
     }
-    Ok(items)
+    Ok(pipelines)
 }
 
 /// Scans `input` (potentially multi-line) and returns any heredoc delimiters

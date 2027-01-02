@@ -9,7 +9,7 @@
 A capability-based automation scripting language and bytecode VM written in Rust — built for explicit permissions, dry-run inspection, and predictable execution.
 
 [![CI](https://github.com/SHAURYASANYAL3/ward/actions/workflows/ci.yml/badge.svg)](https://github.com/SHAURYASANYAL3/ward/actions/workflows/ci.yml)
-![Version](https://img.shields.io/badge/version-0.7.3-2563eb)
+![Version](https://img.shields.io/badge/version-0.7.4-2563eb)
 ![License](https://img.shields.io/badge/license-MIT-16a34a)
 ![Dependencies](https://img.shields.io/badge/cargo%20deps-rustls%20%2B%20webpki--roots-2563eb)
 ![CI Matrix](https://img.shields.io/badge/CI-Windows%20%7C%20Linux%20%7C%20macOS-0f172a)
@@ -24,7 +24,7 @@ A capability-based automation scripting language and bytecode VM written in Rust
 
 **WARD** is an early-stage, security-oriented automation scripting language implemented in Rust (`std` plus `rustls` + `webpki-roots` for TLS/HTTPS). It pairs a statically checked bytecode compiler and stack-based virtual machine with **deny-by-default capability declarations**, **typed process argument lists**, **built-in `--dry-run` preview**, and **bounded native concurrency** (`par.*`).
 
-**Development status:** `0.7.3` (active pre-`1.0` development; not yet tagged `v1.0.0`; `0.8` is held back until Ward has a realistic chance of fully replacing PowerShell for the project's workflows). Automated CI covers `ubuntu-latest`, `macos-latest`, and `windows-latest`. WARD is **not** a production-certified sandbox, has no real production-user validation yet, and has not undergone an external third-party security audit.
+**Development status:** `0.7.4` (active pre-`1.0` development; not yet tagged `v1.0.0`; `0.8` is held back until Ward has a realistic chance of fully replacing PowerShell for the project's workflows). Automated CI covers `ubuntu-latest`, `macos-latest`, and `windows-latest`. WARD is **not** a production-certified sandbox, has no real production-user validation yet, and has not undergone an external third-party security audit.
 
 > **Read before relying on WARD:** [Known Limitations](KNOWN_LIMITATIONS.md) · [Security Model & Threat Boundaries](WARD_SECURITY_MODEL.md) · [Bash / PowerShell → Ward Cheat Sheet](docs/CHEAT_SHEET.md)
 

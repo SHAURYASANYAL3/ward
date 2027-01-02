@@ -12,11 +12,17 @@ pub mod lint;
 pub mod lsp;
 pub mod modules;
 pub mod parser;
+#[cfg(feature = "ps-host")]
 pub mod ps_accel_emit;
+#[cfg(feature = "ps-host")]
 pub mod ps_accel_parse;
+#[cfg(feature = "ps-host")]
 pub mod ps_daemon;
+#[cfg(feature = "ps-host")]
 pub mod ps_firewall;
+#[cfg(feature = "ps-host")]
 pub mod ps_host_bridge;
+#[cfg(feature = "ps-host")]
 pub mod ps_hostfxr;
 pub mod regex;
 pub mod sandbox;

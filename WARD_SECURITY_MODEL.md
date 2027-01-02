@@ -33,11 +33,11 @@ No builtin bypasses `src/effects.rs`. Capability denials (`cap`), resource limit
 | 3 | HTTP SSRF via hostname resolving to private/loopback/link-local IP | **FIXED** - every resolved IP is validated against `is_disallowed_ssrf_ip` before connecting, unless that exact literal IP was explicitly allowed |
 | 4 | Unbounded stdout/stderr capture in `exec` | **FIXED** - capped independently at `4 MB` each (`MAX_EXEC_OUTPUT_BYTES`); returns `[limit]` error if exceeded |
 | 5 | Child process escapes Ward capabilities (e.g., `exec("python")`) | **OPEN (architectural)** - requires OS-level sandbox (Landlock/seccomp, AppContainer/Job Objects, macOS Sandbox); `--unix-sandbox`/`--appcontainer` now fail closed when unavailable |
-| 6 | Plain HTTP only (no TLS) | **OPEN (intentional zero-dep limit)** - `https://` returns an explicit error until TLS dependency policy is approved |
+| 6 | Plain HTTP only (no TLS) | **FIXED (0.7.4)** - native HTTPS via `rustls` + `webpki-roots` with cert/hostname verification; `https->http` downgrades refused |
 | 7 | Stack-overflow / panic aborts on deeply nested scripts, callbacks, or `par.*` | **FIXED** - parser/value/callback/nesting limits, recursive `par.*` rejection, shared step/wall budgets |
 | 8 | Cache poisoning / stale capability trust | **FIXED** - HMAC-SHA256 authenticated entries with per-user key, runtime source-derived capability comparison, parse-before-cache |
 | 9 | Lockfile path traversal, symlink import, checksum bypass, imported `allow` escalation | **FIXED** - containment, canonicalization, symlink rejection, SHA-256 check before import, imported-module capability ban |
-| 10 | REPL profile auto-execution / shell misrouting / `export` injection | **FIXED** - opt-in `WARD_PROFILE`, validated `export`, backslash-aware routing, panic recovery |
+| 10 | REPL profile auto-execution / shell misrouting / `export` injection | **MITIGATED** - opt-in `WARD_PROFILE`, validated `export`, backslash-aware routing, grammar-first Ward parse before shell fallback, execution-time `$(...)` expansion, panic recovery (simple `<builtin> > target` forms still route to shell) |
 
 ## Remaining Gaps (Honest)
 - No external third-party penetration test, formal verification, or production deployment validation.

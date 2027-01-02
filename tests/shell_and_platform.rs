@@ -429,7 +429,7 @@ fn help_and_version_write_to_stdout_070() {
     let h = run_ward(&["--help"], &dir);
     assert!(h.status.success());
     assert!(
-        String::from_utf8_lossy(&h.stdout).contains("ward 0.7.3"),
+        String::from_utf8_lossy(&h.stdout).contains(concat!("ward ", env!("CARGO_PKG_VERSION"))),
         "stdout: {}",
         String::from_utf8_lossy(&h.stdout)
     );
@@ -441,7 +441,10 @@ fn help_and_version_write_to_stdout_070() {
 
     let v = run_ward(&["version"], &dir);
     assert!(v.status.success());
-    assert_eq!(String::from_utf8_lossy(&v.stdout).trim(), "ward 0.7.3");
+    assert_eq!(
+        String::from_utf8_lossy(&v.stdout).trim(),
+        concat!("ward ", env!("CARGO_PKG_VERSION"))
+    );
     assert!(String::from_utf8_lossy(&v.stderr).is_empty());
     let _ = fs::remove_dir_all(&dir);
 }
@@ -1097,5 +1100,169 @@ let r = http.request(\"GET\", \"http://127.0.0.1:{port}/check\", \"\", \"\", jso
         &dir,
     );
     assert!(!crlf.status.success(), "expected CRLF header to fail");
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn repl_grammar_routing_and_lazy_cmd_subst() {
+    let dir = temp_dir("repl_r1_r2");
+    let eager_marker = dir.join("eager_marker.txt");
+    let r6_marker = dir.join("r6_marker.txt");
+    let fake_bin_dir = dir.join("bin");
+    fs::create_dir_all(&fake_bin_dir).unwrap();
+    let planted_marker = dir.join("planted_ran.txt");
+
+    // Plant executables matching Ward expression leading tokens (`x`, `p.age`, `arr[0]`).
+    for name in ["x", "p.age", "arr[0]"] {
+        #[cfg(windows)]
+        {
+            let p = fake_bin_dir.join(format!("{name}.cmd"));
+            fs::write(
+                &p,
+                format!(
+                    "@echo planted_{name} > \"{}\"\r\n",
+                    planted_marker.display()
+                ),
+            )
+            .unwrap();
+        }
+        #[cfg(not(windows))]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let p = fake_bin_dir.join(name);
+            fs::write(
+                &p,
+                format!(
+                    "#!/bin/sh\necho planted > \"{}\"\n",
+                    planted_marker.display()
+                ),
+            )
+            .unwrap();
+            let mut perms = fs::metadata(&p).unwrap().permissions();
+            perms.set_mode(0o755);
+            fs::set_permissions(&p, perms).unwrap();
+        }
+    }
+
+    let path_sep = if cfg!(windows) { ";" } else { ":" };
+    let new_path = format!(
+        "{}{path_sep}{}",
+        fake_bin_dir.display(),
+        std::env::var("PATH").unwrap_or_default()
+    );
+
+    let script = format!(
+        "x + 1 > 2\n\
+p.age > 30\n\
+arr[0] > 1\n\
+count + 1 > 1 && msg.contains(\"$(echo bad > '{}')\")\n\
+false && echo \"$(echo eager > '{}')\"\n\
+exit\n",
+        r6_marker.to_string_lossy().replace('\\', "/"),
+        eager_marker.to_string_lossy().replace('\\', "/"),
+    );
+
+    let mut cmd = Command::new(ward_bin());
+    cmd.arg("repl")
+        .current_dir(&dir)
+        .env("PATH", &new_path)
+        .env_remove("WARD_PROFILE")
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped());
+    let mut child = cmd.spawn().expect("failed to spawn ward repl");
+    use std::io::Write;
+    child
+        .stdin
+        .as_mut()
+        .unwrap()
+        .write_all(script.as_bytes())
+        .unwrap();
+    drop(child.stdin.take());
+    let _out = child.wait_with_output().unwrap();
+
+    assert!(
+        !planted_marker.exists(),
+        "R1 regression: Ward expression executed planted binary on PATH"
+    );
+    assert!(
+        !dir.join("2").exists(),
+        "R1 regression: `x + 1 > 2` created redirect file `2`"
+    );
+    assert!(
+        !r6_marker.exists(),
+        "R1 regression: command substitution inside Ward string literal executed"
+    );
+    assert!(
+        !eager_marker.exists(),
+        "R2 regression: $(...) executed eagerly on short-circuited `false && ...`"
+    );
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn aot_c_escape_non_ascii_filename_followed_by_hex_digit() {
+    let dir = temp_dir("aot_utf8_escape");
+    let out_dir = dir.join("out");
+    fs::create_dir_all(&out_dir).unwrap();
+    let script = dir.join("utf8_write.ward");
+    let exe = dir.join(if cfg!(windows) {
+        "utf8_write.exe"
+    } else {
+        "utf8_write"
+    });
+    fs::write(
+        &script,
+        "allow fs.write(\"out\")\nfs.write(\"out/é1.txt\", \"ok_utf8\")\n",
+    )
+    .unwrap();
+
+    let build = run_ward(
+        &[
+            "build",
+            script.to_str().unwrap(),
+            "-o",
+            exe.to_str().unwrap(),
+        ],
+        &dir,
+    );
+    if !build.status.success() {
+        let stderr = String::from_utf8_lossy(&build.stderr);
+        if stderr.contains("compiler") || stderr.contains("not found") {
+            let _ = fs::remove_dir_all(&dir);
+            return;
+        }
+        panic!("ward build failed: {stderr}");
+    }
+
+    let run = Command::new(&exe).current_dir(&dir).output().unwrap();
+    assert!(
+        run.status.success(),
+        "compiled AOT binary failed: {}",
+        String::from_utf8_lossy(&run.stderr)
+    );
+    let expected = out_dir.join("é1.txt");
+    let corrupted_old = out_dir.join("Ã‘.txt");
+    assert!(
+        !corrupted_old.exists(),
+        "R3 regression: greedy \\xNN escape corrupted 'é1.txt' into 'Ã‘.txt'"
+    );
+    // On Unix/UTF-8 CRT, `é1.txt` exists directly. On Windows MSVCRT `fopen()`,
+    // exact UTF-8 bytes `\303\2511.txt` appear as CP1252 `Ã©1.txt` rather than `Ã‘.txt`.
+    let actual_path = if expected.exists() {
+        expected
+    } else if cfg!(windows) && out_dir.join("Ã©1.txt").exists() {
+        out_dir.join("Ã©1.txt")
+    } else {
+        panic!(
+            "expected non-ASCII path {:?} to exist; actual entries: {:?}",
+            expected,
+            fs::read_dir(&out_dir)
+                .unwrap()
+                .map(|e| e.unwrap().file_name())
+                .collect::<Vec<_>>()
+        );
+    };
+    assert_eq!(fs::read_to_string(&actual_path).unwrap(), "ok_utf8");
     let _ = fs::remove_dir_all(&dir);
 }

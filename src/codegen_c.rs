@@ -762,7 +762,9 @@ fn escape_c_str(s: &str) -> String {
             b'\t' => out.push_str("\\t"),
             0x20..=0x7E => out.push(b as char),
             other => {
-                let _ = write!(out, "\\x{:02x}", other);
+                // Octal escapes are strictly at most 3 digits in C, avoiding
+                // greedy `\xNN` consumption when followed by a hex digit.
+                let _ = write!(out, "\\{:03o}", other);
             }
         }
     }

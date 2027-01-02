@@ -1,5 +1,28 @@
 # Changelog
 
+## Unreleased (post-0.7.4 audit fixes)
+- **REPL routing & `$(...)` short-circuiting (R1/R2):** replaced `looks_like_ward_comparison` shape matching with grammar-first routing (`classify_ward_parse`); expressions such as `x + 1 > 2`, `p.age > 30`, `arr[0] > 1`, and `count + 1 > 1 && msg.contains("$(...)")` now route to Ward even with planted binaries on `PATH`. Shell chain segments are split before tokenization so `$(...)` (and `$?`/`${PIPESTATUS[n]}`) expand at execution time and are skipped on short-circuited `&&`/`||` branches.
+- **AOT C backend escaping (R3):** `escape_c_str` now emits 3-digit octal escapes (`\ooo`) instead of greedy `\xNN`, preventing non-ASCII bytes adjacent to hex digits from corrupting paths in compiled binaries.
+- **PowerShell subsystem quarantined (R4/R5):** all six experimental `ps_*` modules (`ps_daemon`, `ps_firewall`, `ps_hostfxr`, `ps_host_bridge`, `ps_accel_parse`, `ps_accel_emit`) are now gated behind the off-by-default `ps-host` Cargo feature. Fixed `candidate_dotnet_roots` path separator handling on non-Windows, marked the six live `pwsh`/PS 5.1 tests `#[ignore]`, and removed the flaky `warm_median_ms < cold_median_ms` timing assertion.
+- **HTTP hardening (R7):** `effects.rs` now refuses `https://` -> `http://` redirects, clears all custom request headers (not just `Authorization`/`Cookie`) on cross-origin redirects, and rejects short bodies relative to `Content-Length` on plain HTTP as well as TLS.
+- **Release CI (R5):** `.github/workflows/release.yml` now runs `cargo test --locked --target ...` before packaging/publishing binaries.
+- **Docs (R6/R8):** backfilled `0.7.3` and `0.7.4` changelog entries, updated `README.md` to `0.7.4`, and documented the `ps-host` limitations, HTTP semantics, and CLI-only 8 MiB stack in `KNOWN_LIMITATIONS.md` and `WARD_SECURITY_MODEL.md`.
+
+## 0.7.4 - 2027-01-02
+- Added native HTTPS/TLS support in `http.*` via `rustls` (`0.23`, `ring`/`std`/`tls12`) and `webpki-roots` (`1`), with redirects (max 10 hops, per-hop SSRF + host allowlist check), chunked transfer decoding, custom request header maps, and per-read wall-clock deadlines (`src/effects.rs`).
+- Added streaming `2>&1` merging, `$PIPESTATUS` / `${PIPESTATUS[i]}`, `$(...)` command substitution (nesting cap 8), and `<<EOF` / `<<'EOF'` / `<<-EOF` heredocs to the interactive shell (`src/shell.rs`).
+- Added an 8 MiB main-thread stack in the CLI binary (`src/main.rs`) for MSVC compatibility on deep parses, HTTP wall-clock timeout handling, `bwrap` DNS mounts, and AOT `fs`/`str`/`math` helpers.
+- Added six experimental PowerShell hosting/transpiler modules (`ps_daemon`, `ps_firewall`, `ps_hostfxr`, `ps_host_bridge`, `ps_accel_parse`, `ps_accel_emit`). In `0.7.4` these compiled unconditionally without capability wiring or CLI hooks; quarantined behind `ps-host` in post-0.7.4 fixes above.
+
+## 0.7.3 - 2027-01-01
+Audit-response release closing all `v0.7.2` re-audit findings:
+- **N1 (release build):** restored clean release compilation from tag.
+- **N2 (exponential value blowup):** added global value node count cap (`100000`) to stop push-chain memory blowups with a clean `[limit]` error.
+- **N3 (exec timeout overshoot):** clamped subprocess exec timeouts to the remaining wall-clock budget.
+- **N4 (Blood placeholders):** removed hardcoded-answer placeholders from `blood_compare.py`.
+- **Security & regression tests:** added load-bearing tests covering runtime exec allowlist (MUT4), checker arity (MUT7), and symlink directory escape denial via canonicalization (MUT11).
+- **REPL & checker:** fixed `\;` backslash escaping, enforced immutability on shadowed/reassigned bindings, and blocked bare `x > 1` / `x >= 2` comparisons from shell redirection (superseded by grammar-first routing in post-0.7.4 fixes).
+
 ## 0.7.2 - 2027-01-01
 Security, resource-budget, and correctness hardening from the adversarial audit (not a feature release; version stays on the `0.7.x` line):
 - **Crash/DoS fixes:** parser nesting depth limit (128) returns a clean `[limit]` error instead of aborting; JSON nesting, value nesting (128), callback re-entry (16), and recursive/nested `par.*` are bounded; duplicate struct definitions and duplicate struct fields are rejected; `unique()` is O(n), `sort()` is numeric-aware, and `replace()`/`join()` respect the 16 MB string cap.
