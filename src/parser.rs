@@ -614,7 +614,7 @@ impl Parser {
                     let args = self.parse_args()?;
                     // Treat module namespaces as qualified calls for static capability checking.
                     if let Expr::Var(ref module, mod_span) = expr {
-                        if matches!(
+                        let is_ns_call = matches!(
                             module.as_str(),
                             "fs" | "env"
                                 | "json"
@@ -625,8 +625,8 @@ impl Parser {
                                 | "regex"
                                 | "par"
                                 | "proc"
-                                | "ps"
-                        ) {
+                        ) || (module == "ps" && name == "call");
+                        if is_ns_call {
                             expr = Expr::Call {
                                 callee: format!("{}.{}", module, name),
                                 args,
