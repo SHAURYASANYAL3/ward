@@ -1985,6 +1985,7 @@ mod tests {
         let cfg = DaemonConfig {
             shell: Some(ps51),
             init_script: Some("$global:wardPs51 = 42".to_string()),
+            startup_timeout_ms: 45_000,
             ..DaemonConfig::default()
         };
         let mut daemon = PsDaemon::start(cfg).expect("PS 5.1 start failed");
