@@ -610,7 +610,12 @@ fn run_repl() -> Result<i32, String> {
         line.clear();
         if let Some(read) = read_line_raw(&prompt, &sh) {
             match read {
-                LineRead::Eof => break,
+                LineRead::Eof => {
+                    if let Some((delim, _)) = shell::pending_heredoc_delims(&pending).first() {
+                        eprintln!("error: unterminated heredoc (missing '{delim}')");
+                    }
+                    break;
+                }
                 LineRead::Interrupted => {
                     pending.clear();
                     continue;
@@ -623,7 +628,12 @@ fn run_repl() -> Result<i32, String> {
             print!("{prompt}");
             let _ = stdout.flush();
             match stdin.lock().read_line(&mut line) {
-                Ok(0) => break,
+                Ok(0) => {
+                    if let Some((delim, _)) = shell::pending_heredoc_delims(&pending).first() {
+                        eprintln!("error: unterminated heredoc (missing '{delim}')");
+                    }
+                    break;
+                }
                 Ok(_) => {}
                 Err(e)
                     if e.kind() == io::ErrorKind::Interrupted || e.raw_os_error() == Some(995) =>
@@ -638,13 +648,18 @@ fn run_repl() -> Result<i32, String> {
         let raw_trimmed = line
             .trim_start_matches('\u{feff}')
             .trim_end_matches(['\r', '\n']);
-        if raw_trimmed == "\\" || raw_trimmed.ends_with(" \\") {
+        let in_heredoc = !pending.is_empty() && !shell::pending_heredoc_delims(&pending).is_empty();
+        if !in_heredoc && (raw_trimmed == "\\" || raw_trimmed.ends_with(" \\")) {
             let cont = raw_trimmed.strip_suffix('\\').unwrap_or(raw_trimmed);
             pending.push_str(cont);
             pending.push(' ');
             continue;
         }
         pending.push_str(raw_trimmed);
+        if !shell::pending_heredoc_delims(&pending).is_empty() {
+            pending.push('\n');
+            continue;
+        }
         let full = std::mem::take(&mut pending);
         let trimmed = full.trim_start_matches('\u{feff}').trim();
         if trimmed.is_empty() {

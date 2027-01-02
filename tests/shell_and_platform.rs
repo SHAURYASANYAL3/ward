@@ -859,3 +859,243 @@ exit
     );
     let _ = fs::remove_dir_all(&dir);
 }
+
+#[cfg(windows)]
+#[test]
+fn repl_external_pipeline_streaming_stderr_merge_and_pipestatus() {
+    let dir = temp_dir("ext_pipe_2to1");
+    let script = "\
+cmd /c \"echo out_tok & echo err_tok 1>&2\" 2>&1 | cmd /c findstr tok
+cmd /c \"exit 3\" | cmd /c \"exit 0\"
+echo ps=$PIPESTATUS p0=${PIPESTATUS[0]} p1=${PIPESTATUS[1]} at=${PIPESTATUS[@]} star=${PIPESTATUS[*]} last=$LASTEXITCODE ok=${?}
+exit
+";
+    let res = run_repl(script, &dir);
+    let stdout = String::from_utf8_lossy(&res.stdout);
+    let stderr = String::from_utf8_lossy(&res.stderr);
+    assert!(res.status.success(), "stderr: {stderr}");
+    assert!(
+        stdout.contains("out_tok") && stdout.contains("err_tok"),
+        "2>&1 streaming merge failed: stdout={stdout}, stderr={stderr}"
+    );
+    assert!(
+        stdout.contains("ps=3 0 p0=3 p1=0 at=3 0 star=3 0 last=0 ok=true"),
+        "PIPESTATUS mismatch: stdout={stdout}"
+    );
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn repl_command_substitution_and_heredocs() {
+    let dir = temp_dir("subst_heredoc");
+    let subst_out = dir.join("subst_redir.txt");
+    let script = format!(
+        "\
+echo sub=$(echo hello_subst)
+echo \"quoted=$(echo inner_val)\"
+echo nested=$(echo $(echo deep_ok))
+echo $(echo hd_redir_ok > \"{}\")
+echo $(echo unclosed
+cat <<EOF
+hd_line_one
+hd_line_two
+EOF
+cat <<-END
+\tindented_tab
+END
+cat <<\\LITEOF
+backslash_delim_ok
+LITEOF
+# comment with <<FAKEEOF
+echo after_comment_ok
+exit
+",
+        subst_out.display()
+    );
+    let res = run_repl(&script, &dir);
+    let stdout = String::from_utf8_lossy(&res.stdout);
+    let stderr = String::from_utf8_lossy(&res.stderr);
+    assert!(res.status.success(), "stderr: {stderr}");
+    assert!(
+        stdout.contains("sub=hello_subst"),
+        "unquoted $(...) failed: stdout={stdout}"
+    );
+    assert!(
+        stdout.contains("quoted=inner_val"),
+        "quoted $(...) failed: stdout={stdout}"
+    );
+    assert!(
+        stdout.contains("nested=deep_ok"),
+        "nested $(...) failed: stdout={stdout}"
+    );
+    let redir_content = fs::read_to_string(&subst_out).expect("$(... > file) did not create file");
+    assert!(
+        redir_content.contains("hd_redir_ok"),
+        "$(... > file) wrong content: {redir_content}"
+    );
+    assert!(
+        stderr.contains("unclosed command substitution"),
+        "expected unclosed $( error: stderr={stderr}"
+    );
+    assert!(
+        stdout.contains("hd_line_one") && stdout.contains("hd_line_two"),
+        "heredoc failed: stdout={stdout}, stderr={stderr}"
+    );
+    assert!(
+        stdout.contains("indented_tab"),
+        "heredoc <<- tab strip failed: stdout={stdout}, stderr={stderr}"
+    );
+    assert!(
+        stdout.contains("backslash_delim_ok"),
+        "heredoc <<\\LITEOF failed: stdout={stdout}, stderr={stderr}"
+    );
+    assert!(
+        stdout.contains("after_comment_ok"),
+        "comment with <<FAKEEOF swallowed following lines: stdout={stdout}, stderr={stderr}"
+    );
+
+    // Unterminated heredoc at EOF must emit an explicit error on stderr.
+    let unterm = run_repl("cat <<MISSING_END\norphan_line\n", &dir);
+    let unterm_err = String::from_utf8_lossy(&unterm.stderr);
+    assert!(
+        unterm_err.contains("unterminated heredoc") && unterm_err.contains("MISSING_END"),
+        "expected unterminated heredoc error on EOF: stderr={unterm_err}"
+    );
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn http_request_custom_headers_and_validation() {
+    use std::io::Read;
+    use std::net::TcpListener;
+
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let handle = std::thread::spawn(move || {
+        let (mut stream, _) = listener.accept().unwrap();
+        let mut buf = [0u8; 4096];
+        let n = stream.read(&mut buf).unwrap();
+        let req = String::from_utf8_lossy(&buf[..n]).into_owned();
+        let body = if req
+            .to_ascii_lowercase()
+            .contains("authorization: bearer tok123")
+            && req.to_ascii_lowercase().contains("x-custom: ward-test")
+        {
+            "headers_ok"
+        } else {
+            "headers_missing"
+        };
+        let resp = format!(
+            "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+            body.len(),
+            body
+        );
+        stream.write_all(resp.as_bytes()).unwrap();
+    });
+
+    let dir = temp_dir("http_headers");
+    let script_path = dir.join("req.ward");
+    fs::write(
+        &script_path,
+        format!(
+            "allow net.get(\"127.0.0.1\")\n\
+let r = http.request(\"GET\", \"http://127.0.0.1:{port}/check\", \"\", \"\", json.parse(\"{{\\\"Authorization\\\": \\\"Bearer tok123\\\", \\\"X-Custom\\\": \\\"ward-test\\\"}}\"))\n\
+print(r.stdout)\n"
+        ),
+    )
+    .unwrap();
+    let out = run_ward(
+        &[
+            "run",
+            "--allow-net",
+            "127.0.0.1",
+            script_path.to_str().unwrap(),
+        ],
+        &dir,
+    );
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(out.status.success(), "stderr: {stderr}");
+    handle.join().unwrap();
+    assert!(
+        stdout.contains("headers_ok"),
+        "custom headers not sent: stdout={stdout}, stderr={stderr}"
+    );
+
+    // Non-map 5th argument must fail cleanly with a type error.
+    let bad_path = dir.join("bad_headers.ward");
+    fs::write(
+        &bad_path,
+        format!(
+            "allow net.get(\"127.0.0.1\")\n\
+let r = http.request(\"GET\", \"http://127.0.0.1:{port}/check\", \"\", \"\", \"not-a-map\")\n"
+        ),
+    )
+    .unwrap();
+    let bad = run_ward(
+        &[
+            "run",
+            "--allow-net",
+            "127.0.0.1",
+            bad_path.to_str().unwrap(),
+        ],
+        &dir,
+    );
+    assert!(!bad.status.success(), "expected non-map headers to fail");
+    assert!(
+        String::from_utf8_lossy(&bad.stderr).contains("headers must be a map"),
+        "unexpected error: {}",
+        String::from_utf8_lossy(&bad.stderr)
+    );
+
+    // Non-string header value must fail cleanly.
+    let bad_val_path = dir.join("bad_header_val.ward");
+    fs::write(
+        &bad_val_path,
+        format!(
+            "allow net.get(\"127.0.0.1\")\n\
+let r = http.request(\"GET\", \"http://127.0.0.1:{port}/check\", \"\", \"\", json.parse(\"{{\\\"X-Num\\\": 42}}\"))\n"
+        ),
+    )
+    .unwrap();
+    let bad_val = run_ward(
+        &[
+            "run",
+            "--allow-net",
+            "127.0.0.1",
+            bad_val_path.to_str().unwrap(),
+        ],
+        &dir,
+    );
+    assert!(
+        !bad_val.status.success(),
+        "expected non-string header value to fail"
+    );
+    assert!(
+        String::from_utf8_lossy(&bad_val.stderr).contains("value must be string"),
+        "unexpected error: {}",
+        String::from_utf8_lossy(&bad_val.stderr)
+    );
+
+    // CRLF header injection must be rejected by effects::validate_http_header.
+    let crlf_path = dir.join("crlf.ward");
+    fs::write(
+        &crlf_path,
+        format!(
+            "allow net.get(\"127.0.0.1\")\n\
+let r = http.request(\"GET\", \"http://127.0.0.1:{port}/check\", \"\", \"\", json.parse(\"{{\\\"X-Bad\\\": \\\"a\\\\r\\\\nInjected: 1\\\"}}\"))\n"
+        ),
+    )
+    .unwrap();
+    let crlf = run_ward(
+        &[
+            "run",
+            "--allow-net",
+            "127.0.0.1",
+            crlf_path.to_str().unwrap(),
+        ],
+        &dir,
+    );
+    assert!(!crlf.status.success(), "expected CRLF header to fail");
+    let _ = fs::remove_dir_all(&dir);
+}

@@ -6,13 +6,14 @@ use std::net::{TcpStream, ToSocketAddrs};
 use std::path::{Component, Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::mpsc;
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 use std::thread;
 use std::time::{Duration, Instant};
 
 use crate::ast::{Cap, CapDecl, WardError};
 
 const MAX_HTTP_BYTES: u64 = 4 * 1024 * 1024;
+const MAX_HTTP_REDIRECTS: usize = 10;
 pub const DEFAULT_MAX_EXEC_OUTPUT_BYTES: u64 = 4 * 1024 * 1024;
 pub const DEFAULT_MAX_FILE_READ_BYTES: u64 = 16 * 1024 * 1024;
 const HTTP_TIMEOUT_SECS: u64 = 15;
@@ -593,7 +594,19 @@ impl Effects {
         content_type: &str,
         timeout_override_ms: Option<u64>,
     ) -> Result<ExecOutput, WardError> {
-        let method_up = method.to_ascii_uppercase();
+        self.http_request_with_headers(method, url, body, content_type, &[], timeout_override_ms)
+    }
+
+    pub fn http_request_with_headers(
+        &self,
+        method: &str,
+        url: &str,
+        body: &str,
+        content_type: &str,
+        headers: &[(&str, &str)],
+        timeout_override_ms: Option<u64>,
+    ) -> Result<ExecOutput, WardError> {
+        let mut method_up = method.to_ascii_uppercase();
         if !matches!(
             method_up.as_str(),
             "GET" | "HEAD" | "POST" | "PUT" | "PATCH" | "DELETE"
@@ -609,215 +622,115 @@ impl Effects {
                 "content-type must not contain control characters or CRLF",
             ));
         }
-        if url.bytes().any(|b| b < 0x20 || b == 0x7f) {
-            return Err(WardError::runtime(
-                "net",
-                "URL must not contain control characters or CRLF",
-            ));
-        }
-        let rest = if let Some(r) = url.strip_prefix("http://") {
-            r
-        } else if url.starts_with("https://") {
-            // shortcut: plain HTTP only via std::net::TcpStream; add TLS crate when HTTPS is needed.
-            return Err(WardError::runtime(
-                "net",
-                "https:// is not supported in zero-dep v0.x (use http://)",
-            ));
-        } else {
-            return Err(WardError::runtime("net", format!("invalid URL '{}'", url)));
-        };
-
-        let (host_port, raw_path) = match rest.find(['/', '?', '#']) {
-            Some(idx) => (&rest[..idx], &rest[idx..]),
-            None => (rest, "/"),
-        };
-        let path_no_frag = raw_path.split('#').next().unwrap_or("/");
-        let normalized_path = if path_no_frag.is_empty() {
-            "/".to_string()
-        } else if path_no_frag.starts_with('?') {
-            format!("/{}", path_no_frag)
-        } else {
-            path_no_frag.to_string()
-        };
-        let path = normalized_path.as_str();
-        if host_port.contains('@') {
-            return Err(WardError::runtime(
-                "net",
-                "URL userinfo (user:pass@host) is not allowed",
-            ));
-        }
-        let (host, port) = if let Some(after_bracket) = host_port.strip_prefix('[') {
-            let (h, tail) = after_bracket.split_once(']').ok_or_else(|| {
-                WardError::runtime("net", format!("invalid IPv6 host '{}'", host_port))
-            })?;
-            let p = if tail.is_empty() {
-                80u16
-            } else if let Some(ps) = tail.strip_prefix(':') {
-                ps.parse::<u16>()
-                    .map_err(|_| WardError::runtime("net", format!("invalid port '{}'", ps)))?
-            } else {
-                return Err(WardError::runtime(
-                    "net",
-                    format!("invalid host '{}'", host_port),
-                ));
-            };
-            (h, p)
-        } else {
-            match host_port.rsplit_once(':') {
-                Some((h, p)) => (
-                    h,
-                    p.parse::<u16>()
-                        .map_err(|_| WardError::runtime("net", format!("invalid port '{}'", p)))?,
-                ),
-                None => (host_port, 80u16),
-            }
-        };
-        let host_lc = host.to_ascii_lowercase();
-        if !self.mock_all && !self.net_get.contains(&host_lc) {
-            return Err(WardError::runtime(
-                "cap",
-                format!("net.get denied for host '{}'", host),
-            ));
-        }
-        if self.dry_run {
-            if !self.silent_mock {
-                println!("[dry-run] http.get(\"{}\")", url);
-            }
-            return Ok(ExecOutput {
-                ok: true,
-                code: 200,
-                stdout: String::new(),
-                stderr: String::new(),
-            });
+        let mut extra_headers: Vec<(String, String)> = Vec::with_capacity(headers.len());
+        for (name, value) in headers {
+            validate_http_header(name, value)?;
+            extra_headers.push((name.to_string(), value.to_string()));
         }
 
-        let literal_ip = host.parse::<std::net::IpAddr>().ok();
-        let addrs = (host, port).to_socket_addrs().map_err(|e| {
-            WardError::runtime("net", format!("DNS lookup failed for '{}': {}", host, e))
-        })?;
         let base_timeout = Duration::from_secs(HTTP_TIMEOUT_SECS);
         let timeout = timeout_override_ms
             .map(Duration::from_millis)
             .map(|t| t.min(base_timeout))
             .unwrap_or(base_timeout);
-        let deadline = std::time::Instant::now().checked_add(timeout);
-        let mut last_err = None;
-        let mut stream = None;
-        for addr in addrs {
-            let ip = addr.ip();
-            // Block private/loopback/link-local SSRF targets unless that exact literal IP was explicitly allowed.
-            if is_disallowed_ssrf_ip(ip) && literal_ip != Some(ip) {
+        let deadline = Instant::now().checked_add(timeout);
+
+        let mut current = parse_http_url(url)?;
+        let mut current_body = body.to_string();
+        let mut current_ctype = content_type.to_string();
+
+        for hop in 0..=MAX_HTTP_REDIRECTS {
+            let host_lc = current.host.to_ascii_lowercase();
+            if !self.mock_all && !self.net_get.contains(&host_lc) {
                 return Err(WardError::runtime(
                     "cap",
-                    format!(
-                        "net.get blocked restricted resolved IP '{}' for host '{}'",
-                        ip, host
-                    ),
+                    format!("net.get denied for host '{}'", current.host),
                 ));
             }
-            let remaining = match deadline {
-                Some(dl) => match dl.checked_duration_since(std::time::Instant::now()) {
-                    Some(rem) if !rem.is_zero() => rem,
-                    _ => {
+            if self.dry_run {
+                if !self.silent_mock {
+                    println!("[dry-run] http.get(\"{}\")", current.to_url());
+                }
+                return Ok(ExecOutput {
+                    ok: true,
+                    code: 200,
+                    stdout: String::new(),
+                    stderr: String::new(),
+                });
+            }
+
+            let stream = connect_checked_tcp(&current.host, current.port, deadline, timeout)?;
+            let io_timeout = remaining_deadline(deadline, timeout)?;
+            let _ = stream.set_read_timeout(Some(io_timeout));
+            let _ = stream.set_write_timeout(Some(io_timeout));
+
+            let req = build_http_request(
+                &method_up,
+                &current,
+                &current_body,
+                &current_ctype,
+                &extra_headers,
+            );
+            let raw_buf = if current.scheme == "https" {
+                send_https_request(
+                    stream,
+                    &current.host,
+                    req.as_bytes(),
+                    MAX_HTTP_BYTES,
+                    deadline,
+                    timeout,
+                )?
+            } else {
+                send_http_request(stream, req.as_bytes(), MAX_HTTP_BYTES, deadline, timeout)?
+            };
+
+            let resp = parse_http_response(&raw_buf.0, MAX_HTTP_BYTES, &method_up, raw_buf.1)?;
+
+            if matches!(resp.code, 301 | 302 | 303 | 307 | 308) {
+                if let Some(location) = find_header_value(&resp.headers, "location") {
+                    if hop == MAX_HTTP_REDIRECTS {
                         return Err(WardError::runtime(
-                            "limit",
-                            "http request exceeded wall-clock timeout",
+                            "net",
+                            format!("too many HTTP redirects (>{})", MAX_HTTP_REDIRECTS),
                         ));
                     }
-                },
-                None => timeout,
-            };
-            match TcpStream::connect_timeout(&addr, remaining) {
-                Ok(s) => {
-                    stream = Some(s);
-                    break;
+                    let next = resolve_redirect_url(&current, location)?;
+                    // Strip sensitive headers on cross-origin redirects.
+                    if next.scheme != current.scheme
+                        || !next.host.eq_ignore_ascii_case(&current.host)
+                        || next.port != current.port
+                    {
+                        extra_headers.retain(|(k, _)| {
+                            !k.eq_ignore_ascii_case("authorization")
+                                && !k.eq_ignore_ascii_case("cookie")
+                        });
+                    }
+                    if resp.code == 303 || (matches!(resp.code, 301 | 302) && method_up == "POST") {
+                        method_up = "GET".to_string();
+                        current_body.clear();
+                        current_ctype.clear();
+                        extra_headers.retain(|(k, _)| {
+                            !k.eq_ignore_ascii_case("content-type")
+                                && !k.eq_ignore_ascii_case("transfer-encoding")
+                        });
+                    }
+                    current = next;
+                    continue;
                 }
-                Err(e) => last_err = Some(e),
             }
-        }
-        let mut stream = stream.ok_or_else(|| {
-            WardError::runtime(
-                "net",
-                format!(
-                    "connect failed for '{}:{}': {}",
-                    host,
-                    port,
-                    last_err.map(|e| e.to_string()).unwrap_or_default()
-                ),
-            )
-        })?;
-        let io_timeout = deadline
-            .and_then(|dl| dl.checked_duration_since(std::time::Instant::now()))
-            .filter(|d| !d.is_zero())
-            .ok_or_else(|| {
-                WardError::runtime("limit", "http request exceeded wall-clock timeout")
-            })?;
-        let _ = stream.set_read_timeout(Some(io_timeout));
-        let _ = stream.set_write_timeout(Some(io_timeout));
 
-        let req = if body.is_empty()
-            && method_up != "POST"
-            && method_up != "PUT"
-            && method_up != "PATCH"
-        {
-            format!(
-                "{} {} HTTP/1.1\r\nHost: {}\r\nConnection: close\r\nUser-Agent: ward/{}\r\n\r\n",
-                method_up,
-                path,
-                host_port,
-                env!("CARGO_PKG_VERSION")
-            )
-        } else {
-            let ctype = if content_type.is_empty() {
-                "text/plain; charset=utf-8"
-            } else {
-                content_type
-            };
-            format!(
-                "{} {} HTTP/1.1\r\nHost: {}\r\nContent-Type: {}\r\nContent-Length: {}\r\nConnection: close\r\nUser-Agent: ward/{}\r\n\r\n{}",
-                method_up,
-                path,
-                host_port,
-                ctype,
-                body.len(),
-                env!("CARGO_PKG_VERSION"),
-                body
-            )
-        };
-        stream
-            .write_all(req.as_bytes())
-            .map_err(|e| WardError::runtime("net", format!("request write failed: {}", e)))?;
-
-        let mut buf = Vec::new();
-        stream
-            .take(MAX_HTTP_BYTES + 1)
-            .read_to_end(&mut buf)
-            .map_err(|e| WardError::runtime("net", format!("response read failed: {}", e)))?;
-        if (buf.len() as u64) > MAX_HTTP_BYTES {
-            return Err(WardError::runtime(
-                "limit",
-                format!(
-                    "http.get response exceeded limit ({} bytes)",
-                    MAX_HTTP_BYTES
-                ),
-            ));
+            return Ok(ExecOutput {
+                ok: (200..300).contains(&resp.code),
+                code: resp.code,
+                stdout: resp.body,
+                stderr: String::new(),
+            });
         }
 
-        let raw = String::from_utf8_lossy(&buf);
-        let (head, body) = raw.split_once("\r\n\r\n").unwrap_or((raw.as_ref(), ""));
-        let status_line = head.lines().next().unwrap_or("");
-        let code = status_line
-            .split_whitespace()
-            .nth(1)
-            .and_then(|s| s.parse::<i64>().ok())
-            .unwrap_or(0);
-
-        Ok(ExecOutput {
-            ok: (200..300).contains(&code),
-            code,
-            stdout: body.to_string(),
-            stderr: String::new(),
-        })
+        Err(WardError::runtime(
+            "net",
+            format!("too many HTTP redirects (>{})", MAX_HTTP_REDIRECTS),
+        ))
     }
 
     /// Loopback-only static file server guarded by allow fs.read(dir) and allow net.serve(port).
@@ -1636,4 +1549,889 @@ pub fn normalize_for_policy(path: &Path) -> Result<PathBuf, WardError> {
         "cap",
         format!("symlink loop detected for path '{}'", path.display()),
     ))
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct ParsedUrl {
+    scheme: String,
+    host: String,
+    host_port: String,
+    port: u16,
+    path: String,
+}
+
+impl ParsedUrl {
+    fn to_url(&self) -> String {
+        format!("{}://{}{}", self.scheme, self.host_port, self.path)
+    }
+}
+
+fn strip_scheme_prefix<'a>(url: &'a str, scheme: &str) -> Option<&'a str> {
+    if url.len() >= scheme.len() && url[..scheme.len()].eq_ignore_ascii_case(scheme) {
+        Some(&url[scheme.len()..])
+    } else {
+        None
+    }
+}
+
+fn has_uri_scheme(s: &str) -> bool {
+    let bytes = s.as_bytes();
+    if bytes.is_empty() || !bytes[0].is_ascii_alphabetic() {
+        return false;
+    }
+    for &b in &bytes[1..] {
+        if b == b':' {
+            return true;
+        }
+        if !(b.is_ascii_alphanumeric() || b == b'+' || b == b'-' || b == b'.') {
+            return false;
+        }
+    }
+    false
+}
+
+fn parse_http_url(url: &str) -> Result<ParsedUrl, WardError> {
+    if url.bytes().any(|b| b < 0x20 || b == 0x7f) {
+        return Err(WardError::runtime(
+            "net",
+            "URL must not contain control characters or CRLF",
+        ));
+    }
+    let (scheme, default_port, rest) = if let Some(r) = strip_scheme_prefix(url, "http://") {
+        ("http", 80u16, r)
+    } else if let Some(r) = strip_scheme_prefix(url, "https://") {
+        ("https", 443u16, r)
+    } else {
+        return Err(WardError::runtime("net", format!("invalid URL '{}'", url)));
+    };
+
+    let (host_port, raw_path) = match rest.find(['/', '?', '#']) {
+        Some(idx) => (&rest[..idx], &rest[idx..]),
+        None => (rest, "/"),
+    };
+    let path_no_frag = raw_path.split('#').next().unwrap_or("/");
+    let path = if path_no_frag.is_empty() {
+        "/".to_string()
+    } else if path_no_frag.starts_with('?') {
+        format!("/{}", path_no_frag)
+    } else {
+        path_no_frag.to_string()
+    };
+    if host_port.is_empty() {
+        return Err(WardError::runtime("net", format!("invalid URL '{}'", url)));
+    }
+    if host_port.contains('@') {
+        return Err(WardError::runtime(
+            "net",
+            "URL userinfo (user:pass@host) is not allowed",
+        ));
+    }
+    let (host, port) = if let Some(after_bracket) = host_port.strip_prefix('[') {
+        let (h, tail) = after_bracket.split_once(']').ok_or_else(|| {
+            WardError::runtime("net", format!("invalid IPv6 host '{}'", host_port))
+        })?;
+        let p = if tail.is_empty() {
+            default_port
+        } else if let Some(ps) = tail.strip_prefix(':') {
+            ps.parse::<u16>()
+                .map_err(|_| WardError::runtime("net", format!("invalid port '{}'", ps)))?
+        } else {
+            return Err(WardError::runtime(
+                "net",
+                format!("invalid host '{}'", host_port),
+            ));
+        };
+        (h, p)
+    } else {
+        match host_port.rsplit_once(':') {
+            Some((h, p)) => (
+                h,
+                p.parse::<u16>()
+                    .map_err(|_| WardError::runtime("net", format!("invalid port '{}'", p)))?,
+            ),
+            None => (host_port, default_port),
+        }
+    };
+    if host.is_empty() {
+        return Err(WardError::runtime(
+            "net",
+            format!("invalid host '{}'", host_port),
+        ));
+    }
+    Ok(ParsedUrl {
+        scheme: scheme.to_string(),
+        host: host.to_string(),
+        host_port: host_port.to_string(),
+        port,
+        path,
+    })
+}
+
+fn resolve_redirect_url(base: &ParsedUrl, location: &str) -> Result<ParsedUrl, WardError> {
+    let loc = location.trim();
+    if loc.is_empty() || loc.bytes().any(|b| b < 0x20 || b == 0x7f) {
+        return Err(WardError::runtime(
+            "net",
+            "invalid redirect Location header",
+        ));
+    }
+    if strip_scheme_prefix(loc, "http://").is_some()
+        || strip_scheme_prefix(loc, "https://").is_some()
+    {
+        return parse_http_url(loc);
+    }
+    if loc.starts_with("//") {
+        return parse_http_url(&format!("{}:{}", base.scheme, loc));
+    }
+    if loc.contains("://") || has_uri_scheme(loc) {
+        return Err(WardError::runtime(
+            "net",
+            format!("unsupported redirect scheme in '{}'", loc),
+        ));
+    }
+    let next_path = if loc.starts_with('/') {
+        loc.to_string()
+    } else if loc.starts_with('?') {
+        let bare = base.path.split('?').next().unwrap_or("/");
+        format!("{}{}", bare, loc)
+    } else {
+        let bare = base.path.split('?').next().unwrap_or("/");
+        let dir = match bare.rfind('/') {
+            Some(i) => &bare[..=i],
+            None => "/",
+        };
+        format!("{}{}", dir, loc)
+    };
+    parse_http_url(&format!(
+        "{}://{}{}",
+        base.scheme, base.host_port, next_path
+    ))
+}
+
+fn validate_http_header(name: &str, value: &str) -> Result<(), WardError> {
+    if name.is_empty() || name.bytes().any(|b| b <= 0x20 || b >= 0x7f || b == b':') {
+        return Err(WardError::runtime(
+            "net",
+            format!("invalid HTTP header name '{}'", name),
+        ));
+    }
+    if value.bytes().any(|b| b < 0x20 || b == 0x7f) {
+        return Err(WardError::runtime(
+            "net",
+            format!(
+                "HTTP header '{}' value must not contain control characters or CRLF",
+                name
+            ),
+        ));
+    }
+    Ok(())
+}
+
+fn find_header_value<'a>(headers: &'a [(String, String)], name: &str) -> Option<&'a str> {
+    headers
+        .iter()
+        .find(|(k, _)| k.eq_ignore_ascii_case(name))
+        .map(|(_, v)| v.as_str())
+}
+
+fn remaining_deadline(
+    deadline: Option<Instant>,
+    fallback: Duration,
+) -> Result<Duration, WardError> {
+    match deadline {
+        Some(dl) => match dl.checked_duration_since(Instant::now()) {
+            Some(rem) if !rem.is_zero() => Ok(rem),
+            _ => Err(WardError::runtime(
+                "limit",
+                "http request exceeded wall-clock timeout",
+            )),
+        },
+        None => Ok(fallback),
+    }
+}
+
+fn connect_checked_tcp(
+    host: &str,
+    port: u16,
+    deadline: Option<Instant>,
+    fallback_timeout: Duration,
+) -> Result<TcpStream, WardError> {
+    let literal_ip = host.parse::<std::net::IpAddr>().ok();
+    let addrs = (host, port).to_socket_addrs().map_err(|e| {
+        WardError::runtime("net", format!("DNS lookup failed for '{}': {}", host, e))
+    })?;
+    let mut last_err = None;
+    for addr in addrs {
+        let ip = addr.ip();
+        // Block private/loopback/link-local SSRF targets unless that exact literal IP was explicitly allowed.
+        if is_disallowed_ssrf_ip(ip) && literal_ip != Some(ip) {
+            return Err(WardError::runtime(
+                "cap",
+                format!(
+                    "net.get blocked restricted resolved IP '{}' for host '{}'",
+                    ip, host
+                ),
+            ));
+        }
+        let remaining = remaining_deadline(deadline, fallback_timeout)?;
+        match TcpStream::connect_timeout(&addr, remaining) {
+            Ok(s) => return Ok(s),
+            Err(e) => last_err = Some(e),
+        }
+    }
+    Err(WardError::runtime(
+        "net",
+        format!(
+            "connect failed for '{}:{}': {}",
+            host,
+            port,
+            last_err.map(|e| e.to_string()).unwrap_or_default()
+        ),
+    ))
+}
+
+fn build_http_request(
+    method_up: &str,
+    url: &ParsedUrl,
+    body: &str,
+    content_type: &str,
+    extra_headers: &[(String, String)],
+) -> String {
+    let has_body =
+        !body.is_empty() || method_up == "POST" || method_up == "PUT" || method_up == "PATCH";
+    let has_header = |target: &str| {
+        extra_headers
+            .iter()
+            .any(|(k, _)| k.eq_ignore_ascii_case(target))
+    };
+
+    let mut req = format!(
+        "{} {} HTTP/1.1\r\nHost: {}\r\nConnection: close\r\n",
+        method_up, url.path, url.host_port
+    );
+    if !has_header("accept-encoding") {
+        req.push_str("Accept-Encoding: identity\r\n");
+    }
+    if !has_header("user-agent") {
+        req.push_str(&format!(
+            "User-Agent: ward/{}\r\n",
+            env!("CARGO_PKG_VERSION")
+        ));
+    }
+    for (k, v) in extra_headers {
+        if k.eq_ignore_ascii_case("host")
+            || k.eq_ignore_ascii_case("connection")
+            || k.eq_ignore_ascii_case("content-length")
+            || k.eq_ignore_ascii_case("transfer-encoding")
+        {
+            continue;
+        }
+        req.push_str(&format!("{}: {}\r\n", k, v));
+    }
+    if has_body {
+        if !has_header("content-type") {
+            let ctype = if content_type.is_empty() {
+                "text/plain; charset=utf-8"
+            } else {
+                content_type
+            };
+            req.push_str(&format!("Content-Type: {}\r\n", ctype));
+        }
+        req.push_str(&format!("Content-Length: {}\r\n\r\n{}", body.len(), body));
+    } else {
+        req.push_str("\r\n");
+    }
+    req
+}
+
+fn tls_client_config() -> Result<Arc<rustls::ClientConfig>, WardError> {
+    static CONFIG: OnceLock<Arc<rustls::ClientConfig>> = OnceLock::new();
+    if let Some(cfg) = CONFIG.get() {
+        return Ok(Arc::clone(cfg));
+    }
+    let root_store = rustls::RootCertStore {
+        roots: webpki_roots::TLS_SERVER_ROOTS.to_vec(),
+    };
+    // Intentionally use ring over aws-lc-rs so builds stay free of cmake/nasm on all OSes.
+    #[allow(deprecated)]
+    let provider = Arc::new(rustls::crypto::ring::default_provider());
+    let cfg = rustls::ClientConfig::builder_with_provider(provider)
+        .with_safe_default_protocol_versions()
+        .map_err(|e| WardError::runtime("net", format!("TLS init failed: {}", e)))?
+        .with_root_certificates(root_store)
+        .with_no_client_auth();
+    let arc = Arc::new(cfg);
+    let _ = CONFIG.set(Arc::clone(&arc));
+    Ok(arc)
+}
+
+fn send_http_request(
+    mut stream: TcpStream,
+    req_bytes: &[u8],
+    max_bytes: u64,
+    deadline: Option<Instant>,
+    fallback_timeout: Duration,
+) -> Result<(Vec<u8>, bool), WardError> {
+    let write_timeout = remaining_deadline(deadline, fallback_timeout)?;
+    let _ = stream.set_write_timeout(Some(write_timeout));
+    stream
+        .write_all(req_bytes)
+        .map_err(|e| WardError::runtime("net", format!("request write failed: {}", e)))?;
+    read_http_response_bytes(
+        &mut stream,
+        max_bytes,
+        deadline,
+        fallback_timeout,
+        |s, t| {
+            let _ = s.set_read_timeout(Some(t));
+        },
+    )
+}
+
+fn send_https_request(
+    stream: TcpStream,
+    host: &str,
+    req_bytes: &[u8],
+    max_bytes: u64,
+    deadline: Option<Instant>,
+    fallback_timeout: Duration,
+) -> Result<(Vec<u8>, bool), WardError> {
+    let cfg = tls_client_config()?;
+    let server_name = rustls::pki_types::ServerName::try_from(host.to_string())
+        .map_err(|_| WardError::runtime("net", format!("invalid TLS server name '{}'", host)))?;
+    let conn = rustls::ClientConnection::new(cfg, server_name)
+        .map_err(|e| WardError::runtime("net", format!("TLS handshake setup failed: {}", e)))?;
+    let mut tls = rustls::StreamOwned::new(conn, stream);
+    let write_timeout = remaining_deadline(deadline, fallback_timeout)?;
+    let _ = tls.sock.set_write_timeout(Some(write_timeout));
+    let _ = tls.sock.set_read_timeout(Some(write_timeout));
+    tls.write_all(req_bytes)
+        .map_err(|e| WardError::runtime("net", format!("HTTPS request write failed: {}", e)))?;
+    let _ = tls.flush();
+    read_http_response_bytes(&mut tls, max_bytes, deadline, fallback_timeout, |s, t| {
+        let _ = s.sock.set_read_timeout(Some(t));
+    })
+}
+
+fn read_http_response_bytes<R: Read>(
+    reader: &mut R,
+    max_bytes: u64,
+    deadline: Option<Instant>,
+    fallback_timeout: Duration,
+    mut set_timeout: impl FnMut(&mut R, Duration),
+) -> Result<(Vec<u8>, bool), WardError> {
+    let mut buf = Vec::new();
+    let mut chunk = [0u8; 8192];
+    let mut saw_unexpected_eof = false;
+    loop {
+        let rem = remaining_deadline(deadline, fallback_timeout)?;
+        set_timeout(reader, rem);
+        match reader.read(&mut chunk) {
+            Ok(0) => break,
+            Ok(n) => {
+                if (buf.len() as u64).saturating_add(n as u64) > max_bytes {
+                    return Err(WardError::runtime(
+                        "limit",
+                        format!("http.get response exceeded limit ({} bytes)", max_bytes),
+                    ));
+                }
+                buf.extend_from_slice(&chunk[..n]);
+            }
+            // Some HTTPS servers close TCP without TLS close_notify after sending the full body.
+            Err(e) if e.kind() == std::io::ErrorKind::UnexpectedEof => {
+                if find_header_end(&buf).is_some() {
+                    saw_unexpected_eof = true;
+                    break;
+                }
+                return Err(WardError::runtime(
+                    "net",
+                    format!("response read failed: {}", e),
+                ));
+            }
+            Err(e) => {
+                return Err(WardError::runtime(
+                    "net",
+                    format!("response read failed: {}", e),
+                ));
+            }
+        }
+    }
+    Ok((buf, saw_unexpected_eof))
+}
+
+fn find_header_end(buf: &[u8]) -> Option<usize> {
+    buf.windows(4).position(|w| w == b"\r\n\r\n")
+}
+
+fn decode_chunked(body: &[u8], max_bytes: u64) -> Result<Vec<u8>, WardError> {
+    let mut out = Vec::new();
+    let mut pos = 0usize;
+    loop {
+        let rest = &body[pos..];
+        let line_end = rest.windows(2).position(|w| w == b"\r\n").ok_or_else(|| {
+            WardError::runtime("net", "malformed chunked HTTP body: missing CRLF")
+        })?;
+        let size_line = std::str::from_utf8(&rest[..line_end]).map_err(|_| {
+            WardError::runtime("net", "malformed chunked HTTP body: invalid UTF-8 size")
+        })?;
+        let size_hex = size_line.split(';').next().unwrap_or("").trim();
+        let chunk_len = usize::from_str_radix(size_hex, 16).map_err(|_| {
+            WardError::runtime(
+                "net",
+                format!(
+                    "malformed chunked HTTP body: invalid chunk size '{}'",
+                    size_hex
+                ),
+            )
+        })?;
+        pos += line_end + 2;
+        if chunk_len == 0 {
+            break;
+        }
+        if chunk_len > body.len().saturating_sub(pos) {
+            return Err(WardError::runtime(
+                "net",
+                "malformed chunked HTTP body: truncated chunk",
+            ));
+        }
+        if (out.len() as u64).saturating_add(chunk_len as u64) > max_bytes {
+            return Err(WardError::runtime(
+                "limit",
+                format!("http.get response exceeded limit ({} bytes)", max_bytes),
+            ));
+        }
+        out.extend_from_slice(&body[pos..pos + chunk_len]);
+        pos += chunk_len;
+        if body[pos..].starts_with(b"\r\n") {
+            pos += 2;
+        } else {
+            return Err(WardError::runtime(
+                "net",
+                "malformed chunked HTTP body: missing trailing CRLF",
+            ));
+        }
+    }
+    Ok(out)
+}
+
+struct ParsedHttpResponse {
+    code: i64,
+    headers: Vec<(String, String)>,
+    body: String,
+}
+
+fn parse_http_response(
+    buf: &[u8],
+    max_bytes: u64,
+    method_up: &str,
+    saw_unexpected_eof: bool,
+) -> Result<ParsedHttpResponse, WardError> {
+    let (head_bytes, raw_body) = match find_header_end(buf) {
+        Some(idx) => (&buf[..idx], &buf[idx + 4..]),
+        None => (buf, &[][..]),
+    };
+    let head = String::from_utf8_lossy(head_bytes);
+    let mut lines = head.split("\r\n");
+    let status_line = lines.next().unwrap_or("");
+    let code = status_line
+        .split_whitespace()
+        .nth(1)
+        .and_then(|s| s.parse::<i64>().ok())
+        .unwrap_or(0);
+
+    let mut headers = Vec::new();
+    for line in lines {
+        if let Some((k, v)) = line.split_once(':') {
+            headers.push((k.trim().to_string(), v.trim().to_string()));
+        }
+    }
+
+    let no_body = method_up.eq_ignore_ascii_case("HEAD")
+        || matches!(code, 204 | 304)
+        || (100..200).contains(&code);
+    let body_bytes = if no_body {
+        Vec::new()
+    } else {
+        let is_chunked = headers.iter().any(|(k, v)| {
+            k.eq_ignore_ascii_case("transfer-encoding")
+                && v.to_ascii_lowercase().contains("chunked")
+        });
+        if is_chunked {
+            decode_chunked(raw_body, max_bytes)?
+        } else {
+            if saw_unexpected_eof {
+                if let Some(cl) = find_header_value(&headers, "content-length") {
+                    if let Ok(expected_len) = cl.trim().parse::<u64>() {
+                        if (raw_body.len() as u64) < expected_len {
+                            return Err(WardError::runtime(
+                                "net",
+                                format!(
+                                    "truncated HTTP response: got {} of {} bytes",
+                                    raw_body.len(),
+                                    expected_len
+                                ),
+                            ));
+                        }
+                    }
+                }
+            }
+            raw_body.to_vec()
+        }
+    };
+    Ok(ParsedHttpResponse {
+        code,
+        headers,
+        body: String::from_utf8_lossy(&body_bytes).into_owned(),
+    })
+}
+
+#[cfg(test)]
+mod http_tests {
+    use super::*;
+
+    #[test]
+    fn parse_url_http_https_and_ipv6() {
+        let u1 = parse_http_url("https://api.example.com/v1?x=1#frag").unwrap();
+        assert_eq!(u1.scheme, "https");
+        assert_eq!(u1.host, "api.example.com");
+        assert_eq!(u1.port, 443);
+        assert_eq!(u1.path, "/v1?x=1");
+
+        let u2 = parse_http_url("http://[::1]:8080").unwrap();
+        assert_eq!(u2.scheme, "http");
+        assert_eq!(u2.host, "::1");
+        assert_eq!(u2.port, 8080);
+        assert_eq!(u2.path, "/");
+
+        assert!(parse_http_url("ftp://example.com/").is_err());
+        assert!(parse_http_url("https://user:pass@example.com/").is_err());
+        assert!(parse_http_url("https://example.com/\r\nX: 1").is_err());
+    }
+
+    #[test]
+    fn resolve_redirects_handles_relative_and_rejects_bad_schemes() {
+        let base = parse_http_url("https://example.com/a/b?q=1").unwrap();
+        assert_eq!(
+            resolve_redirect_url(&base, "/c").unwrap().to_url(),
+            "https://example.com/c"
+        );
+        assert_eq!(
+            resolve_redirect_url(&base, "next").unwrap().to_url(),
+            "https://example.com/a/next"
+        );
+        assert_eq!(
+            resolve_redirect_url(&base, "//cdn.example.com/file.js")
+                .unwrap()
+                .to_url(),
+            "https://cdn.example.com/file.js"
+        );
+        assert!(resolve_redirect_url(&base, "file:///etc/passwd").is_err());
+        assert!(resolve_redirect_url(&base, "/bad\r\nHeader: 1").is_err());
+    }
+
+    #[test]
+    fn decode_chunked_and_parse_response() {
+        let raw = b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nX-Test: ok\r\n\r\n5;ext=1\r\nhello\r\n6\r\n world\r\n0\r\n\r\n";
+        let resp = parse_http_response(raw, 1024, "GET", false).unwrap();
+        assert_eq!(resp.code, 200);
+        assert_eq!(find_header_value(&resp.headers, "x-test"), Some("ok"));
+        assert_eq!(resp.body, "hello world");
+
+        assert!(decode_chunked(b"5\r\nhi", 1024).is_err());
+        assert!(decode_chunked(b"5\r\nhello\r\n0\r\n\r\n", 4).is_err());
+        assert!(decode_chunked(b"ffffffffffffffff\r\nx", 1024).is_err());
+    }
+
+    #[test]
+    fn parse_response_head_and_truncated_eof() {
+        let head_chunked = b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n";
+        let resp = parse_http_response(head_chunked, 1024, "HEAD", true).unwrap();
+        assert_eq!(resp.code, 200);
+        assert_eq!(resp.body, "");
+
+        let no_content = b"HTTP/1.1 204 No Content\r\nTransfer-Encoding: chunked\r\n\r\n";
+        let resp204 = parse_http_response(no_content, 1024, "GET", false).unwrap();
+        assert_eq!(resp204.code, 204);
+        assert_eq!(resp204.body, "");
+
+        let complete = b"HTTP/1.1 200 OK\r\nContent-Length: 5\r\n\r\nhello";
+        assert_eq!(
+            parse_http_response(complete, 1024, "GET", true)
+                .unwrap()
+                .body,
+            "hello"
+        );
+
+        let truncated = b"HTTP/1.1 200 OK\r\nContent-Length: 100\r\n\r\nshort";
+        assert!(parse_http_response(truncated, 1024, "GET", true).is_err());
+    }
+
+    #[test]
+    fn build_request_blocks_transfer_encoding_smuggling() {
+        let url = parse_http_url("https://example.com/submit").unwrap();
+        let req = build_http_request(
+            "POST",
+            &url,
+            "abc",
+            "text/plain",
+            &[
+                ("Transfer-Encoding".to_string(), "chunked".to_string()),
+                ("Content-Length".to_string(), "999".to_string()),
+                ("X-Ok".to_string(), "1".to_string()),
+            ],
+        );
+        let lower = req.to_ascii_lowercase();
+        assert!(
+            !lower.contains("transfer-encoding:"),
+            "smuggled TE header: {req}"
+        );
+        assert!(lower.contains("content-length: 3\r\n"), "wrong CL: {req}");
+        assert!(lower.contains("x-ok: 1\r\n"), "missing safe header: {req}");
+    }
+
+    #[test]
+    fn parse_url_and_redirect_case_insensitive_scheme_and_block_non_http() {
+        let u = parse_http_url("HTTPS://example.com/path").unwrap();
+        assert_eq!(u.scheme, "https");
+        assert_eq!(u.port, 443);
+
+        assert_eq!(
+            resolve_redirect_url(&u, "HTTP://example.com/next")
+                .unwrap()
+                .to_url(),
+            "http://example.com/next"
+        );
+        assert!(resolve_redirect_url(&u, "MAILTO:a@b.com").is_err());
+        assert!(resolve_redirect_url(&u, "JAVASCRIPT:alert(1)").is_err());
+        assert!(resolve_redirect_url(&u, "http:relative").is_err());
+    }
+
+    #[test]
+    fn http_redirect_303_strips_content_type_from_extra_headers() {
+        use std::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let handle = thread::spawn(move || {
+            for i in 0..2 {
+                let (mut s, _) = listener.accept().unwrap();
+                let mut buf = [0u8; 2048];
+                let n = s.read(&mut buf).unwrap();
+                let req = String::from_utf8_lossy(&buf[..n]).to_ascii_lowercase();
+                if i == 0 {
+                    assert!(req.starts_with("post "));
+                    let resp = "HTTP/1.1 303 See Other\r\nLocation: /done\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+                    s.write_all(resp.as_bytes()).unwrap();
+                } else {
+                    assert!(req.starts_with("get "));
+                    assert!(
+                        !req.contains("content-type:"),
+                        "content-type leaked on 303 GET: {req}"
+                    );
+                    let resp =
+                        "HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok";
+                    s.write_all(resp.as_bytes()).unwrap();
+                }
+            }
+        });
+
+        let decls = vec![CapDecl {
+            cap: Cap::NetGet("127.0.0.1".to_string()),
+        }];
+        let fx = Effects::from_decls(&decls, false, 5000).unwrap();
+        let res = fx
+            .http_request_with_headers(
+                "POST",
+                &format!("http://127.0.0.1:{}/submit", port),
+                "{\"a\":1}",
+                "",
+                &[("Content-Type", "application/json")],
+                Some(5000),
+            )
+            .unwrap();
+        handle.join().unwrap();
+        assert!(res.ok);
+        assert_eq!(res.stdout, "ok");
+    }
+
+    #[test]
+    fn http_slow_trickle_respects_wall_clock_deadline() {
+        use std::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let handle = thread::spawn(move || {
+            let (mut s, _) = listener.accept().unwrap();
+            let mut buf = [0u8; 1024];
+            let _ = s.read(&mut buf);
+            let _ = s.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 100\r\n\r\n");
+            for _ in 0..20 {
+                thread::sleep(Duration::from_millis(80));
+                if s.write_all(b"x").is_err() {
+                    break;
+                }
+            }
+        });
+
+        let decls = vec![CapDecl {
+            cap: Cap::NetGet("127.0.0.1".to_string()),
+        }];
+        let fx = Effects::from_decls(&decls, false, 5000).unwrap();
+        let start = Instant::now();
+        let err = fx
+            .http_request_with_timeout(
+                "GET",
+                &format!("http://127.0.0.1:{}/slow", port),
+                "",
+                "",
+                Some(250),
+            )
+            .err()
+            .expect("slow trickle must time out at wall-clock deadline");
+        assert!(start.elapsed() < Duration::from_millis(1200));
+        assert!(matches!(err.kind, "limit" | "net"));
+        handle.join().unwrap();
+    }
+
+    #[test]
+    fn header_validation_rejects_crlf_and_bad_names() {
+        assert!(validate_http_header("X-Custom", "value").is_ok());
+        assert!(validate_http_header("X-Bad\r\nName", "v").is_err());
+        assert!(validate_http_header("X-Bad:Name", "v").is_err());
+        assert!(validate_http_header("X-Ok", "bad\r\nInjected: 1").is_err());
+        assert!(validate_http_header("", "v").is_err());
+    }
+
+    #[test]
+    fn http_client_follows_redirect_and_checks_cap_on_target_host() {
+        use std::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let handle = thread::spawn(move || {
+            for i in 0..2 {
+                let (mut s, _) = listener.accept().unwrap();
+                let mut buf = [0u8; 1024];
+                let _ = s.read(&mut buf);
+                if i == 0 {
+                    let resp = "HTTP/1.1 302 Found\r\nLocation: /final\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+                    s.write_all(resp.as_bytes()).unwrap();
+                } else {
+                    let resp = "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n7\r\narrived\r\n0\r\n\r\n";
+                    s.write_all(resp.as_bytes()).unwrap();
+                }
+            }
+        });
+
+        let decls = vec![CapDecl {
+            cap: Cap::NetGet("127.0.0.1".to_string()),
+        }];
+        let fx = Effects::from_decls(&decls, false, 5000).unwrap();
+        let res = fx
+            .http_request_with_headers(
+                "GET",
+                &format!("http://127.0.0.1:{}/start", port),
+                "",
+                "",
+                &[("X-Ward-Test", "1")],
+                Some(5000),
+            )
+            .unwrap();
+        handle.join().unwrap();
+        assert!(res.ok);
+        assert_eq!(res.code, 200);
+        assert_eq!(res.stdout, "arrived");
+    }
+
+    #[test]
+    fn http_redirect_denies_ungranted_target_host() {
+        use std::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let handle = thread::spawn(move || {
+            let (mut s, _) = listener.accept().unwrap();
+            let mut buf = [0u8; 1024];
+            let _ = s.read(&mut buf);
+            let resp = "HTTP/1.1 302 Found\r\nLocation: https://evil.example.com/secret\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+            s.write_all(resp.as_bytes()).unwrap();
+        });
+
+        let decls = vec![CapDecl {
+            cap: Cap::NetGet("127.0.0.1".to_string()),
+        }];
+        let fx = Effects::from_decls(&decls, false, 5000).unwrap();
+        let err = fx
+            .http_get(&format!("http://127.0.0.1:{}/bounce", port))
+            .err()
+            .expect("redirect to ungranted host must fail");
+        handle.join().unwrap();
+        assert_eq!(err.kind, "cap");
+        assert!(err.message.contains("evil.example.com"));
+    }
+
+    #[test]
+    fn http_redirect_strips_sensitive_headers_cross_origin() {
+        use std::net::TcpListener;
+
+        let target_listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let target_port = target_listener.local_addr().unwrap().port();
+        let origin_listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let origin_port = origin_listener.local_addr().unwrap().port();
+
+        let origin_handle = thread::spawn(move || {
+            let (mut s, _) = origin_listener.accept().unwrap();
+            let mut buf = [0u8; 1024];
+            let _ = s.read(&mut buf);
+            let resp = format!(
+                "HTTP/1.1 302 Found\r\nLocation: http://127.0.0.1:{}/dest\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                target_port
+            );
+            s.write_all(resp.as_bytes()).unwrap();
+        });
+
+        let target_handle = thread::spawn(move || {
+            let (mut s, _) = target_listener.accept().unwrap();
+            let mut buf = [0u8; 2048];
+            let n = s.read(&mut buf).unwrap();
+            let req = String::from_utf8_lossy(&buf[..n]).to_ascii_lowercase();
+            assert!(!req.contains("authorization:"), "auth header leaked: {req}");
+            assert!(!req.contains("cookie:"), "cookie header leaked: {req}");
+            assert!(
+                req.contains("x-keep: yes"),
+                "non-sensitive header missing: {req}"
+            );
+            let resp = "HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok";
+            s.write_all(resp.as_bytes()).unwrap();
+        });
+
+        let decls = vec![CapDecl {
+            cap: Cap::NetGet("127.0.0.1".to_string()),
+        }];
+        let fx = Effects::from_decls(&decls, false, 5000).unwrap();
+        let res = fx
+            .http_request_with_headers(
+                "GET",
+                &format!("http://127.0.0.1:{}/start", origin_port),
+                "",
+                "",
+                &[
+                    ("Authorization", "Bearer secret"),
+                    ("Cookie", "sid=abc"),
+                    ("X-Keep", "yes"),
+                ],
+                Some(5000),
+            )
+            .unwrap();
+        origin_handle.join().unwrap();
+        target_handle.join().unwrap();
+        assert!(res.ok);
+        assert_eq!(res.stdout, "ok");
+    }
+
+    #[test]
+    fn tls_config_initializes_with_webpki_roots() {
+        let cfg = tls_client_config();
+        assert!(cfg.is_ok());
+    }
 }

@@ -621,7 +621,17 @@ impl<'a> CheckCtx<'a> {
                         Ok(())
                     }
                     "http.request" => {
-                        self.require_arity(callee, args.len(), 4, *span)?;
+                        if args.len() != 4 && args.len() != 5 {
+                            return Err(WardError::new(
+                                *span,
+                                "type",
+                                format!(
+                                    "'{}' expects 4 or 5 argument(s), got {}",
+                                    callee,
+                                    args.len()
+                                ),
+                            ));
+                        }
                         self.require_effect("net.get", callee, *span)?;
                         if !self.has_net_get {
                             return Err(WardError::new(

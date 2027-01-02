@@ -855,7 +855,14 @@ impl Checker {
                 want_first(self, &str_ty);
                 Ty::Any
             }
-            "http.get" | "http.post" | "http.put" | "http.delete" | "http.request" => Ty::Result,
+            "http.get" | "http.post" | "http.put" | "http.delete" => Ty::Result,
+            "http.request" => {
+                if arg_tys.len() >= 5 {
+                    let map_ty = map_of(Ty::Str);
+                    self.expect_arg(span, callee, 4, &map_ty, &arg_tys[4]);
+                }
+                Ty::Result
+            }
             "http.serve" => Ty::Null,
             "json.parse" => {
                 want_first(self, &str_ty);

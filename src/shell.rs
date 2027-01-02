@@ -17,7 +17,7 @@
 //! Note: Interactive shell commands execute with the user's OS privileges, just like
 //! PowerShell or bash. Capability headers and `--dry-run` apply to Ward scripts (`ward run`/`eval`).
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::env;
 use std::fs;
 use std::io::{self, Read, Write};
@@ -28,11 +28,14 @@ use crate::effects::which_bin;
 use crate::json;
 use crate::vm::Value;
 
+const MAX_CMD_SUBST_DEPTH: usize = 8;
+
 #[derive(Clone, Debug)]
 enum RedirKind {
     StdoutTrunc,
     StdoutAppend,
     Stdin,
+    Heredoc,
     StderrTrunc,
     StderrAppend,
     StderrToStdout,
@@ -85,12 +88,14 @@ pub struct Job {
 pub struct ShellState {
     pub last_exit_code: i32,
     pub last_ok: bool,
+    pub pipe_status: Vec<i32>,
     pub color: bool,
     pub aliases: HashMap<String, String>,
     pub completions: HashMap<String, Vec<String>>,
     pub history: Vec<String>,
     pub jobs: Vec<Job>,
     next_job_id: usize,
+    cmd_subst_depth: usize,
     history_path: Option<PathBuf>,
     profile_path: Option<PathBuf>,
 }
@@ -207,12 +212,14 @@ impl ShellState {
         Self {
             last_exit_code: 0,
             last_ok: true,
+            pipe_status: Vec::new(),
             color,
             aliases: HashMap::new(),
             completions: default_completions(),
             history,
             jobs: Vec::new(),
             next_job_id: 1,
+            cmd_subst_depth: 0,
             history_path,
             profile_path,
         }
@@ -483,6 +490,113 @@ impl ShellState {
     fn set_status(&mut self, code: i32) {
         self.last_exit_code = code;
         self.last_ok = code == 0;
+        self.pipe_status = vec![code];
+    }
+
+    fn set_pipeline_status(&mut self, statuses: Vec<i32>) {
+        let code = statuses.last().copied().unwrap_or(0);
+        self.last_exit_code = code;
+        self.last_ok = code == 0;
+        self.pipe_status = statuses;
+    }
+
+    fn exec_capture_stdout(&mut self, cmd: &str) -> Result<String, String> {
+        if self.cmd_subst_depth >= MAX_CMD_SUBST_DEPTH {
+            return Err(format!(
+                "command substitution nesting exceeds limit ({MAX_CMD_SUBST_DEPTH})"
+            ));
+        }
+        let saved_code = self.last_exit_code;
+        let saved_ok = self.last_ok;
+        let saved_pipe = std::mem::take(&mut self.pipe_status);
+        self.cmd_subst_depth += 1;
+
+        let result = (|| -> Result<String, String> {
+            let items = parse_chain(cmd, self)?;
+            let mut captured = Vec::new();
+            for item in items {
+                let should_run = match item.prev_op {
+                    None | Some(ChainOp::Seq) => true,
+                    Some(ChainOp::And) => self.last_ok,
+                    Some(ChainOp::Or) => !self.last_ok,
+                };
+                if !should_run {
+                    continue;
+                }
+                let mut stage_in = Vec::new();
+                let n = item.pipeline.cmds.len();
+                for (idx, scmd) in item.pipeline.cmds.iter().enumerate() {
+                    if scmd.args.is_empty() {
+                        continue;
+                    }
+                    let mut cur_in = std::mem::take(&mut stage_in);
+                    for r in &scmd.redirs {
+                        match r.kind {
+                            RedirKind::Stdin => {
+                                cur_in = fs::read(&r.target).map_err(|e| {
+                                    format!("cannot open '{}' for input: {}", r.target, e)
+                                })?;
+                            }
+                            RedirKind::Heredoc => {
+                                cur_in = r.target.as_bytes().to_vec();
+                            }
+                            _ => {}
+                        }
+                    }
+                    let merge_stderr = scmd
+                        .redirs
+                        .iter()
+                        .any(|r| matches!(r.kind, RedirKind::StderrToStdout));
+                    let (_code, mut out, mut err) = self.exec_stage(&scmd.args, &cur_in, false)?;
+                    if merge_stderr {
+                        out.extend_from_slice(&err);
+                        err.clear();
+                    }
+                    let mut stdout_redirected = false;
+                    let mut stderr_redirected = false;
+                    for r in &scmd.redirs {
+                        match r.kind {
+                            RedirKind::StdoutTrunc => {
+                                write_target(&r.target, &out, false)?;
+                                stdout_redirected = true;
+                            }
+                            RedirKind::StdoutAppend => {
+                                write_target(&r.target, &out, true)?;
+                                stdout_redirected = true;
+                            }
+                            RedirKind::StderrTrunc => {
+                                write_target(&r.target, &err, false)?;
+                                stderr_redirected = true;
+                            }
+                            RedirKind::StderrAppend => {
+                                write_target(&r.target, &err, true)?;
+                                stderr_redirected = true;
+                            }
+                            RedirKind::Stdin | RedirKind::Heredoc | RedirKind::StderrToStdout => {}
+                        }
+                    }
+                    if !stderr_redirected && !err.is_empty() {
+                        let _ = io::stderr().write_all(&err);
+                        let _ = io::stderr().flush();
+                    }
+                    if !stdout_redirected {
+                        if idx + 1 < n {
+                            stage_in = out;
+                        } else {
+                            captured.extend_from_slice(&out);
+                        }
+                    }
+                }
+            }
+            let s = String::from_utf8_lossy(&captured).into_owned();
+            Ok(s.trim_end_matches(['\r', '\n']).to_string())
+        })();
+
+        self.cmd_subst_depth -= 1;
+        self.last_exit_code = saved_code;
+        self.last_ok = saved_ok;
+        self.pipe_status = saved_pipe;
+        result
     }
 
     fn exec_pipeline(&mut self, pipeline: Pipeline) -> Result<(), String> {
@@ -574,27 +688,28 @@ impl ShellState {
                         let lc = args[0].to_ascii_lowercase();
                         !BUILTIN_NAMES.iter().any(|b| b.eq_ignore_ascii_case(&lc))
                             && !redirs.iter().any(|r| {
-                                matches!(r.kind, RedirKind::StderrToStdout)
-                                    || (i < last_stage
-                                        && matches!(
-                                            r.kind,
-                                            RedirKind::StdoutTrunc | RedirKind::StdoutAppend
-                                        ))
+                                i < last_stage
+                                    && matches!(
+                                        r.kind,
+                                        RedirKind::StdoutTrunc | RedirKind::StdoutAppend
+                                    )
                             })
                     })
-                && expanded_stages
-                    .iter()
-                    .skip(1)
-                    .all(|(_, redirs)| !redirs.iter().any(|r| matches!(r.kind, RedirKind::Stdin)));
+                && expanded_stages.iter().skip(1).all(|(_, redirs)| {
+                    !redirs
+                        .iter()
+                        .any(|r| matches!(r.kind, RedirKind::Stdin | RedirKind::Heredoc))
+                });
             if all_external {
-                let code = exec_external_pipeline_streaming(&expanded_stages)?;
-                self.set_status(code);
+                let statuses = exec_external_pipeline_streaming(&expanded_stages)?;
+                self.set_pipeline_status(statuses);
                 return Ok(());
             }
         }
 
         // General pipeline and/or redirection path: pass stdout buffer between stages.
         let mut stdin_data: Vec<u8> = Vec::new();
+        let mut statuses: Vec<i32> = Vec::with_capacity(pipeline.cmds.len());
         let n = pipeline.cmds.len();
         for (idx, cmd) in pipeline.cmds.iter().enumerate() {
             if cmd.args.is_empty() {
@@ -602,12 +717,18 @@ impl ShellState {
             }
             let is_last = idx + 1 == n;
 
-            // Input redirection overrides piped stdin.
+            // Input redirection or heredoc overrides piped stdin.
             let mut stage_in = std::mem::take(&mut stdin_data);
             for r in &cmd.redirs {
-                if matches!(r.kind, RedirKind::Stdin) {
-                    stage_in = fs::read(&r.target)
-                        .map_err(|e| format!("cannot open '{}' for input: {}", r.target, e))?;
+                match r.kind {
+                    RedirKind::Stdin => {
+                        stage_in = fs::read(&r.target)
+                            .map_err(|e| format!("cannot open '{}' for input: {}", r.target, e))?;
+                    }
+                    RedirKind::Heredoc => {
+                        stage_in = r.target.as_bytes().to_vec();
+                    }
+                    _ => {}
                 }
             }
 
@@ -617,7 +738,9 @@ impl ShellState {
                 .any(|r| matches!(r.kind, RedirKind::StderrToStdout));
 
             let (code, mut out, err) = self.exec_stage(&cmd.args, &stage_in, false)?;
-            self.set_status(code);
+            statuses.push(code);
+            self.last_exit_code = code;
+            self.last_ok = code == 0;
 
             let mut stderr_buf = err;
             if merge_stderr {
@@ -646,7 +769,7 @@ impl ShellState {
                         write_target(&r.target, &stderr_buf, true)?;
                         stderr_redirected = true;
                     }
-                    RedirKind::Stdin | RedirKind::StderrToStdout => {}
+                    RedirKind::Stdin | RedirKind::Heredoc | RedirKind::StderrToStdout => {}
                 }
             }
 
@@ -665,6 +788,9 @@ impl ShellState {
             } else {
                 stdin_data = out;
             }
+        }
+        if !statuses.is_empty() {
+            self.set_pipeline_status(statuses);
         }
         Ok(())
     }
@@ -1332,6 +1458,7 @@ fn exec_single_external_streaming(
 ) -> Result<i32, String> {
     let mut cmd = build_external_command(bin, args);
     let mut stdin_stdio = Stdio::inherit();
+    let mut heredoc_body: Option<Vec<u8>> = None;
     let mut stdout_file: Option<fs::File> = None;
     let mut stderr_file: Option<fs::File> = None;
     let mut stdout_null = false;
@@ -1344,6 +1471,10 @@ fn exec_single_external_streaming(
                 let f = fs::File::open(&r.target)
                     .map_err(|e| format!("cannot open '{}' for input: {}", r.target, e))?;
                 stdin_stdio = Stdio::from(f);
+                heredoc_body = None;
+            }
+            RedirKind::Heredoc => {
+                heredoc_body = Some(r.target.as_bytes().to_vec());
             }
             RedirKind::StdoutTrunc | RedirKind::StdoutAppend => {
                 let lc = r.target.to_ascii_lowercase();
@@ -1401,12 +1532,24 @@ fn exec_single_external_streaming(
         Stdio::inherit()
     };
 
+    let mut writer_handle: Option<std::thread::JoinHandle<()>> = None;
+    if let Some(body) = heredoc_body {
+        let (reader, mut writer) = std::io::pipe().map_err(|e| format!("pipe: {e}"))?;
+        stdin_stdio = Stdio::from(reader);
+        writer_handle = Some(std::thread::spawn(move || {
+            let _ = writer.write_all(&body);
+        }));
+    }
+
     let status = cmd
         .stdin(stdin_stdio)
         .stdout(stdout_stdio)
         .stderr(stderr_stdio)
         .status()
         .map_err(|e| format!("{bin}: {e}"))?;
+    if let Some(h) = writer_handle {
+        let _ = h.join();
+    }
     Ok(status.code().unwrap_or(1))
 }
 
@@ -1417,43 +1560,66 @@ fn reap_children(children: &mut Vec<Child>) {
     }
 }
 
-fn exec_external_pipeline_streaming(stages: &[(Vec<String>, &[Redir])]) -> Result<i32, String> {
+fn cleanup_pipeline(
+    children: &mut Vec<Child>,
+    writer_handles: &mut Vec<std::thread::JoinHandle<()>>,
+) {
+    reap_children(children);
+    for h in writer_handles.drain(..) {
+        let _ = h.join();
+    }
+}
+
+fn exec_external_pipeline_streaming(
+    stages: &[(Vec<String>, &[Redir])],
+) -> Result<Vec<i32>, String> {
     let mut children: Vec<Child> = Vec::with_capacity(stages.len());
-    let mut prev_stdout: Option<std::process::ChildStdout> = None;
+    let mut writer_handles: Vec<std::thread::JoinHandle<()>> = Vec::new();
+    let mut prev_stdin: Option<Stdio> = None;
     let last_idx = stages.len() - 1;
 
     for (idx, (args, redirs)) in stages.iter().enumerate() {
         let mut cmd = build_external_command(&args[0], &args[1..]);
-        let mut stdin_stdio = match prev_stdout.take() {
-            Some(out) => Stdio::from(out),
+        let mut stdin_stdio = match prev_stdin.take() {
+            Some(s) => s,
             None => Stdio::inherit(),
         };
-        let mut stdout_stdio = if idx == last_idx {
-            Stdio::inherit()
-        } else {
-            Stdio::piped()
-        };
-        let mut stderr_stdio = Stdio::inherit();
+        let mut heredoc_body: Option<Vec<u8>> = None;
+        let mut stdout_file: Option<fs::File> = None;
+        let mut stdout_null = false;
+        let mut stderr_file: Option<fs::File> = None;
+        let mut stderr_null = false;
+        let mut merge_stderr = false;
 
         for r in *redirs {
             match r.kind {
                 RedirKind::Stdin => match fs::File::open(&r.target) {
-                    Ok(f) => stdin_stdio = Stdio::from(f),
+                    Ok(f) => {
+                        stdin_stdio = Stdio::from(f);
+                        heredoc_body = None;
+                    }
                     Err(e) => {
-                        reap_children(&mut children);
+                        cleanup_pipeline(&mut children, &mut writer_handles);
                         return Err(format!("cannot open '{}' for input: {}", r.target, e));
                     }
                 },
+                RedirKind::Heredoc => {
+                    heredoc_body = Some(r.target.as_bytes().to_vec());
+                }
                 RedirKind::StdoutTrunc | RedirKind::StdoutAppend if idx == last_idx => {
                     let lc = r.target.to_ascii_lowercase();
                     if lc == "nul" || lc == "/dev/null" {
-                        stdout_stdio = Stdio::null();
+                        stdout_null = true;
+                        stdout_file = None;
                     } else {
                         match open_target_file(&r.target, matches!(r.kind, RedirKind::StdoutAppend))
                         {
-                            Ok(f) => stdout_stdio = Stdio::from(f),
+                            Ok(f) => {
+                                stdout_null = false;
+                                stdout_file = Some(f);
+                            }
                             Err(e) => {
-                                reap_children(&mut children);
+                                cleanup_pipeline(&mut children, &mut writer_handles);
                                 return Err(e);
                             }
                         }
@@ -1462,55 +1628,151 @@ fn exec_external_pipeline_streaming(stages: &[(Vec<String>, &[Redir])]) -> Resul
                 RedirKind::StderrTrunc | RedirKind::StderrAppend => {
                     let lc = r.target.to_ascii_lowercase();
                     if lc == "nul" || lc == "/dev/null" {
-                        stderr_stdio = Stdio::null();
+                        stderr_null = true;
+                        stderr_file = None;
                     } else {
                         match open_target_file(&r.target, matches!(r.kind, RedirKind::StderrAppend))
                         {
-                            Ok(f) => stderr_stdio = Stdio::from(f),
+                            Ok(f) => {
+                                stderr_null = false;
+                                stderr_file = Some(f);
+                            }
                             Err(e) => {
-                                reap_children(&mut children);
+                                cleanup_pipeline(&mut children, &mut writer_handles);
                                 return Err(e);
                             }
                         }
                     }
                 }
+                RedirKind::StderrToStdout => {
+                    merge_stderr = true;
+                }
                 _ => {}
             }
         }
 
-        let mut child = cmd
+        let mut next_stdin: Option<Stdio> = None;
+        let (stdout_stdio, stderr_stdio) = if idx < last_idx {
+            if merge_stderr {
+                match std::io::pipe() {
+                    Ok((reader, writer)) => match writer.try_clone() {
+                        Ok(writer_err) => {
+                            next_stdin = Some(Stdio::from(reader));
+                            (Stdio::from(writer), Stdio::from(writer_err))
+                        }
+                        Err(e) => {
+                            cleanup_pipeline(&mut children, &mut writer_handles);
+                            return Err(format!("dup pipe: {e}"));
+                        }
+                    },
+                    Err(e) => {
+                        cleanup_pipeline(&mut children, &mut writer_handles);
+                        return Err(format!("pipe: {e}"));
+                    }
+                }
+            } else {
+                let err_io = if let Some(f) = stderr_file {
+                    Stdio::from(f)
+                } else if stderr_null {
+                    Stdio::null()
+                } else {
+                    Stdio::inherit()
+                };
+                (Stdio::piped(), err_io)
+            }
+        } else {
+            let err_io = if merge_stderr {
+                if let Some(ref f) = stdout_file {
+                    match f.try_clone() {
+                        Ok(c) => Stdio::from(c),
+                        Err(e) => {
+                            cleanup_pipeline(&mut children, &mut writer_handles);
+                            return Err(format!("dup stdout: {e}"));
+                        }
+                    }
+                } else if stdout_null {
+                    Stdio::null()
+                } else {
+                    Stdio::inherit()
+                }
+            } else if let Some(f) = stderr_file {
+                Stdio::from(f)
+            } else if stderr_null {
+                Stdio::null()
+            } else {
+                Stdio::inherit()
+            };
+            let out_io = if let Some(f) = stdout_file {
+                Stdio::from(f)
+            } else if stdout_null {
+                Stdio::null()
+            } else {
+                Stdio::inherit()
+            };
+            (out_io, err_io)
+        };
+
+        if let Some(body) = heredoc_body {
+            match std::io::pipe() {
+                Ok((reader, mut writer)) => {
+                    stdin_stdio = Stdio::from(reader);
+                    writer_handles.push(std::thread::spawn(move || {
+                        let _ = writer.write_all(&body);
+                    }));
+                }
+                Err(e) => {
+                    drop(stdout_stdio);
+                    drop(stderr_stdio);
+                    drop(next_stdin);
+                    cleanup_pipeline(&mut children, &mut writer_handles);
+                    return Err(format!("pipe: {e}"));
+                }
+            }
+        }
+
+        let mut child = match cmd
             .stdin(stdin_stdio)
             .stdout(stdout_stdio)
             .stderr(stderr_stdio)
             .spawn()
-            .map_err(|e| {
-                // Reap any already-spawned upstream stages before returning error.
-                reap_children(&mut children);
-                format!("{}: {e}", args[0])
-            })?;
+        {
+            Ok(c) => c,
+            Err(e) => {
+                // Drop `cmd` first so any heredoc pipe read end held by it closes,
+                // unblocking writer threads before we join them.
+                drop(cmd);
+                cleanup_pipeline(&mut children, &mut writer_handles);
+                return Err(format!("{}: {e}", args[0]));
+            }
+        };
 
         if idx < last_idx {
-            prev_stdout = child.stdout.take();
+            prev_stdin = next_stdin.or_else(|| child.stdout.take().map(Stdio::from));
         }
         children.push(child);
     }
 
-    let mut last_code = 0;
+    let mut statuses = Vec::with_capacity(children.len());
     for (idx, mut child) in children.into_iter().enumerate() {
         match child.wait() {
             Ok(status) => {
-                if idx == last_idx {
-                    last_code = status.code().unwrap_or(1);
-                }
+                statuses.push(status.code().unwrap_or(1));
             }
             Err(e) => {
                 if idx == last_idx {
+                    for h in writer_handles {
+                        let _ = h.join();
+                    }
                     return Err(format!("pipeline wait failed: {e}"));
                 }
+                statuses.push(1);
             }
         }
     }
-    Ok(last_code)
+    for h in writer_handles {
+        let _ = h.join();
+    }
+    Ok(statuses)
 }
 
 fn open_target_file(target: &str, append: bool) -> Result<fs::File, String> {
@@ -1676,8 +1938,9 @@ fn has_unquoted_shell_op(s: &str) -> bool {
     false
 }
 
-fn parse_chain(input: &str, state: &ShellState) -> Result<Vec<ChainItem>, String> {
-    let tokens = tokenize_shell(input, state)?;
+fn parse_chain(input: &str, state: &mut ShellState) -> Result<Vec<ChainItem>, String> {
+    let (header, mut heredocs) = extract_heredocs(input)?;
+    let tokens = tokenize_shell(&header, state)?;
     let mut items = Vec::new();
     let mut cur_cmds = Vec::new();
     let mut cur_args: Vec<String> = Vec::new();
@@ -1751,6 +2014,21 @@ fn parse_chain(input: &str, state: &ShellState) -> Result<Vec<ChainItem>, String
                     i += 1;
                     continue;
                 }
+                "<<" | "<<-" => {
+                    i += 1;
+                    let _delim = tokens
+                        .get(i)
+                        .ok_or_else(|| format!("missing delimiter after '{}'", tok.text))?;
+                    let body = heredocs
+                        .pop_front()
+                        .ok_or_else(|| format!("unterminated heredoc for '{}'", _delim.text))?;
+                    cur_redirs.push(Redir {
+                        kind: RedirKind::Heredoc,
+                        target: body,
+                    });
+                    i += 1;
+                    continue;
+                }
                 ">" | ">>" | "<" | "2>" | "2>>" => {
                     let kind = match tok.text.as_str() {
                         ">" => RedirKind::StdoutTrunc,
@@ -1805,7 +2083,207 @@ fn parse_chain(input: &str, state: &ShellState) -> Result<Vec<ChainItem>, String
     Ok(items)
 }
 
-fn tokenize_shell(input: &str, state: &ShellState) -> Result<Vec<RawToken>, String> {
+/// Scans `input` (potentially multi-line) and returns any heredoc delimiters
+/// whose closing delimiter line has not yet appeared in `input`.
+pub fn pending_heredoc_delims(input: &str) -> Vec<(String, bool)> {
+    let mut lines = input.lines();
+    let Some(first) = lines.next() else {
+        return Vec::new();
+    };
+    let specs = scan_heredoc_specs(first);
+    if specs.is_empty() {
+        return Vec::new();
+    }
+    let mut pending = VecDeque::from(specs);
+    for line in lines {
+        if let Some((delim, strip_tabs)) = pending.front() {
+            let cmp = if *strip_tabs {
+                line.trim_start_matches('\t')
+            } else {
+                line
+            };
+            if cmp == delim.as_str() {
+                pending.pop_front();
+                if pending.is_empty() {
+                    break;
+                }
+            }
+        }
+    }
+    pending.into_iter().collect()
+}
+
+fn scan_heredoc_specs(line: &str) -> Vec<(String, bool)> {
+    let chars: Vec<char> = line.chars().collect();
+    let mut specs = Vec::new();
+    let mut i = 0;
+    let mut quote: Option<char> = None;
+    while i < chars.len() {
+        let c = chars[i];
+        if let Some(q) = quote {
+            if c == '\\' && q == '"' && i + 1 < chars.len() {
+                i += 2;
+                continue;
+            }
+            if c == q {
+                quote = None;
+            }
+            i += 1;
+            continue;
+        }
+        if c == '#' && (i == 0 || chars[i - 1].is_whitespace()) {
+            break;
+        }
+        if c == '\\' && i + 1 < chars.len() {
+            i += 2;
+            continue;
+        }
+        if c == '\'' || c == '"' {
+            quote = Some(c);
+            i += 1;
+            continue;
+        }
+        if c == '<' && i + 1 < chars.len() && chars[i + 1] == '<' {
+            i += 2;
+            let strip_tabs = if i < chars.len() && chars[i] == '-' {
+                i += 1;
+                true
+            } else {
+                false
+            };
+            while i < chars.len() && chars[i].is_whitespace() {
+                i += 1;
+            }
+            let mut delim = String::new();
+            let mut dq: Option<char> = None;
+            while i < chars.len() {
+                let dc = chars[i];
+                if let Some(q) = dq {
+                    if dc == q {
+                        dq = None;
+                    } else if dc == '\\' && q == '"' && i + 1 < chars.len() {
+                        delim.push(chars[i + 1]);
+                        i += 2;
+                        continue;
+                    } else {
+                        delim.push(dc);
+                    }
+                    i += 1;
+                } else if dc == '\\' && i + 1 < chars.len() {
+                    delim.push(chars[i + 1]);
+                    i += 2;
+                } else if dc == '\'' || dc == '"' {
+                    dq = Some(dc);
+                    i += 1;
+                } else if dc.is_whitespace() || matches!(dc, '|' | ';' | '>' | '<' | '&') {
+                    break;
+                } else {
+                    delim.push(dc);
+                    i += 1;
+                }
+            }
+            if !delim.is_empty() {
+                specs.push((delim, strip_tabs));
+            }
+            continue;
+        }
+        i += 1;
+    }
+    specs
+}
+
+fn extract_heredocs(input: &str) -> Result<(String, VecDeque<String>), String> {
+    let mut lines = input.split('\n');
+    let Some(first_raw) = lines.next() else {
+        return Ok((String::new(), VecDeque::new()));
+    };
+    let first = first_raw.trim_end_matches('\r');
+    let specs = scan_heredoc_specs(first);
+    if specs.is_empty() {
+        return Ok((input.to_string(), VecDeque::new()));
+    }
+    let mut bodies = VecDeque::with_capacity(specs.len());
+    for (delim, strip_tabs) in specs {
+        let mut body = String::new();
+        let mut closed = false;
+        for raw_line in lines.by_ref() {
+            let line = raw_line.trim_end_matches('\r');
+            let cmp = if strip_tabs {
+                line.trim_start_matches('\t')
+            } else {
+                line
+            };
+            if cmp == delim {
+                closed = true;
+                break;
+            }
+            body.push_str(cmp);
+            body.push('\n');
+        }
+        if !closed {
+            return Err(format!("unterminated heredoc (missing '{delim}')"));
+        }
+        bodies.push_back(body);
+    }
+    Ok((first.to_string(), bodies))
+}
+
+fn extract_cmd_subst(chars: &[char], start: usize) -> Result<(String, usize), String> {
+    // Expects chars[start] == '$' && chars[start + 1] == '('
+    let mut i = start + 2;
+    let mut depth = 1usize;
+    let mut quote: Option<char> = None;
+    let mut inner = String::new();
+    while i < chars.len() {
+        let c = chars[i];
+        if let Some(q) = quote {
+            inner.push(c);
+            if c == '\\' && q == '"' && i + 1 < chars.len() {
+                inner.push(chars[i + 1]);
+                i += 2;
+                continue;
+            }
+            if c == q {
+                quote = None;
+            }
+            i += 1;
+            continue;
+        }
+        if c == '\\' && i + 1 < chars.len() {
+            inner.push(c);
+            inner.push(chars[i + 1]);
+            i += 2;
+            continue;
+        }
+        match c {
+            '\'' | '"' => {
+                quote = Some(c);
+                inner.push(c);
+                i += 1;
+            }
+            '(' => {
+                depth += 1;
+                inner.push(c);
+                i += 1;
+            }
+            ')' => {
+                depth -= 1;
+                if depth == 0 {
+                    return Ok((inner, i + 1));
+                }
+                inner.push(c);
+                i += 1;
+            }
+            _ => {
+                inner.push(c);
+                i += 1;
+            }
+        }
+    }
+    Err("unclosed command substitution '$('".into())
+}
+
+fn tokenize_shell(input: &str, state: &mut ShellState) -> Result<Vec<RawToken>, String> {
     let chars: Vec<char> = input.chars().collect();
     let mut i = 0;
     let mut tokens = Vec::new();
@@ -1842,9 +2320,18 @@ fn tokenize_shell(input: &str, state: &ShellState) -> Result<Vec<RawToken>, Stri
                 i += 3;
                 continue;
             }
+            if i + 3 <= chars.len() && chars[i] == '<' && chars[i + 1] == '<' && chars[i + 2] == '-'
+            {
+                tokens.push(RawToken {
+                    text: "<<-".into(),
+                    quoted: false,
+                });
+                i += 3;
+                continue;
+            }
             if i + 2 <= chars.len() {
                 let two: String = [chars[i], chars[i + 1]].iter().collect();
-                if matches!(two.as_str(), "&&" | "||" | ">>" | "2>") {
+                if matches!(two.as_str(), "&&" | "||" | ">>" | "2>" | "<<") {
                     tokens.push(RawToken {
                         text: two,
                         quoted: false,
@@ -1931,6 +2418,13 @@ fn tokenize_shell(input: &str, state: &ShellState) -> Result<Vec<RawToken>, Stri
                                 }
                             }
                             if chars[i] == '$' {
+                                if i + 1 < chars.len() && chars[i + 1] == '(' {
+                                    let (inner, next_i) = extract_cmd_subst(&chars, i)?;
+                                    let out = state.exec_capture_stdout(&inner)?;
+                                    buf.push_str(&out);
+                                    i = next_i;
+                                    continue;
+                                }
                                 let (val, next_i) = expand_var(&chars, i, state);
                                 buf.push_str(&val);
                                 i = next_i;
@@ -1946,9 +2440,16 @@ fn tokenize_shell(input: &str, state: &ShellState) -> Result<Vec<RawToken>, Stri
                     }
                 }
                 '$' => {
-                    let (val, next_i) = expand_var(&chars, i, state);
-                    buf.push_str(&val);
-                    i = next_i;
+                    if i + 1 < chars.len() && chars[i + 1] == '(' {
+                        let (inner, next_i) = extract_cmd_subst(&chars, i)?;
+                        let out = state.exec_capture_stdout(&inner)?;
+                        buf.push_str(&out);
+                        i = next_i;
+                    } else {
+                        let (val, next_i) = expand_var(&chars, i, state);
+                        buf.push_str(&val);
+                        i = next_i;
+                    }
                 }
                 _ => {
                     buf.push(c);
@@ -1972,6 +2473,50 @@ fn expand_var(chars: &[char], start: usize, state: &ShellState) -> (String, usiz
             i + 1,
         );
     }
+    if chars[i] == '{' {
+        let mut j = i + 1;
+        while j < chars.len() && chars[j] != '}' {
+            j += 1;
+        }
+        if j < chars.len() {
+            let expr: String = chars[i + 1..j].iter().collect();
+            if let Some(rest) = expr.strip_prefix("PIPESTATUS[") {
+                if let Some(idx_s) = rest.strip_suffix(']') {
+                    if let Ok(idx) = idx_s.trim().parse::<usize>() {
+                        let v = state
+                            .pipe_status
+                            .get(idx)
+                            .map(|c| c.to_string())
+                            .unwrap_or_default();
+                        return (v, j + 1);
+                    }
+                }
+            }
+            if expr == "?" {
+                return (
+                    if state.last_ok { "true" } else { "false" }.to_string(),
+                    j + 1,
+                );
+            }
+            if expr == "PIPESTATUS" || expr == "PIPESTATUS[@]" || expr == "PIPESTATUS[*]" {
+                let s = state
+                    .pipe_status
+                    .iter()
+                    .map(|c| c.to_string())
+                    .collect::<Vec<_>>()
+                    .join(" ");
+                return (s, j + 1);
+            }
+            if expr.eq_ignore_ascii_case("LASTEXITCODE") {
+                return (state.last_exit_code.to_string(), j + 1);
+            }
+            let key = expr
+                .strip_prefix("env:")
+                .or_else(|| expr.strip_prefix("ENV:"))
+                .unwrap_or(expr.as_str());
+            return (env::var(key).unwrap_or_default(), j + 1);
+        }
+    }
     let name_start = i;
     while i < chars.len()
         && (chars[i].is_ascii_alphanumeric() || chars[i] == '_' || chars[i] == ':')
@@ -1982,6 +2527,15 @@ fn expand_var(chars: &[char], start: usize, state: &ShellState) -> (String, usiz
         return ("$".to_string(), i);
     }
     let raw: String = chars[name_start..i].iter().collect();
+    if raw == "PIPESTATUS" {
+        let s = state
+            .pipe_status
+            .iter()
+            .map(|c| c.to_string())
+            .collect::<Vec<_>>()
+            .join(" ");
+        return (s, i);
+    }
     if raw.eq_ignore_ascii_case("LASTEXITCODE") {
         return (state.last_exit_code.to_string(), i);
     }

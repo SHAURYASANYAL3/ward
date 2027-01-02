@@ -3105,11 +3105,21 @@ fn run_vm(
                         let url = vm_try!(expect_str(&args[1]));
                         let body = vm_try!(expect_str(&args[2]));
                         let ctype = vm_try!(expect_str(&args[3]));
-                        let res = vm_try!(effects.http_request_with_timeout(
+                        let owned_headers = if args.len() >= 5 {
+                            vm_try!(extract_http_headers(&args[4]))
+                        } else {
+                            Vec::new()
+                        };
+                        let header_refs: Vec<(&str, &str)> = owned_headers
+                            .iter()
+                            .map(|(k, v)| (k.as_str(), v.as_str()))
+                            .collect();
+                        let res = vm_try!(effects.http_request_with_headers(
                             method,
                             url,
                             body,
                             ctype,
+                            &header_refs,
                             Some(rem),
                         ));
                         Value::Result {
@@ -3363,6 +3373,37 @@ fn expect_str(val: &Value) -> Result<&str, WardError> {
     }
 }
 
+fn extract_http_headers(val: &Value) -> Result<Vec<(String, String)>, WardError> {
+    match val {
+        Value::Map(map) => {
+            let mut out = Vec::with_capacity(map.len());
+            for (k, v) in map {
+                match v {
+                    Value::Str(s) => out.push((k.clone(), s.clone())),
+                    other => {
+                        return Err(WardError::runtime(
+                            "type",
+                            format!(
+                                "http.request header '{}' value must be string, got {}",
+                                k,
+                                other.type_name()
+                            ),
+                        ));
+                    }
+                }
+            }
+            Ok(out)
+        }
+        other => Err(WardError::runtime(
+            "type",
+            format!(
+                "http.request headers must be a map, got {}",
+                other.type_name()
+            ),
+        )),
+    }
+}
+
 fn expect_int(val: &Value) -> Result<i64, WardError> {
     match val {
         Value::Int(n) => Ok(*n),
@@ -3565,11 +3606,22 @@ fn call_builtin(b: Builtin, args: Vec<Value>, effects: &Effects) -> Result<Value
             })
         }
         Builtin::HttpRequest => {
-            let res = effects.http_request(
+            let owned_headers = if args.len() >= 5 {
+                extract_http_headers(&args[4])?
+            } else {
+                Vec::new()
+            };
+            let header_refs: Vec<(&str, &str)> = owned_headers
+                .iter()
+                .map(|(k, v)| (k.as_str(), v.as_str()))
+                .collect();
+            let res = effects.http_request_with_headers(
                 expect_str(&args[0])?,
                 expect_str(&args[1])?,
                 expect_str(&args[2])?,
                 expect_str(&args[3])?,
+                &header_refs,
+                None,
             )?;
             Ok(Value::Result {
                 ok: res.ok,

@@ -6,12 +6,12 @@
 
 **Write. Automate. Restrict. Deploy.**
 
-A capability-based automation scripting language and bytecode VM written in pure Rust `std` — built for explicit permissions, dry-run inspection, and predictable execution.
+A capability-based automation scripting language and bytecode VM written in Rust — built for explicit permissions, dry-run inspection, and predictable execution.
 
 [![CI](https://github.com/SHAURYASANYAL3/ward/actions/workflows/ci.yml/badge.svg)](https://github.com/SHAURYASANYAL3/ward/actions/workflows/ci.yml)
-![Version](https://img.shields.io/badge/version-0.7.2-2563eb)
+![Version](https://img.shields.io/badge/version-0.7.3-2563eb)
 ![License](https://img.shields.io/badge/license-MIT-16a34a)
-![Dependencies](https://img.shields.io/badge/cargo%20deps-0%20(std%20only)-16a34a)
+![Dependencies](https://img.shields.io/badge/cargo%20deps-rustls%20%2B%20webpki--roots-2563eb)
 ![CI Matrix](https://img.shields.io/badge/CI-Windows%20%7C%20Linux%20%7C%20macOS-0f172a)
 
 [Overview](#what-is-ward) · [Quick Start](#quick-start) · [Examples](#verified-examples) · [Architecture](#architecture) · [Security Model](#capability-security-model) · [Maturity Matrix](#feature-maturity-matrix) · [Benchmarks](#performance-and-benchmarks) · [AI Agent Spec](#ai-agent-reference)
@@ -22,9 +22,9 @@ A capability-based automation scripting language and bytecode VM written in pure
 
 ## What is WARD?
 
-**WARD** is an early-stage, security-oriented automation scripting language implemented in Rust with zero external Cargo dependencies. It pairs a statically checked bytecode compiler and stack-based virtual machine with **deny-by-default capability declarations**, **typed process argument lists**, **built-in `--dry-run` preview**, and **bounded native concurrency** (`par.*`).
+**WARD** is an early-stage, security-oriented automation scripting language implemented in Rust (`std` plus `rustls` + `webpki-roots` for TLS/HTTPS). It pairs a statically checked bytecode compiler and stack-based virtual machine with **deny-by-default capability declarations**, **typed process argument lists**, **built-in `--dry-run` preview**, and **bounded native concurrency** (`par.*`).
 
-**Development status:** `0.7.2` (active pre-`1.0` development; not yet tagged `v1.0.0`; `0.8` is held back until Ward has a realistic chance of fully replacing PowerShell for the project's workflows). Automated CI covers `ubuntu-latest`, `macos-latest`, and `windows-latest`. WARD is **not** a production-certified sandbox, has no real production-user validation yet, and has not undergone an external third-party security audit.
+**Development status:** `0.7.3` (active pre-`1.0` development; not yet tagged `v1.0.0`; `0.8` is held back until Ward has a realistic chance of fully replacing PowerShell for the project's workflows). Automated CI covers `ubuntu-latest`, `macos-latest`, and `windows-latest`. WARD is **not** a production-certified sandbox, has no real production-user validation yet, and has not undergone an external third-party security audit.
 
 > **Read before relying on WARD:** [Known Limitations](KNOWN_LIMITATIONS.md) · [Security Model & Threat Boundaries](WARD_SECURITY_MODEL.md) · [Bash / PowerShell → Ward Cheat Sheet](docs/CHEAT_SHEET.md)
 
@@ -39,7 +39,7 @@ WARD addresses that gap by requiring scripts to **declare every side effect upfr
 - **Secure by default:** No filesystem, environment, network, or process access without an explicit `allow` header *and* a matching runtime grant flag.
 - **Explicit and auditable:** `ward caps` lists every requested permission; `--dry-run` previews every side effect without touching disk or spawning processes.
 - **Predictable execution:** Checked integer arithmetic, step and recursion caps, bounded worker pools, and bounded stdout/stderr capture.
-- **Zero-dependency core:** Implemented solely with Rust's standard library (`edition = "2021"`).
+- **Minimal dependency footprint:** Uses Rust's standard library (`edition = "2021"`) plus `rustls` (`ring`, `std`, `tls12`) and `webpki-roots` for verified HTTPS/TLS.
 - **Honest security boundaries:** Language-level capability checks are documented separately from OS-level process isolation.
 
 ---
@@ -66,7 +66,7 @@ ward version
 
 Expected output:
 ```text
-ward 0.7.2
+ward 0.7.3
 ```
 
 ### First Program
@@ -84,7 +84,7 @@ ward run --allow-fs-read ./src --allow-env WARD_MODE examples/status.ward
 
 ## Verified Examples
 
-All examples below use actual implemented `0.7.2` syntax verified by `tests/cli.rs`, `tests/real_world.rs`, `tests/audit_hardening.rs`, and `examples/real_world/`.
+All examples below use actual implemented `0.7.3` syntax verified by `tests/cli.rs`, `tests/real_world.rs`, `tests/audit_hardening.rs`, and `examples/real_world/`.
 
 ### 1. Hello World & Variables
 ```ward
@@ -255,7 +255,7 @@ See [CONCURRENCY.md](CONCURRENCY.md) for verified examples and cancellation sema
 ### Controls Implemented in `0.7.2`
 - **Deny-by-default:** Scripts with declared capabilities fail closed unless `--dry-run`, `--allow-all`, or matching `--allow-*` flags are supplied.
 - **Filesystem:** Component-wise `Path::starts_with` after canonicalization (blocks `../` traversal and `./src` vs. `./src2` prefix collisions). `fs.glob` uses `fs::symlink_metadata()` and skips symlinks. Lockfile package paths must stay inside the project root; symlinks are rejected in vendored package collection, and vendored SHA-256 is verified before import.
-- **Networking (`http.get`):** Exact host allowlist plus resolved IP validation (`is_disallowed_ssrf_ip`) blocking loopback, private, link-local, unspecified, multicast, broadcast, and IPv6 ULA/link-local addresses unless that exact literal IP is explicitly allowed. Plain `http://` only; `https://` returns an explicit error. `http.serve` binds loopback only and uses traversal/symlink-safe static file serving.
+- **Networking (`http.get` / `http.request`):** Supports `http://` and `https://` via `rustls` + `webpki-roots` with redirects, chunked decoding, custom header maps (`http.request` optional 5th arg), per-read wall-clock deadlines, and exact host allowlist plus resolved IP validation (`is_disallowed_ssrf_ip`) blocking loopback, private, link-local, unspecified, multicast, broadcast, and IPv6 ULA/link-local addresses unless that exact literal IP is explicitly allowed. `http.serve` binds loopback only and uses traversal/symlink-safe static file serving.
 - **Process execution:** Direct `Command::new(bin).args(args)` (no `sh -c` / `cmd /c`), `env_clear()` with minimal OS vars plus explicit `allow env.pass(...)`, per-call/default timeout with Windows `taskkill /T /F /PID` process-tree cleanup (Unix process-group kill), and `4 MB` per-stream stdout/stderr capture caps.
 - **Resource & error limits (`0.7.2`):** One shared absolute step budget (`--max-steps`, default 5,000,000, hard cap 5,000,000,000) and wall-clock deadline (`--max-wall-ms`, default 60,000 ms, hard cap 86,400,000 ms) across eval, callbacks, and `par.*` workers; parser/value nesting cap 128; callback re-entry cap 16; nested `par.*` rejected; active `par.*` workers globally capped; `MAX_CALL_DEPTH = 64`; `MAX_RANGE_LEN = 1_000_000`; `MAX_SLEEP_MS = 60_000`; `MAX_STRING_BYTES = 16 MB`. `cap`, `limit`, `assert`, and `exit(code)` bypass `try/catch`; `exit()` is restricted to `0..=255`.
 - **Bytecode cache integrity (`0.7.2`):** `.wardc` entries are HMAC-SHA256 authenticated with a per-user key (`.cache-key`, mode 0600 on Unix); Ward parses source and re-derives capabilities before accepting cached bytecode. Tampered/stale entries fall back to recompilation.
@@ -264,7 +264,6 @@ See [CONCURRENCY.md](CONCURRENCY.md) for verified examples and cancellation sema
 
 ### Known Security Limitations
 - **Filesystem TOCTOU:** Canonicalization before opening is not race-free against concurrent filesystem mutation; kernel-level handle-relative opens (`openat2` / equivalents) are not implemented yet.
-- **No TLS (`https://`):** Plain HTTP provides no confidentiality or server authentication.
 - **No external audit or production validation:** Ward has not undergone an independent security audit, formal verification, or real production-user validation.
 - **Dry-run is a preview, not a sandbox.**
 - **Remaining gaps:** no SQL/SQLite engine, partial AOT C backend (no closures/structs/collections), no Wasm target; the Linux direct Landlock/seccomp backend is not implemented (optional `bwrap` only); Blood comparison was not run locally because the Blood toolchain is missing.
@@ -290,7 +289,7 @@ Full details: [WARD_SECURITY_MODEL.md](WARD_SECURITY_MODEL.md) and [KNOWN_LIMITA
 | Local package registry + lockfile | Implemented (local only) | `src/registry.rs`, `tests/tooling_roadmap.rs`, `tests/audit_hardening.rs` |
 | `exec`, `exec_timeout`, `par.exec` | Implemented | `src/effects.rs`, `src/vm.rs`, `tests/cli.rs` |
 | `par.map`, `par.map_limit`, `par.map_timeout`, `par.filter` | Implemented | `src/vm.rs`, `tests/cli.rs`, shared budgets in `tests/audit_hardening.rs` |
-| Plain HTTP client (`http.get`) with SSRF IP guard | Partially implemented | `src/effects.rs`, `tests/cli.rs` (no HTTPS/TLS) |
+| HTTP/HTTPS client (`http.get`, `http.post`, `http.put`, `http.delete`, `http.request`) with SSRF IP guard | Implemented (`rustls` + `webpki-roots`, redirects, chunked, custom headers) | `src/effects.rs`, `src/vm.rs`, `tests/cli.rs` |
 | Loopback HTTP server (`http.serve`) | Implemented | `src/effects.rs`, live client test in `tests/audit_hardening.rs` |
 | Interactive REPL (`ward` / `ward repl`) | Implemented on Windows raw console; line-based elsewhere | `src/shell.rs`, `src/main.rs` history/completion/profile opt-in (see `KNOWN_LIMITATIONS.md`) |
 | `ward test` runner (unit + property, mocked effects) | Implemented | `src/testing.rs`, `tests/tooling_roadmap.rs` |
@@ -298,7 +297,7 @@ Full details: [WARD_SECURITY_MODEL.md](WARD_SECURITY_MODEL.md) and [KNOWN_LIMITA
 | Formatter / linter / LSP | Implemented (single-document LSP) | `src/fmt.rs`, `src/lint.rs`, `src/lsp.rs`, `tests/tooling_roadmap.rs` |
 | AOT C backend (`ward build`) | Partial | `src/codegen_c.rs`, `tests/perf_cache_build.rs`, `tests/audit_hardening.rs` |
 | OS child isolation (`--appcontainer`, `--unix-sandbox`) | Opt-in wrappers, fail-closed; Linux direct Landlock/seccomp not implemented | `src/win_sandbox.rs`, `src/unix_sandbox.rs`, `src/effects.rs`, `tests/audit_hardening.rs` |
-| Intermediate Representation (IR), Wasm target, SQL/SQLite, TLS | Not implemented | `KNOWN_LIMITATIONS.md` |
+| Intermediate Representation (IR), Wasm target, SQL/SQLite | Not implemented | `KNOWN_LIMITATIONS.md` |
 
 ---
 
@@ -334,9 +333,9 @@ Cross-OS `v0.7.0` GitHub Actions summary (30 reps, 3 warmups):
 
 No fixed release dates are promised; milestones advance on verified engineering completion.
 
-1. **Implemented (`0.2-0.7.2`):** Bytecode VM, capability engine, `--dry-run`, granular grants, JSON (with floats), plain HTTP with SSRF guard, `http.serve`, SHA-256/HMAC, regex subset, `try/catch`, bounded `par.*` concurrency with shared budgets, `fs.glob` symlink defense, `exec` output caps, cross-platform CI, modules/imports, local package registry/lockfile, `ward test`, `ward typecheck`, `fmt`/`lint`/LSP, partial AOT C backend, opt-in fail-closed Windows AppContainer / Unix sandbox wrappers, authenticated bytecode cache, REPL hardening, and audit regression tests.
+1. **Implemented (`0.2-0.7.3`):** Bytecode VM, capability engine, `--dry-run`, granular grants, JSON (with floats), HTTP & HTTPS (`rustls` + `webpki-roots`) with redirects, chunked decoding, custom headers, and SSRF guard, `http.serve`, SHA-256/HMAC, regex subset, `try/catch`, bounded `par.*` concurrency with shared budgets, `fs.glob` symlink defense, `exec` output caps, cross-platform CI, modules/imports, local package registry/lockfile, `ward test`, `ward typecheck`, `fmt`/`lint`/LSP, partial AOT C backend, opt-in fail-closed Windows AppContainer / Unix sandbox wrappers, authenticated bytecode cache, REPL hardening (streaming `2>&1`, `PIPESTATUS`, `$(...)`, heredocs), and audit regression tests.
 2. **Current focus (`0.7.x`):** Independent external security audit, adversarial filesystem/network tests, handle-relative TOCTOU hardening, cold-cache benchmark reruns, Blood comparison when the toolchain is available, and dogfooding on daily scripts.
-3. **Planned (`0.8+`):** Held on the `0.7.x` line until Ward has a realistic chance of fully replacing PowerShell for the project's workflows. Candidates: optional TLS for `https://`, SQL/SQLite integration, direct Landlock/seccomp backend on Linux, full AOT coverage, Wasm target, IR, and further REPL/tooling parity.
+3. **Planned (`0.8+`):** Held on the `0.7.x` line until Ward has a realistic chance of fully replacing PowerShell for the project's workflows. Candidates: SQL/SQLite integration, direct Landlock/seccomp backend on Linux, full AOT coverage, Wasm target, IR, and further REPL/tooling parity.
 4. **Long-term research (`1.0`):** Independent security review, production-user validation, and a stable specification.
 
 ---
@@ -403,7 +402,7 @@ ward/
 ---
 
 <details>
-<summary><h2>AI Agent Reference (Compact Spec - Ward 0.7.2)</h2></summary>
+<summary><h2>AI Agent Reference (Compact Spec - Ward 0.7.3)</h2></summary>
 
 - **Hard rules:** newline-delimited (no `;`); `"""..."""` multi-line raw strings supported; `i64` integers plus finite `f64` floats (no implicit coercion; `+` is int+int/float+float/str+str); no string interpolation; all `allow ...` headers must precede all statements, only in the entry file (imported modules may not declare capabilities); `let` is immutable unless `let mut`; closures `|x| ...` and structs are VM-only; `par.*` takes a string function name `"fn_name"` and rejects nested `par.*`; `//` line comments only.
 - **Capabilities:** `allow fs.read("<p>")`, `allow fs.write("<p>")`, `allow env.read("<KEY>")`, `allow env.pass("<KEY>")`, `allow net.get("<host>")`, `allow net.serve("<port>")`, `allow proc.read("*")`, `allow proc.kill("*")`, `allow exec("<bin>")`.
