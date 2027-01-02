@@ -1,5 +1,12 @@
 # Changelog
 
+## 0.7.6 - 2027-01-02
+Fourth-audit terminal & dry-run fixes (zero new Cargo dependencies; verified green on Ubuntu, macOS, and Windows CI):
+- **Unbuffered Unix stdin (Blocker 2):** replaced buffered `io::stdin().lock().read_line()` with raw-fd `RawStdin` on Unix so interactive child processes (`ssh`, `vim`, `python`, `node`, `read`) receive user keystrokes without read-ahead theft.
+- **Background job cleanup on exit (Blocker 3):** added `terminate_job` sending `SIGHUP` then `SIGTERM` to `-pgid` (plus `kill()` on leader) when exiting the REPL so `sleep 30 &` + `exit` does not leave orphan jobs.
+- **Honest `--dry-run` preview warning (S1):** prints an explicit note when `fs.list`/`fs.glob` returns a mocked empty list in `--dry-run`, warning that loop-body side effects were not previewed.
+- **Zero-dep Unix `termios` line editor (Blocker 1):** added `unix_term` with ↑/↓ history recall, Tab completion, `Ctrl+R` reverse search, cursor movement, and `EINTR` retry around `poll` so `SIGCHLD`/`SIGWINCH` do not split escape sequences.
+
 ## 0.7.5 - 2027-01-02
 Audit-response release closing all `v0.7.4` third-round audit findings (`R1`–`R8`):
 - **REPL routing & `$(...)` short-circuiting (R1/R2):** replaced `looks_like_ward_comparison` shape matching with grammar-first routing (`classify_ward_parse`); expressions such as `x + 1 > 2`, `p.age > 30`, `arr[0] > 1`, and `count + 1 > 1 && msg.contains("$(...)")` now route to Ward even with planted binaries on `PATH`. Shell chain segments are split before tokenization so `$(...)` (and `$?`/`${PIPESTATUS[n]}`) expand at execution time and are skipped on short-circuited `&&`/`||` branches. Fixed `is_simple_builtin_redir` to allow `-flag`/`--flag` before `>`/`>>`/`<` (e.g. `complete --list > file`).
