@@ -1860,20 +1860,26 @@ fn classify_ward_parse(s: &str) -> Option<bool> {
     Some(is_bare_var)
 }
 
-/// Returns true only for simple `<builtin> (> | >> | <) <target>` forms
-/// without Ward operators (`+`, `(`, `[`, `&&`, `||`).
+/// Returns true only for simple `<builtin> [-flag|--flag]* (> | >> | <) <target>`
+/// forms without Ward operators (`+`, `(`, `[`, `&&`, `||`).
 fn is_simple_builtin_redir(s: &str) -> bool {
-    let mut parts = s.split_whitespace();
-    let Some(_cmd) = parts.next() else {
+    let parts: Vec<&str> = s.split_whitespace().collect();
+    if parts.len() < 3 {
         return false;
-    };
-    let Some(op) = parts.next() else {
+    }
+    let op = parts[parts.len() - 2];
+    let target = parts[parts.len() - 1];
+    if !matches!(op, ">" | ">>" | "<") || target.contains("$(") {
         return false;
-    };
-    let Some(_target) = parts.next() else {
-        return false;
-    };
-    parts.next().is_none() && matches!(op, ">" | ">>" | "<")
+    }
+    parts[1..parts.len() - 2].iter().all(|tok| {
+        tok.starts_with('-')
+            && tok.len() > 1
+            && tok
+                .trim_start_matches('-')
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
+    })
 }
 
 fn has_unquoted_shell_op(s: &str) -> bool {
