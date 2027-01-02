@@ -429,7 +429,7 @@ fn help_and_version_write_to_stdout_070() {
     let h = run_ward(&["--help"], &dir);
     assert!(h.status.success());
     assert!(
-        String::from_utf8_lossy(&h.stdout).contains("ward 0.7.2"),
+        String::from_utf8_lossy(&h.stdout).contains("ward 0.7.3"),
         "stdout: {}",
         String::from_utf8_lossy(&h.stdout)
     );
@@ -441,7 +441,7 @@ fn help_and_version_write_to_stdout_070() {
 
     let v = run_ward(&["version"], &dir);
     assert!(v.status.success());
-    assert_eq!(String::from_utf8_lossy(&v.stdout).trim(), "ward 0.7.2");
+    assert_eq!(String::from_utf8_lossy(&v.stdout).trim(), "ward 0.7.3");
     assert!(String::from_utf8_lossy(&v.stderr).is_empty());
     let _ = fs::remove_dir_all(&dir);
 }

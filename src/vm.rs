@@ -22,6 +22,7 @@ pub const DEFAULT_MAX_WALL_MS: u64 = 60_000;
 pub const HARD_MAX_WALL_MS: u64 = 86_400_000;
 const MAX_CALL_DEPTH: usize = 64;
 const MAX_VALUE_DEPTH: usize = 128;
+const MAX_VALUE_NODES: usize = 100_000;
 const MAX_PAR_ACTIVE_WORKERS: usize = 64;
 const MAX_RANGE_LEN: i64 = 1_000_000;
 const MAX_SLEEP_MS: i64 = 60_000;
@@ -158,6 +159,20 @@ impl RunBudget {
         }
         Ok(())
     }
+
+    fn remaining_wall_ms(&self) -> Result<u64, WardError> {
+        let now = Instant::now();
+        if now >= self.deadline {
+            return Err(WardError::runtime(
+                "limit",
+                format!(
+                    "execution wall-clock limit ({} ms) exceeded",
+                    self.wall_limit_ms
+                ),
+            ));
+        }
+        Ok((self.deadline - now).as_millis().max(1) as u64)
+    }
 }
 
 const MAX_CALLBACK_REENTRY_DEPTH: usize = 16;
@@ -177,13 +192,28 @@ impl Drop for ActiveWorkersGuard {
     }
 }
 
-/// Iterative nesting-depth check so hostile deeply-nested values cannot
-/// overflow the native stack while being pushed into lists.
-fn value_depth_exceeds(root: &Value, limit: usize) -> bool {
+/// Iterative nesting-depth and total-node-count check so hostile deeply-nested
+/// or exponentially-duplicated values cannot exhaust stack or RAM.
+fn check_value_limits(
+    root: &Value,
+    max_depth: usize,
+    max_nodes: usize,
+) -> Result<usize, WardError> {
     let mut stack: Vec<(&Value, usize)> = vec![(root, 0)];
+    let mut nodes: usize = 0;
     while let Some((v, d)) = stack.pop() {
-        if d > limit {
-            return true;
+        if d > max_depth {
+            return Err(WardError::runtime(
+                "limit",
+                format!("value nesting depth limit ({}) exceeded", MAX_VALUE_DEPTH),
+            ));
+        }
+        nodes += 1;
+        if nodes > max_nodes {
+            return Err(WardError::runtime(
+                "limit",
+                format!("value node count limit ({}) exceeded", MAX_VALUE_NODES),
+            ));
         }
         match v {
             Value::List(items) => {
@@ -204,7 +234,7 @@ fn value_depth_exceeds(root: &Value, limit: usize) -> bool {
             _ => {}
         }
     }
-    false
+    Ok(nodes)
 }
 
 /// Builds a canonical hash key for `unique()` that agrees with `Value::eq_val`
@@ -1475,13 +1505,15 @@ fn compile_program(program: &Program) -> Result<Compiler, WardError> {
                         "cannot redeclare built-in immutable global 'args'",
                     ));
                 }
-                if let Some(&(_, prev_mut)) = global_indices.get(name) {
-                    if !prev_mut {
+                if let Some(&mut (_, ref mut prev_mut)) = global_indices.get_mut(name) {
+                    if !*prev_mut {
                         return Err(WardError::runtime(
                             "check",
                             format!("cannot redeclare immutable top-level variable '{}'", name),
                         ));
                     }
+                    // Redeclaring a mutable global with `let x = ...` makes it immutable.
+                    *prev_mut = *mutable;
                 } else {
                     global_indices.insert(name.clone(), (num_globals, *mutable));
                     num_globals += 1;
@@ -2382,14 +2414,17 @@ fn run_vm(
             Op::BuildList(n) => {
                 let start = stack.len() - *n;
                 let items: Vec<Value> = stack.drain(start..).collect();
-                if items
-                    .iter()
-                    .any(|v| value_depth_exceeds(v, MAX_VALUE_DEPTH - 1))
-                {
-                    vm_err!(WardError::runtime(
-                        "limit",
-                        format!("value nesting depth limit ({}) exceeded", MAX_VALUE_DEPTH),
-                    ));
+                let mut total_nodes: usize = 1;
+                for v in &items {
+                    let count =
+                        vm_try!(check_value_limits(v, MAX_VALUE_DEPTH - 1, MAX_VALUE_NODES));
+                    total_nodes = total_nodes.saturating_add(count);
+                    if total_nodes > MAX_VALUE_NODES {
+                        vm_err!(WardError::runtime(
+                            "limit",
+                            format!("value node count limit ({}) exceeded", MAX_VALUE_NODES),
+                        ));
+                    }
                 }
                 stack.push(Value::List(items));
             }
@@ -2937,6 +2972,76 @@ fn run_vm(
                         }
                         Value::List(out)
                     }
+                    Builtin::Exec => {
+                        let rem = vm_try!(budget.remaining_wall_ms());
+                        let bin = vm_try!(expect_str(&args[0]));
+                        let raw_args = match &args[1] {
+                            Value::List(items) => {
+                                let mut out = Vec::with_capacity(items.len());
+                                for item in items {
+                                    out.push(vm_try!(expect_str(item)).to_string());
+                                }
+                                out
+                            }
+                            other => {
+                                vm_try!(Err(WardError::runtime(
+                                    "type",
+                                    format!(
+                                        "exec() args must be a list of strings, got {}",
+                                        other.type_name()
+                                    ),
+                                )))
+                            }
+                        };
+                        let capped = effects.exec_timeout_ms().min(rem);
+                        let res = vm_try!(effects.exec_with_timeout(bin, &raw_args, Some(capped)));
+                        Value::Result {
+                            ok: res.ok,
+                            code: res.code,
+                            stdout: res.stdout,
+                            stderr: res.stderr,
+                        }
+                    }
+                    Builtin::ExecTimeout => {
+                        let rem = vm_try!(budget.remaining_wall_ms());
+                        let bin = vm_try!(expect_str(&args[0]));
+                        let raw_args = match &args[1] {
+                            Value::List(items) => {
+                                let mut out = Vec::with_capacity(items.len());
+                                for item in items {
+                                    out.push(vm_try!(expect_str(item)).to_string());
+                                }
+                                out
+                            }
+                            other => {
+                                vm_try!(Err(WardError::runtime(
+                                    "type",
+                                    format!(
+                                        "exec_timeout() args must be a list of strings, got {}",
+                                        other.type_name()
+                                    ),
+                                )))
+                            }
+                        };
+                        let ms = vm_try!(expect_int(&args[2]));
+                        if !(1..=MAX_TIMEOUT_MS).contains(&ms) {
+                            vm_try!(Err(WardError::runtime(
+                                "type",
+                                format!(
+                                    "exec_timeout() ms must be between 1 and {}",
+                                    MAX_TIMEOUT_MS
+                                ),
+                            )));
+                        }
+                        let capped = (ms as u64).min(rem);
+                        let res = vm_try!(effects.exec_with_timeout(bin, &raw_args, Some(capped)));
+                        Value::Result {
+                            ok: res.ok,
+                            code: res.code,
+                            stdout: res.stdout,
+                            stderr: res.stderr,
+                        }
+                    }
                     other => vm_try!(call_builtin(*other, args, effects)),
                 };
                 stack.push(ret);
@@ -2944,14 +3049,17 @@ fn run_vm(
             Op::MakeStruct(name, fnames) => {
                 let start = stack.len() - fnames.len();
                 let vals: Vec<Value> = stack.drain(start..).collect();
-                if vals
-                    .iter()
-                    .any(|v| value_depth_exceeds(v, MAX_VALUE_DEPTH - 1))
-                {
-                    vm_err!(WardError::runtime(
-                        "limit",
-                        format!("value nesting depth limit ({}) exceeded", MAX_VALUE_DEPTH),
-                    ));
+                let mut total_nodes: usize = 1;
+                for v in &vals {
+                    let count =
+                        vm_try!(check_value_limits(v, MAX_VALUE_DEPTH - 1, MAX_VALUE_NODES));
+                    total_nodes = total_nodes.saturating_add(count);
+                    if total_nodes > MAX_VALUE_NODES {
+                        vm_err!(WardError::runtime(
+                            "limit",
+                            format!("value node count limit ({}) exceeded", MAX_VALUE_NODES),
+                        ));
+                    }
                 }
                 let Some(def) = compiled.structs.get(name) else {
                     vm_err!(WardError::runtime(
@@ -3729,12 +3837,12 @@ fn call_builtin(b: Builtin, args: Vec<Value>, effects: &Effects) -> Result<Value
         },
         Builtin::MethodPush => match &args[0] {
             Value::List(items) => {
-                if value_depth_exceeds(&args[0], MAX_VALUE_DEPTH - 1)
-                    || value_depth_exceeds(&args[1], MAX_VALUE_DEPTH - 1)
-                {
+                let n0 = check_value_limits(&args[0], MAX_VALUE_DEPTH - 1, MAX_VALUE_NODES)?;
+                let n1 = check_value_limits(&args[1], MAX_VALUE_DEPTH - 1, MAX_VALUE_NODES)?;
+                if n0.saturating_add(n1).saturating_add(1) > MAX_VALUE_NODES {
                     return Err(WardError::runtime(
                         "limit",
-                        format!("value nesting depth limit ({}) exceeded", MAX_VALUE_DEPTH),
+                        format!("value node count limit ({}) exceeded", MAX_VALUE_NODES),
                     ));
                 }
                 let mut out = items.clone();

@@ -881,3 +881,212 @@ fn live_http_serve_dry_run_exec_and_json_depth() {
 
     let _ = fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn v073_value_node_cap_stops_exponential_push_blowup() {
+    let dir = temp_dir("v073_nodes");
+    let cache = dir.join("cache");
+    let cache_s = cache.to_string_lossy().into_owned();
+    let envs = [("WARD_CACHE_DIR", cache_s.as_str())];
+
+    let bomb = script(
+        &dir,
+        "bomb.ward",
+        "let mut x = []\nlet mut i = 0\nwhile i < 500 {\n  x = x.push([x])\n  i = i + 1\n}\n",
+    );
+    let out = run_with_timeout(
+        &["run", bomb.to_str().unwrap()],
+        &dir,
+        &envs,
+        Duration::from_secs(5),
+    );
+    assert!(!out.status.success(), "exponential push bomb must fail");
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        err.contains("[limit]") && err.contains("value node count limit"),
+        "unexpected stderr: {err}"
+    );
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn v073_exec_respects_wall_clock_budget() {
+    let dir = temp_dir("v073_wall_exec");
+    let cache = dir.join("cache");
+    let cache_s = cache.to_string_lossy().into_owned();
+    let envs = [("WARD_CACHE_DIR", cache_s.as_str())];
+
+    let has_py = Command::new("python")
+        .arg("--version")
+        .output()
+        .is_ok_and(|o| o.status.success());
+    if !has_py {
+        return;
+    }
+
+    let s = script(
+        &dir,
+        "sleep_exec.ward",
+        "allow exec(\"python\")\nexec_timeout(\"python\", [\"-c\", \"import time; time.sleep(15)\"], 9000)\n",
+    );
+    let t0 = std::time::Instant::now();
+    let out = run_with_timeout(
+        &[
+            "run",
+            "--allow-exec",
+            "python",
+            "--max-wall-ms",
+            "600",
+            s.to_str().unwrap(),
+        ],
+        &dir,
+        &envs,
+        Duration::from_secs(5),
+    );
+    let elapsed = t0.elapsed();
+    assert!(
+        !out.status.success(),
+        "exec should be stopped by wall budget"
+    );
+    assert!(
+        elapsed < Duration::from_secs(4),
+        "exec overshot wall budget: elapsed={elapsed:?}"
+    );
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn v073_mutability_not_leaked_on_redeclaration() {
+    let dir = temp_dir("v073_mut");
+    let cache = dir.join("cache");
+    let cache_s = cache.to_string_lossy().into_owned();
+    let envs = [("WARD_CACHE_DIR", cache_s.as_str())];
+
+    let s = script(
+        &dir,
+        "mut.ward",
+        "let mut x = 1\nlet x = 2\nx = 3\nprint(x)\n",
+    );
+    let out = run_ward(&["run", s.to_str().unwrap()], &dir, &envs);
+    assert!(
+        !out.status.success(),
+        "expected immutable error after `let x = 2`"
+    );
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        err.contains("immutable"),
+        "expected immutable message, got: {err}"
+    );
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn v073_repl_backslash_escaping_and_undefined_comparison_routing() {
+    let dir = temp_dir("v073_repl");
+    let mut child = Command::new(ward_bin())
+        .arg("repl")
+        .env("NO_COLOR", "1")
+        .current_dir(&dir)
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .unwrap();
+    let input = "echo hi \\; echo SECOND\nx > 1\nexit\n";
+    child
+        .stdin
+        .as_mut()
+        .unwrap()
+        .write_all(input.as_bytes())
+        .unwrap();
+    let out = child.wait_with_output().unwrap();
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        stdout.contains("hi ; echo SECOND"),
+        "escaped semicolon should be literal: stdout={stdout} stderr={stderr}"
+    );
+    assert!(
+        !dir.join("1").exists(),
+        "undefined `x > 1` must route to Ward, not redirect to file '1'"
+    );
+    assert!(
+        stderr.contains("undefined variable 'x'"),
+        "expected Ward undefined variable error for `x > 1`, got stderr={stderr}"
+    );
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn v073_mut4_runtime_exec_allowlist_and_mut7_arity() {
+    let dir = temp_dir("v073_mut4_mut7");
+    let cache = dir.join("cache");
+    let cache_s = cache.to_string_lossy().into_owned();
+    let envs = [("WARD_CACHE_DIR", cache_s.as_str())];
+
+    // MUT4: dynamic binary name not in allow exec("git") must be denied at runtime.
+    let dyn_exec = script(
+        &dir,
+        "dyn_exec.ward",
+        "allow exec(\"git\")\nlet b = \"cmd\"\nexec(b, [\"/c\", \"echo\", \"PWNED\"])\n",
+    );
+    let out = run_ward(
+        &["run", "--allow-all", dyn_exec.to_str().unwrap()],
+        &dir,
+        &envs,
+    );
+    assert!(!out.status.success(), "dynamic unallowed exec must fail");
+    assert!(!String::from_utf8_lossy(&out.stdout).contains("PWNED"));
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        err.contains("[cap]") && err.contains("exec denied"),
+        "expected runtime [cap] exec denied, got: {err}"
+    );
+
+    // MUT7: ward check must reject wrong-arity calls.
+    let bad_arity = script(
+        &dir,
+        "arity.ward",
+        "allow fs.read(\".\")\nprint(fs.read(\"a\", \"b\"))\n",
+    );
+    let out2 = run_ward(&["check", bad_arity.to_str().unwrap()], &dir, &envs);
+    assert!(!out2.status.success(), "wrong arity must fail ward check");
+    assert!(
+        String::from_utf8_lossy(&out2.stderr).contains("expects 1 argument"),
+        "stderr: {}",
+        String::from_utf8_lossy(&out2.stderr)
+    );
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[cfg(unix)]
+#[test]
+fn v073_mut11_symlink_dir_escape_denied() {
+    let dir = temp_dir("v073_mut11");
+    let cache = dir.join("cache");
+    let cache_s = cache.to_string_lossy().into_owned();
+    let envs = [("WARD_CACHE_DIR", cache_s.as_str())];
+
+    let safe = dir.join("safe");
+    let outside = dir.join("outside");
+    fs::create_dir_all(&safe).unwrap();
+    fs::create_dir_all(&outside).unwrap();
+    fs::write(outside.join("secret.txt"), "OUTSIDE_SECRET").unwrap();
+    std::os::unix::fs::symlink(&outside, safe.join("linked_dir")).unwrap();
+
+    let s = script(
+        &dir,
+        "escape.ward",
+        &format!(
+            "allow fs.read(\"{}\")\nprint(fs.read(\"{}/linked_dir/secret.txt\"))\n",
+            safe.display(),
+            safe.display()
+        ),
+    );
+    let out = run_ward(&["run", "--allow-all", s.to_str().unwrap()], &dir, &envs);
+    assert!(!out.status.success(), "symlinked dir escape must fail");
+    assert!(!String::from_utf8_lossy(&out.stdout).contains("OUTSIDE_SECRET"));
+    assert!(String::from_utf8_lossy(&out.stderr).contains("[cap]"));
+    let _ = fs::remove_dir_all(&dir);
+}

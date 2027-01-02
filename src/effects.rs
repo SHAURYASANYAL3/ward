@@ -173,6 +173,10 @@ impl Effects {
         self.appcontainer = enabled;
     }
 
+    pub fn exec_timeout_ms(&self) -> u64 {
+        self.exec_timeout.as_millis() as u64
+    }
+
     /// Enables macOS Seatbelt / Linux bubblewrap wrapping for `exec` children.
     /// The run fails closed if the requested backend is unavailable.
     pub fn set_unix_sandbox(&mut self, enabled: bool) {

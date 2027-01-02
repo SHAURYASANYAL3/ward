@@ -11,6 +11,8 @@
 use std::collections::HashMap;
 use std::env;
 use std::fs;
+#[cfg(unix)]
+use std::io::Read;
 use std::io::Write;
 use std::path::PathBuf;
 use std::time::{SystemTime, UNIX_EPOCH};

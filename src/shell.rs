@@ -444,10 +444,17 @@ impl ShellState {
         if first.contains('(') {
             return false;
         }
-        // Literal-leading expressions (`1 > 0`, `[1, 2]`, `{...}`) are Ward
-        // values, not shell commands with redirections.
+        // Literal-leading expressions (`1 > 0`, `[1, 2]`, `{...}`) or bare identifier
+        // comparisons (`x > 1`, `x >= 2`) are Ward expressions, not shell redirects.
         let first_ch = first.chars().next().unwrap_or('\0');
         if first_ch.is_ascii_digit() || matches!(first_ch, '[' | '{') {
+            return false;
+        }
+        if looks_like_ward_comparison(trimmed)
+            && !BUILTIN_NAMES
+                .iter()
+                .any(|b| b.eq_ignore_ascii_case(&first.to_ascii_lowercase()))
+        {
             return false;
         }
         if has_unquoted_shell_op(trimmed) {
@@ -1575,6 +1582,66 @@ fn first_word(s: &str) -> &str {
     s.split_whitespace().next().unwrap_or("")
 }
 
+fn looks_like_ward_comparison(s: &str) -> bool {
+    let mut chars = s.char_indices().peekable();
+    let Some((_, first)) = chars.next() else {
+        return false;
+    };
+    if !(first.is_ascii_alphabetic() || first == '_') {
+        return false;
+    }
+    let mut op_start = None;
+    for (idx, c) in chars {
+        if c.is_ascii_alphanumeric() || c == '_' {
+            continue;
+        }
+        if c.is_whitespace() {
+            op_start = Some(idx);
+            break;
+        }
+        if matches!(c, '>' | '<' | '=' | '!') {
+            op_start = Some(idx);
+            break;
+        }
+        return false;
+    }
+    let Some(start) = op_start else {
+        return false;
+    };
+    let rest = s[start..].trim_start();
+    // Only treat `<ident> <cmp> <rhs>` as a Ward expression when there are no
+    // unquoted shell chaining ops (`|`, `;`, `&`) and `<cmp>` is a comparison op.
+    let after_op = if let Some(r) = rest.strip_prefix(">=") {
+        r
+    } else if let Some(r) = rest.strip_prefix("<=") {
+        r
+    } else if let Some(r) = rest.strip_prefix("==") {
+        r
+    } else if let Some(r) = rest.strip_prefix("!=") {
+        r
+    } else if let Some(r) = rest.strip_prefix('>') {
+        r
+    } else if let Some(r) = rest.strip_prefix('<') {
+        r
+    } else {
+        return false;
+    };
+    let rhs = after_op.trim();
+    if rhs.is_empty() {
+        return false;
+    }
+    // Check rhs starts like a Ward operand (number, quote, bool/null, ident, list/map/paren).
+    let rc = rhs.chars().next().unwrap_or('\0');
+    rc.is_ascii_digit()
+        || rc == '-'
+        || rc == '"'
+        || rc == '\''
+        || rc == '['
+        || rc == '('
+        || rc.is_ascii_alphabetic()
+        || rc == '_'
+}
+
 fn has_unquoted_shell_op(s: &str) -> bool {
     let mut quote: Option<char> = None;
     let bytes = s.as_bytes();
@@ -1809,6 +1876,7 @@ fn tokenize_shell(input: &str, state: &ShellState) -> Result<Vec<RawToken>, Stri
         while i < chars.len() && !chars[i].is_whitespace() {
             let c = chars[i];
             if c == '\\' && i + 1 < chars.len() {
+                quoted = true;
                 buf.push(chars[i + 1]);
                 i += 2;
                 continue;

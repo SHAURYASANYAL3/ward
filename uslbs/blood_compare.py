@@ -108,19 +108,6 @@ def build_blood_benchmarks(fs_file: str) -> dict[str, tuple[str, object]]:
             '}}\n',
             lambda o: o.count("ward-bench-line") == 50,
         ),
-        "JSN-01": (
-            'namespace {ns}\n\npub fn main() needs {{ std.sys.Stdio }} fails {{ std.sys.IoError }} {{\n'
-            '    let s = 55\n'
-            '    std.sys.Stdio.write_out("unsupported\\n")?\n'
-            '}}\n',
-            lambda o: o.strip() == "55",
-        ),
-        "CON-01": (
-            'namespace {ns}\n\npub fn main() needs {{ std.sys.Stdio }} fails {{ std.sys.IoError }} {{\n'
-            '    std.sys.Stdio.write_out("unsupported\\n")?\n'
-            '}}\n',
-            lambda o: o.strip() == "3016",
-        ),
     }
 
 
