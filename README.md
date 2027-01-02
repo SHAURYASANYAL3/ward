@@ -9,7 +9,7 @@
 A capability-based automation scripting language and bytecode VM written in Rust — built for explicit permissions, dry-run inspection, and predictable execution.
 
 [![CI](https://github.com/SHAURYASANYAL3/ward/actions/workflows/ci.yml/badge.svg)](https://github.com/SHAURYASANYAL3/ward/actions/workflows/ci.yml)
-![Version](https://img.shields.io/badge/version-0.7.4-2563eb)
+![Version](https://img.shields.io/badge/version-0.7.5-2563eb)
 ![License](https://img.shields.io/badge/license-MIT-16a34a)
 ![Dependencies](https://img.shields.io/badge/cargo%20deps-rustls%20%2B%20webpki--roots-2563eb)
 ![CI Matrix](https://img.shields.io/badge/CI-Windows%20%7C%20Linux%20%7C%20macOS-0f172a)
@@ -24,7 +24,7 @@ A capability-based automation scripting language and bytecode VM written in Rust
 
 **WARD** is an early-stage, security-oriented automation scripting language implemented in Rust (`std` plus `rustls` + `webpki-roots` for TLS/HTTPS). It pairs a statically checked bytecode compiler and stack-based virtual machine with **deny-by-default capability declarations**, **typed process argument lists**, **built-in `--dry-run` preview**, and **bounded native concurrency** (`par.*`).
 
-**Development status:** `0.7.4` (active pre-`1.0` development; not yet tagged `v1.0.0`; `0.8` is held back until Ward has a realistic chance of fully replacing PowerShell for the project's workflows). Automated CI covers `ubuntu-latest`, `macos-latest`, and `windows-latest`. WARD is **not** a production-certified sandbox, has no real production-user validation yet, and has not undergone an external third-party security audit.
+**Development status:** `0.7.5` (active pre-`1.0` development; not yet tagged `v1.0.0`; `0.8` is held back until Ward has a realistic chance of fully replacing PowerShell for the project's workflows). Automated CI covers `ubuntu-latest`, `macos-latest`, and `windows-latest`. WARD is **not** a production-certified sandbox, has no real production-user validation yet, and has not undergone an external third-party security audit.
 
 > **Read before relying on WARD:** [Known Limitations](KNOWN_LIMITATIONS.md) · [Security Model & Threat Boundaries](WARD_SECURITY_MODEL.md) · [Bash / PowerShell → Ward Cheat Sheet](docs/CHEAT_SHEET.md)
 
@@ -66,7 +66,7 @@ ward version
 
 Expected output:
 ```text
-ward 0.7.3
+ward 0.7.5
 ```
 
 ### First Program
@@ -84,7 +84,7 @@ ward run --allow-fs-read ./src --allow-env WARD_MODE examples/status.ward
 
 ## Verified Examples
 
-All examples below use actual implemented `0.7.3` syntax verified by `tests/cli.rs`, `tests/real_world.rs`, `tests/audit_hardening.rs`, and `examples/real_world/`.
+All examples below use actual implemented `0.7.5` syntax verified by `tests/cli.rs`, `tests/real_world.rs`, `tests/audit_hardening.rs`, and `examples/real_world/`.
 
 ### 1. Hello World & Variables
 ```ward
@@ -333,7 +333,7 @@ Cross-OS `v0.7.0` GitHub Actions summary (30 reps, 3 warmups):
 
 No fixed release dates are promised; milestones advance on verified engineering completion.
 
-1. **Implemented (`0.2-0.7.3`):** Bytecode VM, capability engine, `--dry-run`, granular grants, JSON (with floats), HTTP & HTTPS (`rustls` + `webpki-roots`) with redirects, chunked decoding, custom headers, and SSRF guard, `http.serve`, SHA-256/HMAC, regex subset, `try/catch`, bounded `par.*` concurrency with shared budgets, `fs.glob` symlink defense, `exec` output caps, cross-platform CI, modules/imports, local package registry/lockfile, `ward test`, `ward typecheck`, `fmt`/`lint`/LSP, partial AOT C backend, opt-in fail-closed Windows AppContainer / Unix sandbox wrappers, authenticated bytecode cache, REPL hardening (streaming `2>&1`, `PIPESTATUS`, `$(...)`, heredocs), and audit regression tests.
+1. **Implemented (`0.2-0.7.5`):** Bytecode VM, capability engine, `--dry-run`, granular grants, JSON (with floats), HTTP & HTTPS (`rustls` + `webpki-roots`) with redirects, chunked decoding, custom headers, and SSRF guard, `http.serve`, SHA-256/HMAC, regex subset, `try/catch`, bounded `par.*` concurrency with shared budgets, `fs.glob` symlink defense, `exec` output caps, cross-platform CI, modules/imports, local package registry/lockfile, `ward test`, `ward typecheck`, `fmt`/`lint`/LSP, partial AOT C backend, opt-in fail-closed Windows AppContainer / Unix sandbox wrappers, authenticated bytecode cache, REPL hardening (streaming `2>&1`, `PIPESTATUS`, `$(...)`, heredocs), and audit regression tests.
 2. **Current focus (`0.7.x`):** Independent external security audit, adversarial filesystem/network tests, handle-relative TOCTOU hardening, cold-cache benchmark reruns, Blood comparison when the toolchain is available, and dogfooding on daily scripts.
 3. **Planned (`0.8+`):** Held on the `0.7.x` line until Ward has a realistic chance of fully replacing PowerShell for the project's workflows. Candidates: SQL/SQLite integration, direct Landlock/seccomp backend on Linux, full AOT coverage, Wasm target, IR, and further REPL/tooling parity.
 4. **Long-term research (`1.0`):** Independent security review, production-user validation, and a stable specification.
@@ -402,7 +402,7 @@ ward/
 ---
 
 <details>
-<summary><h2>AI Agent Reference (Compact Spec - Ward 0.7.3)</h2></summary>
+<summary><h2>AI Agent Reference (Compact Spec - Ward 0.7.5)</h2></summary>
 
 - **Hard rules:** newline-delimited (no `;`); `"""..."""` multi-line raw strings supported; `i64` integers plus finite `f64` floats (no implicit coercion; `+` is int+int/float+float/str+str); no string interpolation; all `allow ...` headers must precede all statements, only in the entry file (imported modules may not declare capabilities); `let` is immutable unless `let mut`; closures `|x| ...` and structs are VM-only; `par.*` takes a string function name `"fn_name"` and rejects nested `par.*`; `//` line comments only.
 - **Capabilities:** `allow fs.read("<p>")`, `allow fs.write("<p>")`, `allow env.read("<KEY>")`, `allow env.pass("<KEY>")`, `allow net.get("<host>")`, `allow net.serve("<port>")`, `allow proc.read("*")`, `allow proc.kill("*")`, `allow exec("<bin>")`.
